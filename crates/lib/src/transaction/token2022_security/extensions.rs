@@ -12,10 +12,10 @@ use spl_token_2022_interface::{
         transfer_hook::{self, instruction::TransferHookInstruction},
         ExtensionType,
     },
-    instruction::{decode_instruction_data, decode_instruction_type, TokenInstruction},
+    instruction::{decode_instruction_data, TokenInstruction},
 };
 
-use crate::{error::KoraError, sanitize_error};
+use crate::{error::KoraError, transaction::IxUtils};
 
 use super::{
     Token2022AccountUsagePolicy, Token2022AuthorityKind, Token2022FieldRole,
@@ -26,19 +26,8 @@ impl Token2022SecurityParser {
     pub(super) fn parse_transfer_fee_extension(
         instruction: &Instruction,
     ) -> Result<Option<Token2022SecurityInstruction>, KoraError> {
-        if instruction.data.len() < 2 {
-            return Err(KoraError::InvalidTransaction(
-                "Failed to parse Token-2022 TransferFee instruction".to_string(),
-            ));
-        }
-
-        let transfer_fee_instruction = TransferFeeInstruction::unpack(&instruction.data[1..])
-            .map_err(|e| {
-                KoraError::InvalidTransaction(format!(
-                    "Failed to parse Token-2022 TransferFee instruction: {}",
-                    sanitize_error!(e)
-                ))
-            })?;
+        let transfer_fee_instruction =
+            IxUtils::unpack_token2022_transfer_fee_instruction(instruction)?;
 
         match transfer_fee_instruction {
             TransferFeeInstruction::InitializeTransferFeeConfig {
@@ -81,7 +70,7 @@ impl Token2022SecurityParser {
                         1,
                         "Token2022 SetTransferFee authority",
                     )?),
-                    multisig_signers: Self::extract_multisig_signers(instruction, 2, None),
+                    multisig_signers: IxUtils::extract_multisig_signers_range(instruction, 2, None),
                     data_pubkeys: vec![],
                 }))
             }
@@ -97,7 +86,7 @@ impl Token2022SecurityParser {
                         2,
                         "Token2022 WithdrawWithheldTokensFromMint withdrawWithheldAuthority",
                     )?),
-                    multisig_signers: Self::extract_multisig_signers(instruction, 3, None),
+                    multisig_signers: IxUtils::extract_multisig_signers_range(instruction, 3, None),
                     data_pubkeys: vec![],
                 }))
             }
@@ -115,7 +104,7 @@ impl Token2022SecurityParser {
                         2,
                         "Token2022 WithdrawWithheldTokensFromAccounts withdrawWithheldAuthority",
                     )?),
-                    multisig_signers: Self::extract_multisig_signers(
+                    multisig_signers: IxUtils::extract_multisig_signers_range(
                         instruction,
                         3,
                         Some(signer_end),
@@ -137,14 +126,14 @@ impl Token2022SecurityParser {
     pub(super) fn parse_interest_bearing_extension(
         instruction: &Instruction,
     ) -> Result<Option<Token2022SecurityInstruction>, KoraError> {
-        let interest_bearing_instruction = Self::decode_extension_type::<
+        let interest_bearing_instruction = IxUtils::decode_token2022_extension_type::<
             InterestBearingMintInstruction,
         >(instruction, "InterestBearing")?;
 
         match interest_bearing_instruction {
             InterestBearingMintInstruction::Initialize => {
                 let initialize: interest_bearing_mint::instruction::InitializeInstructionData =
-                    Self::extension_data(
+                    IxUtils::extension_data(
                         decode_instruction_data(&instruction.data[1..]),
                         "InterestBearing initialize",
                     )?;
@@ -177,7 +166,7 @@ impl Token2022SecurityParser {
                     1,
                     "Token2022 UpdateInterestBearingConfigRate rateAuthority",
                 )?),
-                multisig_signers: Self::extract_multisig_signers(instruction, 2, None),
+                multisig_signers: IxUtils::extract_multisig_signers_range(instruction, 2, None),
                 data_pubkeys: vec![],
             })),
         }
@@ -186,13 +175,14 @@ impl Token2022SecurityParser {
     pub(super) fn parse_transfer_hook_extension(
         instruction: &Instruction,
     ) -> Result<Option<Token2022SecurityInstruction>, KoraError> {
-        let transfer_hook_instruction =
-            Self::decode_extension_type::<TransferHookInstruction>(instruction, "TransferHook")?;
+        let transfer_hook_instruction = IxUtils::decode_token2022_extension_type::<
+            TransferHookInstruction,
+        >(instruction, "TransferHook")?;
 
         match transfer_hook_instruction {
             TransferHookInstruction::Initialize => {
                 let initialize: transfer_hook::instruction::InitializeInstructionData =
-                    Self::extension_data(
+                    IxUtils::extension_data(
                         decode_instruction_data(&instruction.data[1..]),
                         "TransferHook initialize",
                     )?;
@@ -224,7 +214,7 @@ impl Token2022SecurityParser {
             }
             TransferHookInstruction::Update => {
                 let update: transfer_hook::instruction::UpdateInstructionData =
-                    Self::extension_data(
+                    IxUtils::extension_data(
                         decode_instruction_data(&instruction.data[1..]),
                         "TransferHook update",
                     )?;
@@ -240,7 +230,7 @@ impl Token2022SecurityParser {
                         1,
                         "Token2022 TransferHookUpdate authority",
                     )?),
-                    multisig_signers: Self::extract_multisig_signers(instruction, 2, None),
+                    multisig_signers: IxUtils::extract_multisig_signers_range(instruction, 2, None),
                     data_pubkeys: Self::optional_field(
                         update.program_id.into(),
                         "Token2022 TransferHookUpdate program_id",
@@ -256,15 +246,14 @@ impl Token2022SecurityParser {
     pub(super) fn parse_metadata_pointer_extension(
         instruction: &Instruction,
     ) -> Result<Token2022SecurityInstruction, KoraError> {
-        let metadata_pointer_instruction = Self::decode_extension_type::<MetadataPointerInstruction>(
-            instruction,
-            "MetadataPointer",
-        )?;
+        let metadata_pointer_instruction = IxUtils::decode_token2022_extension_type::<
+            MetadataPointerInstruction,
+        >(instruction, "MetadataPointer")?;
 
         match metadata_pointer_instruction {
             MetadataPointerInstruction::Initialize => {
                 let initialize: metadata_pointer::instruction::InitializeInstructionData =
-                    Self::extension_data(
+                    IxUtils::extension_data(
                         decode_instruction_data(&instruction.data[1..]),
                         "MetadataPointer initialize",
                     )?;
@@ -296,7 +285,7 @@ impl Token2022SecurityParser {
             }
             MetadataPointerInstruction::Update => {
                 let update: metadata_pointer::instruction::UpdateInstructionData =
-                    Self::extension_data(
+                    IxUtils::extension_data(
                         decode_instruction_data(&instruction.data[1..]),
                         "MetadataPointer update",
                     )?;
@@ -312,7 +301,7 @@ impl Token2022SecurityParser {
                         1,
                         "Token2022 UpdateMetadataPointer authority",
                     )?),
-                    multisig_signers: Self::extract_multisig_signers(instruction, 2, None),
+                    multisig_signers: IxUtils::extract_multisig_signers_range(instruction, 2, None),
                     data_pubkeys: Self::optional_field(
                         update.metadata_address.into(),
                         "Token2022 UpdateMetadataPointer metadataAddress",
@@ -328,13 +317,14 @@ impl Token2022SecurityParser {
     pub(super) fn parse_group_pointer_extension(
         instruction: &Instruction,
     ) -> Result<Token2022SecurityInstruction, KoraError> {
-        let group_pointer_instruction =
-            Self::decode_extension_type::<GroupPointerInstruction>(instruction, "GroupPointer")?;
+        let group_pointer_instruction = IxUtils::decode_token2022_extension_type::<
+            GroupPointerInstruction,
+        >(instruction, "GroupPointer")?;
 
         match group_pointer_instruction {
             GroupPointerInstruction::Initialize => {
                 let initialize: group_pointer::instruction::InitializeInstructionData =
-                    Self::extension_data(
+                    IxUtils::extension_data(
                         decode_instruction_data(&instruction.data[1..]),
                         "GroupPointer initialize",
                     )?;
@@ -366,7 +356,7 @@ impl Token2022SecurityParser {
             }
             GroupPointerInstruction::Update => {
                 let update: group_pointer::instruction::UpdateInstructionData =
-                    Self::extension_data(
+                    IxUtils::extension_data(
                         decode_instruction_data(&instruction.data[1..]),
                         "GroupPointer update",
                     )?;
@@ -382,7 +372,7 @@ impl Token2022SecurityParser {
                         1,
                         "Token2022 UpdateGroupPointer authority",
                     )?),
-                    multisig_signers: Self::extract_multisig_signers(instruction, 2, None),
+                    multisig_signers: IxUtils::extract_multisig_signers_range(instruction, 2, None),
                     data_pubkeys: Self::optional_field(
                         update.group_address.into(),
                         "Token2022 UpdateGroupPointer groupAddress",
@@ -398,14 +388,14 @@ impl Token2022SecurityParser {
     pub(super) fn parse_group_member_pointer_extension(
         instruction: &Instruction,
     ) -> Result<Token2022SecurityInstruction, KoraError> {
-        let group_member_pointer_instruction = Self::decode_extension_type::<
+        let group_member_pointer_instruction = IxUtils::decode_token2022_extension_type::<
             GroupMemberPointerInstruction,
         >(instruction, "GroupMemberPointer")?;
 
         match group_member_pointer_instruction {
             GroupMemberPointerInstruction::Initialize => {
                 let initialize: group_member_pointer::instruction::InitializeInstructionData =
-                    Self::extension_data(
+                    IxUtils::extension_data(
                         decode_instruction_data(&instruction.data[1..]),
                         "GroupMemberPointer initialize",
                     )?;
@@ -437,7 +427,7 @@ impl Token2022SecurityParser {
             }
             GroupMemberPointerInstruction::Update => {
                 let update: group_member_pointer::instruction::UpdateInstructionData =
-                    Self::extension_data(
+                    IxUtils::extension_data(
                         decode_instruction_data(&instruction.data[1..]),
                         "GroupMemberPointer update",
                     )?;
@@ -453,7 +443,7 @@ impl Token2022SecurityParser {
                         1,
                         "Token2022 UpdateGroupMemberPointer authority",
                     )?),
-                    multisig_signers: Self::extract_multisig_signers(instruction, 2, None),
+                    multisig_signers: IxUtils::extract_multisig_signers_range(instruction, 2, None),
                     data_pubkeys: Self::optional_field(
                         update.member_address.into(),
                         "Token2022 UpdateGroupMemberPointer memberAddress",
@@ -469,14 +459,14 @@ impl Token2022SecurityParser {
     pub(super) fn parse_scaled_ui_amount_extension(
         instruction: &Instruction,
     ) -> Result<Token2022SecurityInstruction, KoraError> {
-        let scaled_ui_amount_instruction = Self::decode_extension_type::<
+        let scaled_ui_amount_instruction = IxUtils::decode_token2022_extension_type::<
             ScaledUiAmountMintInstruction,
         >(instruction, "ScaledUiAmount")?;
 
         match scaled_ui_amount_instruction {
             ScaledUiAmountMintInstruction::Initialize => {
                 let initialize: scaled_ui_amount::instruction::InitializeInstructionData =
-                    Self::extension_data(
+                    IxUtils::extension_data(
                         decode_instruction_data(&instruction.data[1..]),
                         "ScaledUiAmount initialize",
                     )?;
@@ -509,7 +499,7 @@ impl Token2022SecurityParser {
                     1,
                     "Token2022 UpdateScaledUiAmountConfigMultiplier authority",
                 )?),
-                multisig_signers: Self::extract_multisig_signers(instruction, 2, None),
+                multisig_signers: IxUtils::extract_multisig_signers_range(instruction, 2, None),
                 data_pubkeys: vec![],
             }),
         }
@@ -518,13 +508,15 @@ impl Token2022SecurityParser {
     pub(super) fn parse_pausable_extension(
         instruction: &Instruction,
     ) -> Result<Token2022SecurityInstruction, KoraError> {
-        let pausable_instruction =
-            Self::decode_extension_type::<PausableInstruction>(instruction, "Pausable")?;
+        let pausable_instruction = IxUtils::decode_token2022_extension_type::<PausableInstruction>(
+            instruction,
+            "Pausable",
+        )?;
 
         match pausable_instruction {
             PausableInstruction::Initialize => {
                 let initialize: pausable::instruction::InitializeInstructionData =
-                    Self::extension_data(
+                    IxUtils::extension_data(
                         decode_instruction_data(&instruction.data[1..]),
                         "Pausable initialize",
                     )?;
@@ -566,14 +558,14 @@ impl Token2022SecurityParser {
     pub(super) fn parse_permissioned_burn_extension(
         instruction: &Instruction,
     ) -> Result<Token2022SecurityInstruction, KoraError> {
-        let permissioned_burn_instruction = Self::decode_extension_type::<
+        let permissioned_burn_instruction = IxUtils::decode_token2022_extension_type::<
             PermissionedBurnInstruction,
         >(instruction, "PermissionedBurn")?;
 
         match permissioned_burn_instruction {
             PermissionedBurnInstruction::Initialize => {
                 let initialize: permissioned_burn::instruction::InitializeInstructionData =
-                    Self::extension_data(
+                    IxUtils::extension_data(
                         decode_instruction_data(&instruction.data[1..]),
                         "PermissionedBurn initialize",
                     )?;
@@ -610,42 +602,12 @@ impl Token2022SecurityParser {
             TokenInstruction::unpack(&instruction.data),
             Ok(TokenInstruction::PermissionedBurnExtension)
         ) && !matches!(
-            Self::decode_extension_type(instruction, "PermissionedBurn"),
+            IxUtils::decode_token2022_extension_type(instruction, "PermissionedBurn"),
             Ok(PermissionedBurnInstruction::Initialize)
         );
         if !is_burn {
             return None;
         }
         instruction.accounts.first().map(|meta| meta.pubkey)
-    }
-
-    fn decode_extension_type<T>(instruction: &Instruction, name: &str) -> Result<T, KoraError>
-    where
-        T: TryFrom<u8>,
-    {
-        if instruction.data.len() < 2 {
-            return Err(KoraError::InvalidTransaction(format!(
-                "Failed to parse Token-2022 {name} instruction"
-            )));
-        }
-
-        decode_instruction_type::<T>(&instruction.data[1..]).map_err(|e| {
-            KoraError::InvalidTransaction(format!(
-                "Failed to parse Token-2022 {name} instruction: {}",
-                sanitize_error!(e)
-            ))
-        })
-    }
-
-    fn extension_data<T: Copy, E: std::fmt::Display>(
-        decoded: Result<&T, E>,
-        name: &str,
-    ) -> Result<T, KoraError> {
-        decoded.copied().map_err(|e| {
-            KoraError::InvalidTransaction(format!(
-                "Failed to parse Token-2022 {name} instruction: {}",
-                sanitize_error!(e)
-            ))
-        })
     }
 }

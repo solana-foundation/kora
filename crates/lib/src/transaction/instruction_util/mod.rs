@@ -80,8 +80,21 @@ impl IxUtils {
         authority == fee_payer || multisig_signers.contains(fee_payer)
     }
 
+    pub(crate) fn extract_multisig_signers_range(
+        instruction: &Instruction,
+        start: usize,
+        end: Option<usize>,
+    ) -> Vec<Pubkey> {
+        let accounts = &instruction.accounts;
+        let end = end.map_or(accounts.len(), |e| e.min(accounts.len()));
+        if start >= end {
+            return Vec::new();
+        }
+        accounts[start..end].iter().map(|a| a.pubkey).collect()
+    }
+
     fn extract_multisig_signers(instruction: &Instruction, skip: usize) -> Vec<Pubkey> {
-        instruction.accounts.iter().skip(skip).map(|a| a.pubkey).collect()
+        Self::extract_multisig_signers_range(instruction, skip, None)
     }
 
     pub fn build_default_compiled_instruction(program_id_index: u8) -> CompiledInstruction {
