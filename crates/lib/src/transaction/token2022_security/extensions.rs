@@ -12,10 +12,10 @@ use spl_token_2022_interface::{
         transfer_hook::{self, instruction::TransferHookInstruction},
         ExtensionType,
     },
-    instruction::{decode_instruction_data, decode_instruction_type, TokenInstruction},
+    instruction::{decode_instruction_data, TokenInstruction},
 };
 
-use crate::{error::KoraError, sanitize_error};
+use crate::{error::KoraError, transaction::IxUtils};
 
 use super::{
     Token2022AccountUsagePolicy, Token2022AuthorityKind, Token2022FieldRole,
@@ -26,19 +26,8 @@ impl Token2022SecurityParser {
     pub(super) fn parse_transfer_fee_extension(
         instruction: &Instruction,
     ) -> Result<Option<Token2022SecurityInstruction>, KoraError> {
-        if instruction.data.len() < 2 {
-            return Err(KoraError::InvalidTransaction(
-                "Failed to parse Token-2022 TransferFee instruction".to_string(),
-            ));
-        }
-
-        let transfer_fee_instruction = TransferFeeInstruction::unpack(&instruction.data[1..])
-            .map_err(|e| {
-                KoraError::InvalidTransaction(format!(
-                    "Failed to parse Token-2022 TransferFee instruction: {}",
-                    sanitize_error!(e)
-                ))
-            })?;
+        let transfer_fee_instruction =
+            IxUtils::unpack_token2022_transfer_fee_instruction(instruction)?;
 
         match transfer_fee_instruction {
             TransferFeeInstruction::InitializeTransferFeeConfig {
@@ -144,7 +133,7 @@ impl Token2022SecurityParser {
         match interest_bearing_instruction {
             InterestBearingMintInstruction::Initialize => {
                 let initialize: interest_bearing_mint::instruction::InitializeInstructionData =
-                    Self::extension_data(
+                    IxUtils::extension_data(
                         decode_instruction_data(&instruction.data[1..]),
                         "InterestBearing initialize",
                     )?;
@@ -192,7 +181,7 @@ impl Token2022SecurityParser {
         match transfer_hook_instruction {
             TransferHookInstruction::Initialize => {
                 let initialize: transfer_hook::instruction::InitializeInstructionData =
-                    Self::extension_data(
+                    IxUtils::extension_data(
                         decode_instruction_data(&instruction.data[1..]),
                         "TransferHook initialize",
                     )?;
@@ -224,7 +213,7 @@ impl Token2022SecurityParser {
             }
             TransferHookInstruction::Update => {
                 let update: transfer_hook::instruction::UpdateInstructionData =
-                    Self::extension_data(
+                    IxUtils::extension_data(
                         decode_instruction_data(&instruction.data[1..]),
                         "TransferHook update",
                     )?;
@@ -264,7 +253,7 @@ impl Token2022SecurityParser {
         match metadata_pointer_instruction {
             MetadataPointerInstruction::Initialize => {
                 let initialize: metadata_pointer::instruction::InitializeInstructionData =
-                    Self::extension_data(
+                    IxUtils::extension_data(
                         decode_instruction_data(&instruction.data[1..]),
                         "MetadataPointer initialize",
                     )?;
@@ -296,7 +285,7 @@ impl Token2022SecurityParser {
             }
             MetadataPointerInstruction::Update => {
                 let update: metadata_pointer::instruction::UpdateInstructionData =
-                    Self::extension_data(
+                    IxUtils::extension_data(
                         decode_instruction_data(&instruction.data[1..]),
                         "MetadataPointer update",
                     )?;
@@ -334,7 +323,7 @@ impl Token2022SecurityParser {
         match group_pointer_instruction {
             GroupPointerInstruction::Initialize => {
                 let initialize: group_pointer::instruction::InitializeInstructionData =
-                    Self::extension_data(
+                    IxUtils::extension_data(
                         decode_instruction_data(&instruction.data[1..]),
                         "GroupPointer initialize",
                     )?;
@@ -366,7 +355,7 @@ impl Token2022SecurityParser {
             }
             GroupPointerInstruction::Update => {
                 let update: group_pointer::instruction::UpdateInstructionData =
-                    Self::extension_data(
+                    IxUtils::extension_data(
                         decode_instruction_data(&instruction.data[1..]),
                         "GroupPointer update",
                     )?;
@@ -405,7 +394,7 @@ impl Token2022SecurityParser {
         match group_member_pointer_instruction {
             GroupMemberPointerInstruction::Initialize => {
                 let initialize: group_member_pointer::instruction::InitializeInstructionData =
-                    Self::extension_data(
+                    IxUtils::extension_data(
                         decode_instruction_data(&instruction.data[1..]),
                         "GroupMemberPointer initialize",
                     )?;
@@ -437,7 +426,7 @@ impl Token2022SecurityParser {
             }
             GroupMemberPointerInstruction::Update => {
                 let update: group_member_pointer::instruction::UpdateInstructionData =
-                    Self::extension_data(
+                    IxUtils::extension_data(
                         decode_instruction_data(&instruction.data[1..]),
                         "GroupMemberPointer update",
                     )?;
@@ -476,7 +465,7 @@ impl Token2022SecurityParser {
         match scaled_ui_amount_instruction {
             ScaledUiAmountMintInstruction::Initialize => {
                 let initialize: scaled_ui_amount::instruction::InitializeInstructionData =
-                    Self::extension_data(
+                    IxUtils::extension_data(
                         decode_instruction_data(&instruction.data[1..]),
                         "ScaledUiAmount initialize",
                     )?;
@@ -524,7 +513,7 @@ impl Token2022SecurityParser {
         match pausable_instruction {
             PausableInstruction::Initialize => {
                 let initialize: pausable::instruction::InitializeInstructionData =
-                    Self::extension_data(
+                    IxUtils::extension_data(
                         decode_instruction_data(&instruction.data[1..]),
                         "Pausable initialize",
                     )?;
@@ -573,7 +562,7 @@ impl Token2022SecurityParser {
         match permissioned_burn_instruction {
             PermissionedBurnInstruction::Initialize => {
                 let initialize: permissioned_burn::instruction::InitializeInstructionData =
-                    Self::extension_data(
+                    IxUtils::extension_data(
                         decode_instruction_data(&instruction.data[1..]),
                         "PermissionedBurn initialize",
                     )?;
@@ -623,29 +612,6 @@ impl Token2022SecurityParser {
     where
         T: TryFrom<u8>,
     {
-        if instruction.data.len() < 2 {
-            return Err(KoraError::InvalidTransaction(format!(
-                "Failed to parse Token-2022 {name} instruction"
-            )));
-        }
-
-        decode_instruction_type::<T>(&instruction.data[1..]).map_err(|e| {
-            KoraError::InvalidTransaction(format!(
-                "Failed to parse Token-2022 {name} instruction: {}",
-                sanitize_error!(e)
-            ))
-        })
-    }
-
-    fn extension_data<T: Copy, E: std::fmt::Display>(
-        decoded: Result<&T, E>,
-        name: &str,
-    ) -> Result<T, KoraError> {
-        decoded.copied().map_err(|e| {
-            KoraError::InvalidTransaction(format!(
-                "Failed to parse Token-2022 {name} instruction: {}",
-                sanitize_error!(e)
-            ))
-        })
+        IxUtils::decode_token2022_extension_type(instruction, name)
     }
 }

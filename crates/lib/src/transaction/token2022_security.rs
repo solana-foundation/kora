@@ -1,7 +1,11 @@
 use solana_sdk::{instruction::Instruction, pubkey::Pubkey};
 use spl_token_2022_interface::{extension::ExtensionType, instruction::TokenInstruction};
 
-use crate::{error::KoraError, sanitize_error, transaction::TOKEN_2022_BATCH_UNSUPPORTED};
+use crate::{
+    error::KoraError,
+    sanitize_error,
+    transaction::{IxUtils, TOKEN_2022_BATCH_UNSUPPORTED},
+};
 
 mod extensions;
 mod interface;
@@ -275,14 +279,7 @@ impl Token2022SecurityParser {
         start: usize,
         end: Option<usize>,
     ) -> Vec<Pubkey> {
-        let end = end.unwrap_or(instruction.accounts.len());
-        instruction
-            .accounts
-            .iter()
-            .skip(start)
-            .take(end.saturating_sub(start))
-            .map(|account| account.pubkey)
-            .collect()
+        IxUtils::extract_multisig_signers_range(instruction, start, end)
     }
 
     fn instruction_accounts(instruction: &Instruction) -> Vec<Pubkey> {
