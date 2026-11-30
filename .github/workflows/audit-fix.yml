@@ -54,9 +54,11 @@ jobs:
       - name: Verify audits pass
         continue-on-error: true
         run: |
-          cargo audit
-          cargo audit -f fuzz/Cargo.lock
-          (cd sdks && pnpm audit)
+          status=0
+          cargo audit || status=1
+          cargo audit -f fuzz/Cargo.lock || status=1
+          (cd sdks && pnpm audit) || status=1
+          exit $status
 
       - uses: peter-evans/create-pull-request@15733dbdfeedb4f7fdb73d13c6f5ac83b710fab8 # v8.1.2
         with:
@@ -66,6 +68,6 @@ jobs:
           commit-message: 'fix(deps): resolve pnpm and cargo audit advisories'
           title: 'fix(deps): resolve pnpm and cargo audit advisories'
           body: |
-            Automated by the `Audit Fix` workflow: `pnpm audit --fix=override` in `sdks/` and `cargo update -p --recursive` for vulnerable crates in `Cargo.lock` and `fuzz/Cargo.lock`, then the audits re-run clean.
+            Automated by the `Audit Fix` workflow: `pnpm audit --fix=override` in `sdks/` and `cargo update -p --recursive` for vulnerable crates in `Cargo.lock` and `fuzz/Cargo.lock`, then the audits re-run; anything still flagged has no compatible fix yet and is listed in the `Verify audits pass` step.
 
             Approve the pending workflow runs to start CI, and review forced overrides for major-version jumps before merging.
