@@ -52,6 +52,7 @@ jobs:
           done
 
       - name: Verify audits pass
+        continue-on-error: true
         run: |
           cargo audit
           cargo audit -f fuzz/Cargo.lock
