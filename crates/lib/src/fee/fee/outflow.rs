@@ -442,16 +442,8 @@ impl FeeConfigUtil {
 
         let spl_instructions = transaction.get_or_parse_spl_instructions()?;
         let empty_vec = vec![];
-        let mut spl_token_outflows: Vec<ParsedSPLInstructionData> = [
-            ParsedSPLInstructionType::SplTokenTransfer,
-            ParsedSPLInstructionType::SplTokenBurn,
-            ParsedSPLInstructionType::SplTokenApprove,
-        ]
-        .iter()
-        .filter_map(|instruction_type| spl_instructions.get(instruction_type))
-        .flatten()
-        .cloned()
-        .collect();
+        let mut spl_token_outflows: Vec<ParsedSPLInstructionData> =
+            ParsedSPLInstructionData::iter_token_movements(spl_instructions).cloned().collect();
 
         for instruction in spl_instructions
             .get(&ParsedSPLInstructionType::SplTokenSetAuthority)

@@ -82,18 +82,8 @@ impl TokenUtil {
         let mut validated_mints = HashSet::new();
 
         let spl_instructions = transaction_resolved.get_or_parse_spl_instructions()?;
-        let token_movements: Vec<ParsedSPLInstructionData> = [
-            ParsedSPLInstructionType::SplTokenTransfer,
-            ParsedSPLInstructionType::SplTokenBurn,
-            ParsedSPLInstructionType::SplTokenApprove,
-        ]
-        .iter()
-        .filter_map(|instruction_type| spl_instructions.get(instruction_type))
-        .flatten()
-        .cloned()
-        .collect();
 
-        for movement in token_movements {
+        for movement in ParsedSPLInstructionData::iter_token_movements(spl_instructions) {
             let Some(TokenMovement {
                 owner, multisig_signers, source_address, mint, is_2022, ..
             }) = movement.token_movement()
