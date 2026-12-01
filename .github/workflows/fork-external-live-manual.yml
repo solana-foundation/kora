@@ -64,6 +64,7 @@ jobs:
     environment: external-live-tests
     permissions:
       contents: read
+      id-token: write
     steps:
       - name: Checkout PR merge ref
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -99,9 +100,19 @@ jobs:
       - name: Build workspace
         run: just build
 
+      - name: Fetch Doppler secrets
+        id: doppler
+        uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
+        with:
+          auth-method: oidc
+          doppler-identity-id: ${{ vars.DOPPLER_SERVICE_IDENTITY_ID }}
+          doppler-project: ${{ vars.DOPPLER_PROJECT || 'kora' }}
+          doppler-config: ${{ vars.DOPPLER_CONFIG_EXTERNAL_LIVE || vars.DOPPLER_CONFIG_CI || 'stg_github' }}
+          inject-env-vars: false
+
       - name: Run external live tests
         env:
-          JUPITER_API_KEY: ${{ secrets.JUPITER_API_KEY }}
+          JUPITER_API_KEY: ${{ steps.doppler.outputs.JUPITER_API_KEY }}
         run: |
           if [ -z "${JUPITER_API_KEY}" ]; then
             echo "JUPITER_API_KEY is required for fork external live tests." >&2
