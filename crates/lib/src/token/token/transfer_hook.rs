@@ -7,7 +7,7 @@ use crate::{
         TokenInterface,
     },
     transaction::{
-        ParsedSPLInstructionData, ParsedSPLInstructionType, TokenMovement,
+        IxUtils, ParsedSPLInstructionData, ParsedSPLInstructionType, TokenMovement,
         VersionedTransactionResolved,
     },
     validator::parse_pubkey_set,
@@ -101,7 +101,7 @@ impl TokenUtil {
                 continue;
             };
 
-            if !is_2022 || (owner != *fee_payer && !multisig_signers.contains(fee_payer)) {
+            if !is_2022 || !IxUtils::fee_payer_signs(fee_payer, &owner, multisig_signers) {
                 continue;
             }
 

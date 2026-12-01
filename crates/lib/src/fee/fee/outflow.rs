@@ -9,7 +9,7 @@ use crate::{
         token::{AtaCreationInstructionInfo, TokenType, TokenUtil},
     },
     transaction::{
-        ParsedALTInstructionData, ParsedALTInstructionType,
+        IxUtils, ParsedALTInstructionData, ParsedALTInstructionType,
         ParsedBpfLoaderUpgradeableInstructionData, ParsedBpfLoaderUpgradeableInstructionType,
         ParsedSPLInstructionData, ParsedSPLInstructionType, ParsedSystemInstructionData,
         ParsedSystemInstructionType, VersionedTransactionResolved,
@@ -205,10 +205,6 @@ impl FeeConfigUtil {
         }
     }
 
-    fn fee_payer_signs(fee_payer: &Pubkey, owner: &Pubkey, multisig_signers: &[Pubkey]) -> bool {
-        owner == fee_payer || multisig_signers.contains(fee_payer)
-    }
-
     fn charged_amount_from(
         outflows: &[ParsedSPLInstructionData],
         fee_payer: &Pubkey,
@@ -219,7 +215,11 @@ impl FeeConfigUtil {
             .filter_map(ParsedSPLInstructionData::token_movement)
             .filter(|movement| {
                 movement.source_address == *account
-                    && Self::fee_payer_signs(fee_payer, &movement.owner, movement.multisig_signers)
+                    && IxUtils::fee_payer_signs(
+                        fee_payer,
+                        &movement.owner,
+                        movement.multisig_signers,
+                    )
             })
             .fold(0u64, |total, movement| total.saturating_add(movement.amount))
     }
@@ -355,7 +355,7 @@ impl FeeConfigUtil {
                 extra_signers,
             } = instruction
             {
-                if Self::fee_payer_signs(fee_payer_pubkey, nonce_authority, extra_signers)
+                if IxUtils::fee_payer_signs(fee_payer_pubkey, nonce_authority, extra_signers)
                     && *new_authority != *fee_payer_pubkey
                 {
                     let lamports = Self::existing_account(rpc_client, nonce_account)
@@ -467,7 +467,7 @@ impl FeeConfigUtil {
                 ..
             } = instruction
             {
-                if !Self::fee_payer_signs(fee_payer_pubkey, authority, multisig_signers)
+                if !IxUtils::fee_payer_signs(fee_payer_pubkey, authority, multisig_signers)
                     || *new_authority == Some(*fee_payer_pubkey)
                 {
                     continue;
@@ -489,7 +489,7 @@ impl FeeConfigUtil {
                                     is_2022,
                                     ..
                                 } if destination_address == account
-                                    && !Self::fee_payer_signs(
+                                    && !IxUtils::fee_payer_signs(
                                         fee_payer_pubkey,
                                         owner,
                                         multisig_signers,
@@ -570,7 +570,7 @@ impl FeeConfigUtil {
                     rpc_client,
                     fee_payer_pubkey,
                     account,
-                    Self::fee_payer_signs(fee_payer_pubkey, owner, multisig_signers),
+                    IxUtils::fee_payer_signs(fee_payer_pubkey, owner, multisig_signers),
                     destination,
                     "SplTokenCloseAccount",
                 )
@@ -672,6 +672,6 @@ impl FeeConfigUtil {
         multisig_signers: &[Pubkey],
         destination: &Pubkey,
     ) -> bool {
-        Self::fee_payer_signs(fee_payer, owner, multisig_signers) && destination != fee_payer
+        IxUtils::fee_payer_signs(fee_payer, owner, multisig_signers) && destination != fee_payer
     }
 }

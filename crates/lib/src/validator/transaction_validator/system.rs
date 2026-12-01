@@ -1,7 +1,7 @@
 use super::TransactionValidator;
 use crate::{
     error::KoraError,
-    transaction::{ParsedSystemInstructionData, ParsedSystemInstructionType},
+    transaction::{IxUtils, ParsedSystemInstructionData, ParsedSystemInstructionType},
 };
 use solana_sdk::pubkey::Pubkey;
 use solana_system_interface::program::ID as SYSTEM_PROGRAM_ID;
@@ -115,13 +115,13 @@ impl TransactionValidator {
 
         deny_fee_payer!(system_instructions, ParsedSystemInstructionType::SystemAdvanceNonceAccount,
             ParsedSystemInstructionData::SystemAdvanceNonceAccount { nonce_authority, extra_signers, .. } =>
-            self.fee_payer_signs(nonce_authority, extra_signers),
+            IxUtils::fee_payer_signs(&self.fee_payer_pubkey, nonce_authority, extra_signers),
             unless self.fee_payer_policy.system.nonce.allow_advance,
             "Fee payer cannot be used for 'System Advance Nonce Account'");
 
         deny_fee_payer!(system_instructions, ParsedSystemInstructionType::SystemAuthorizeNonceAccount,
             ParsedSystemInstructionData::SystemAuthorizeNonceAccount { nonce_authority, extra_signers, .. } =>
-            self.fee_payer_signs(nonce_authority, extra_signers),
+            IxUtils::fee_payer_signs(&self.fee_payer_pubkey, nonce_authority, extra_signers),
             unless self.fee_payer_policy.system.nonce.allow_authorize,
             "Fee payer cannot be used for 'System Authorize Nonce Account'");
 
@@ -129,7 +129,7 @@ impl TransactionValidator {
 
         deny_fee_payer!(system_instructions, ParsedSystemInstructionType::SystemWithdrawNonceAccount,
             ParsedSystemInstructionData::SystemWithdrawNonceAccount { nonce_account, nonce_authority, recipient, extra_signers, .. } =>
-            self.fee_payer_signs(nonce_authority, extra_signers)
+            IxUtils::fee_payer_signs(&self.fee_payer_pubkey, nonce_authority, extra_signers)
                 || *nonce_account == self.fee_payer_pubkey
                 || *recipient == self.fee_payer_pubkey,
             unless self.fee_payer_policy.system.nonce.allow_withdraw,
