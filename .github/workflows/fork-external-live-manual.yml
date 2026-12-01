@@ -105,9 +105,9 @@ jobs:
         uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
         with:
           auth-method: oidc
-          doppler-identity-id: ${{ vars.DOPPLER_SERVICE_IDENTITY_ID }}
+          doppler-identity-id: ${{ vars.DOPPLER_EXTERNAL_LIVE_IDENTITY_ID }}
           doppler-project: ${{ vars.DOPPLER_PROJECT || 'kora' }}
-          doppler-config: ${{ vars.DOPPLER_CONFIG_EXTERNAL_LIVE || vars.DOPPLER_CONFIG_CI || 'stg_github' }}
+          doppler-config: ${{ vars.DOPPLER_CONFIG_EXTERNAL_LIVE }}
           inject-env-vars: false
 
       - name: Run external live tests
