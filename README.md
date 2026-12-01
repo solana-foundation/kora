@@ -60,7 +60,7 @@ cargo install kora-cli
 Basic usage:
 
 ```bash
-kora rpc [OPTIONS] # --help for full list of options
+kora rpc start [OPTIONS] # --help for full list of options
 ```
 
 **[→ Full Documentation](https://launch.solana.com/docs/kora/getting-started)** - Learn how Kora works
@@ -115,7 +115,7 @@ just build
 Basic usage:
 
 ```bash
-kora rpc [OPTIONS]
+kora rpc start [OPTIONS]
 ```
 
 Or for running with a test configuration, run:
