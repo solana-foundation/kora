@@ -128,7 +128,7 @@ get_config = true
 get_payer_signer = true
 ```
 
-All default to `true`. If section is included, ALL methods must be explicitly set.
+The section is optional. Methods that are omitted take their default: `true`, except `estimate_bundle_fee`, `sign_bundle`, and `sign_and_send_bundle`, which default to `false` (bundle methods are opt-in).
 
 ---
 
@@ -146,7 +146,7 @@ block_engine_url = "https://mainnet.block-engine.jito.wtf"
 
 When Jito tips are paid by Kora, set `allow_transfer = true` in `[validation.fee_payer_policy.system]`.
 
-Enables `signBundle`, `signAndSendBundle`, and `estimateBundleFee` RPC methods. Max 5 transactions per bundle.
+Enables bundle support. Max 5 transactions per bundle. The `signBundle`, `signAndSendBundle`, and `estimateBundleFee` RPC methods must also be enabled in `[kora.enabled_methods]`, where they default to `false`.
 
 ---
 
