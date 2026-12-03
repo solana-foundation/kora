@@ -327,9 +327,9 @@ impl FeeConfigUtil {
                 // An Allocate leaves the fee payer holding zeroed data, which the System Program
                 // reads as an uninitialized nonce account that only the nonce account itself needs
                 // to sign for withdrawing, so the fee payer controls it regardless of the authority.
-                let fee_payer_controlled = *nonce_authority == *fee_payer_pubkey
-                    || *nonce_account == *fee_payer_pubkey
-                    || extra_signers.contains(fee_payer_pubkey);
+                let fee_payer_controlled =
+                    IxUtils::fee_payer_signs(fee_payer_pubkey, nonce_authority, extra_signers)
+                        || *nonce_account == *fee_payer_pubkey;
                 if *recipient == *fee_payer_pubkey {
                     // As the recipient the fee payer also signs, which authorizes a withdrawal
                     // from any nonce account whose stored authority it is. Those lamports may
@@ -443,7 +443,9 @@ impl FeeConfigUtil {
         let spl_instructions = transaction.get_or_parse_spl_instructions()?;
         let empty_vec = vec![];
         let mut spl_token_outflows: Vec<ParsedSPLInstructionData> =
-            ParsedSPLInstructionData::iter_token_movements(spl_instructions).cloned().collect();
+            ParsedSPLInstructionData::token_movement_instructions(spl_instructions)
+                .cloned()
+                .collect();
 
         for instruction in spl_instructions
             .get(&ParsedSPLInstructionType::SplTokenSetAuthority)

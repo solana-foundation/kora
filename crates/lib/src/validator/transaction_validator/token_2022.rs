@@ -4,7 +4,7 @@ use crate::{
     error::KoraError,
     token::token::{TokenUtil, TransferHookValidationFlow},
     transaction::{
-        IxUtils, ParsedSPLInstructionData, ParsedSPLInstructionType, Token2022AccountUsagePolicy,
+        ParsedSPLInstructionData, ParsedSPLInstructionType, Token2022AccountUsagePolicy,
         Token2022AuthorityKind, VersionedTransactionResolved,
     },
 };
@@ -22,19 +22,19 @@ impl TransactionValidator {
                 multisig_signers,
                 ..
             } => *payer == self.fee_payer_pubkey
-                || IxUtils::fee_payer_signs(&self.fee_payer_pubkey, owner, multisig_signers),
+                || self.fee_payer_signs(owner, multisig_signers),
             unless self.fee_payer_policy.token_2022.allow_reallocate,
             "Token2022 Reallocate is not allowed when involving fee payer");
 
         deny_fee_payer!(spl_instructions, ParsedSPLInstructionType::SplTokenPause,
             ParsedSPLInstructionData::SplTokenPause { authority, multisig_signers } =>
-            IxUtils::fee_payer_signs(&self.fee_payer_pubkey, authority, multisig_signers),
+            self.fee_payer_signs(authority, multisig_signers),
             unless self.fee_payer_policy.token_2022.allow_freeze_account,
             "Fee payer cannot be used for Token2022 Pause");
 
         deny_fee_payer!(spl_instructions, ParsedSPLInstructionType::SplTokenResume,
             ParsedSPLInstructionData::SplTokenResume { authority, multisig_signers } =>
-            IxUtils::fee_payer_signs(&self.fee_payer_pubkey, authority, multisig_signers),
+            self.fee_payer_signs(authority, multisig_signers),
             unless self.fee_payer_policy.token_2022.allow_thaw_account,
             "Fee payer cannot be used for Token2022 Resume");
 
@@ -65,7 +65,7 @@ impl TransactionValidator {
                 authority,
                 multisig_signers,
                 ..
-            } => IxUtils::fee_payer_signs(&self.fee_payer_pubkey, authority, multisig_signers),
+            } => self.fee_payer_signs(authority, multisig_signers),
             "Fee payer cannot authorize mutable Token2022 TransferHook updates");
 
         Ok(())

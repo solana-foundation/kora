@@ -206,7 +206,7 @@ pub struct TokenMovement<'a> {
 }
 
 impl ParsedSPLInstructionData {
-    pub(crate) fn iter_token_movements(
+    pub(crate) fn token_movement_instructions(
         spl_instructions: &HashMap<ParsedSPLInstructionType, Vec<ParsedSPLInstructionData>>,
     ) -> impl Iterator<Item = &ParsedSPLInstructionData> {
         const MOVEMENT_TYPES: [ParsedSPLInstructionType; 3] = [

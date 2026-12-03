@@ -83,7 +83,7 @@ impl TokenUtil {
 
         let spl_instructions = transaction_resolved.get_or_parse_spl_instructions()?;
 
-        for movement in ParsedSPLInstructionData::iter_token_movements(spl_instructions) {
+        for movement in ParsedSPLInstructionData::token_movement_instructions(spl_instructions) {
             let Some(TokenMovement {
                 owner, multisig_signers, source_address, mint, is_2022, ..
             }) = movement.token_movement()

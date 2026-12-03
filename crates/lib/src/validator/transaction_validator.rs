@@ -244,6 +244,10 @@ impl TransactionValidator {
         Ok(())
     }
 
+    fn fee_payer_signs(&self, authority: &Pubkey, multisig_signers: &[Pubkey]) -> bool {
+        IxUtils::fee_payer_signs(&self.fee_payer_pubkey, authority, multisig_signers)
+    }
+
     fn validate_fee_payer_usage(
         &self,
         config: &Config,
@@ -315,9 +319,7 @@ impl TransactionValidator {
                     account,
                     multisig_signers,
                     ..
-                } if IxUtils::fee_payer_signs(&self.fee_payer_pubkey, owner, multisig_signers) => {
-                    Some(*account)
-                }
+                } if self.fee_payer_signs(owner, multisig_signers) => Some(*account),
                 _ => None,
             })
             .collect();
