@@ -146,7 +146,7 @@ block_engine_url = "https://mainnet.block-engine.jito.wtf"
 
 When Jito tips are paid by Kora, set `allow_transfer = true` in `[validation.fee_payer_policy.system]`.
 
-Enables bundle support. Max 5 transactions per bundle. The `signBundle`, `signAndSendBundle`, and `estimateBundleFee` RPC methods must also be enabled in `[kora.enabled_methods]`, where they default to `false`.
+Enables bundle support. Max 5 transactions per bundle. The `sign_bundle`, `sign_and_send_bundle`, and `estimate_bundle_fee` methods must also be enabled in `[kora.enabled_methods]`, where they default to `false`.
 
 ---
 
