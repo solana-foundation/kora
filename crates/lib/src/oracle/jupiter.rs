@@ -10,6 +10,7 @@ use parking_lot::RwLock;
 use reqwest::{Client, StatusCode};
 use rust_decimal::Decimal;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::Arc};
 use url::{Host, Url};
 
@@ -112,6 +113,31 @@ pub(crate) fn jupiter_api_url_non_https_warning(url: &Url, has_api_key: bool) ->
     ))
 }
 
+/// Compute the price cache source segment for a normalized Jupiter price endpoint URL.
+///
+/// Returns `"jupiter"` for the default endpoint so existing cache keys remain unchanged,
+/// and `"jupiter:<16-hex>"` for custom endpoints so nodes with different `JUPITER_API_URL`
+/// overrides do not share cached prices.
+fn jupiter_price_cache_scope_for_url(normalized_api_url: &str) -> String {
+    let default_url = format!("{}/price/v3", JUPITER_API_URL.trim_end_matches('/'));
+    if normalized_api_url == default_url {
+        PriceSource::Jupiter.as_cache_key().to_string()
+    } else {
+        let digest = Sha256::digest(normalized_api_url.as_bytes());
+        format!("{}:{}", PriceSource::Jupiter.as_cache_key(), hex::encode(&digest[..8]))
+    }
+}
+
+/// Resolve the price cache source segment for `PriceSource::Jupiter` from `JUPITER_API_URL`.
+pub(crate) fn resolve_jupiter_price_cache_scope() -> Result<String, KoraError> {
+    let parsed = match get_jupiter_api_url_from_env().map_err(KoraError::ConfigError)? {
+        Some(raw_url) => parse_jupiter_api_url(&raw_url).map_err(KoraError::ConfigError)?,
+        None => parse_jupiter_api_url(JUPITER_API_URL).map_err(KoraError::ConfigError)?,
+    };
+    let normalized = JupiterPriceOracle::build_price_api_url(&parsed);
+    Ok(jupiter_price_cache_scope_for_url(&normalized))
+}
+
 type JupiterResponse = HashMap<String, JupiterPriceData>;
 
 #[derive(Debug, Deserialize)]
@@ -186,6 +212,11 @@ impl JupiterPriceOracle {
         } else {
             format!("{trimmed}/price/v3")
         }
+    }
+
+    #[cfg(not(test))]
+    pub(crate) fn cache_scope(&self) -> String {
+        jupiter_price_cache_scope_for_url(&self.api_url)
     }
 }
 

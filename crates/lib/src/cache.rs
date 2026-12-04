@@ -10,12 +10,15 @@ use tokio::sync::{Mutex, OnceCell};
 use crate::{
     config::Config,
     error::KoraError,
-    oracle::{PriceSource, RetryingPriceOracle, TokenPrice},
+    oracle::{
+        jupiter::resolve_jupiter_price_cache_scope, PriceOracle, PriceSource, RetryingPriceOracle,
+        TokenPrice,
+    },
     sanitize_error,
 };
 
 #[cfg(not(test))]
-use crate::oracle::get_price_oracle;
+use crate::oracle::{get_price_oracle, jupiter::JupiterPriceOracle};
 #[cfg(not(test))]
 use crate::state::get_config;
 
@@ -38,10 +41,16 @@ const PRICE_ORACLE_BASE_DELAY: Duration = Duration::from_secs(1);
 static CACHE_POOL: OnceCell<Option<Pool>> = OnceCell::const_new();
 static CLUSTER_NAMESPACE: OnceCell<String> = OnceCell::const_new();
 
+struct InitializedPriceOracle {
+    source: PriceSource,
+    cache_scope: String,
+    oracle: Arc<RetryingPriceOracle>,
+}
+
 /// Process-wide price oracle. Held as an `Arc` so the inner `reqwest::Client`
 /// (and its connection pool) is reused across all cache misses instead of
 /// being rebuilt per request.
-static PRICE_ORACLE: OnceCell<(PriceSource, Arc<RetryingPriceOracle>)> = OnceCell::const_new();
+static PRICE_ORACLE: OnceCell<InitializedPriceOracle> = OnceCell::const_new();
 
 /// Per-mint locks used to coalesce concurrent oracle fetches for the same
 /// price key (singleflight). Without this, a TTL expiry under load triggers
@@ -357,15 +366,52 @@ impl CacheUtil {
         Ok(())
     }
 
-    /// Cache key for a token price. Includes the `PriceSource` so entries
-    /// written by one oracle (e.g. Mock) are not served when the node is
-    /// reconfigured to a different source (e.g. Jupiter) against the same
-    /// Redis instance.
-    fn get_price_key(mint_address: &str, source: &PriceSource) -> String {
-        Self::namespaced(format!(
-            "{PRICE_CACHE_KEY_PREFIX}:{}:{mint_address}",
-            source.as_cache_key()
-        ))
+    /// Resolve the cache key source segment for `source`. For `PriceSource::Jupiter`,
+    /// custom `JUPITER_API_URL` overrides include a deterministic hash of the normalized
+    /// endpoint so nodes pointing at different feeds do not share cached prices.
+    fn resolve_price_cache_scope(source: &PriceSource) -> Result<String, KoraError> {
+        match source {
+            PriceSource::Jupiter => resolve_jupiter_price_cache_scope(),
+            PriceSource::Mock => Ok(source.as_cache_key().to_string()),
+        }
+    }
+
+    fn get_price_key_for_scope(mint_address: &str, scope: &str) -> String {
+        Self::namespaced(format!("{PRICE_CACHE_KEY_PREFIX}:{scope}:{mint_address}"))
+    }
+
+    /// Cache key for a token price. Includes the `PriceSource` (and a hash of the
+    /// normalized endpoint when `JUPITER_API_URL` overrides the default) so entries
+    /// written by one oracle or endpoint are not served to another sharing Redis.
+    #[cfg(test)]
+    fn get_price_key(mint_address: &str, source: &PriceSource) -> Result<String, KoraError> {
+        let scope = Self::resolve_price_cache_scope(source)?;
+        Ok(Self::get_price_key_for_scope(mint_address, &scope))
+    }
+
+    #[cfg(not(test))]
+    fn build_price_oracle(
+        source: &PriceSource,
+    ) -> Result<(String, Arc<dyn PriceOracle + Send + Sync>), KoraError> {
+        match source {
+            PriceSource::Jupiter => {
+                let jupiter = JupiterPriceOracle::new()?;
+                let cache_scope = jupiter.cache_scope();
+                Ok((cache_scope, Arc::new(jupiter)))
+            }
+            PriceSource::Mock => {
+                Ok((source.as_cache_key().to_string(), get_price_oracle(source.clone())?))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn build_price_oracle(
+        source: &PriceSource,
+    ) -> Result<(String, Arc<dyn PriceOracle + Send + Sync>), KoraError> {
+        let cache_scope = Self::resolve_price_cache_scope(source)?;
+        let inner = get_price_oracle(source.clone())?;
+        Ok((cache_scope, inner))
     }
 
     /// Return the process-wide `RetryingPriceOracle`, building it on first use.
@@ -375,38 +421,39 @@ impl CacheUtil {
     /// failure the cell is left empty so a later call can retry.
     async fn get_price_oracle_singleton(
         config: &Config,
-    ) -> Result<Arc<RetryingPriceOracle>, KoraError> {
+    ) -> Result<&'static InitializedPriceOracle, KoraError> {
         let requested = &config.validation.price_source;
-        let (initialized, oracle) = PRICE_ORACLE
+        let entry = PRICE_ORACLE
             .get_or_try_init(|| async {
                 let source = config.validation.price_source.clone();
-                let inner = get_price_oracle(source.clone())?;
-                Ok::<_, KoraError>((
+                let (cache_scope, inner) = Self::build_price_oracle(&source)?;
+                Ok::<_, KoraError>(InitializedPriceOracle {
                     source,
-                    Arc::new(RetryingPriceOracle::new(
+                    cache_scope,
+                    oracle: Arc::new(RetryingPriceOracle::new(
                         PRICE_ORACLE_MAX_RETRIES,
                         PRICE_ORACLE_BASE_DELAY,
                         inner,
                     )),
-                ))
+                })
             })
             .await?;
-        if initialized != requested {
+        if &entry.source != requested {
             log::warn!(
                 "Price oracle already initialized with {:?}; ignoring request for {:?}. \
                  The price_source is fixed for the lifetime of the process.",
-                initialized,
+                entry.source,
                 requested
             );
         }
-        Ok(oracle.clone())
+        Ok(entry)
     }
 
-    /// Get (or insert) the lock that serializes oracle fetches for `mint`.
-    async fn get_price_fetch_lock(mint: &str) -> Arc<Mutex<()>> {
+    /// Get (or insert) the lock that serializes oracle fetches for `price_key`.
+    async fn get_price_fetch_lock(price_key: &str) -> Arc<Mutex<()>> {
         let map_cell = PRICE_FETCH_LOCKS.get_or_init(|| async { Mutex::new(HashMap::new()) }).await;
         let mut map = map_cell.lock().await;
-        map.entry(mint.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+        map.entry(price_key.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
     }
 
     /// Read cached prices for the given mints from Redis. Mints with no entry
@@ -418,14 +465,14 @@ impl CacheUtil {
     /// the request.
     async fn get_prices_from_cache(
         pool: &Pool,
-        source: &PriceSource,
+        cache_scope: &str,
         mint_addresses: &[String],
         min_fresh_block_id: Option<u64>,
     ) -> Result<(HashMap<String, TokenPrice>, Vec<String>), KoraError> {
         let mut conn = Self::get_connection(pool).await?;
 
         let keys: Vec<String> =
-            mint_addresses.iter().map(|m| Self::get_price_key(m, source)).collect();
+            mint_addresses.iter().map(|m| Self::get_price_key_for_scope(m, cache_scope)).collect();
 
         // MGET returns Vec<Option<String>> aligned with the input keys.
         let raw: Vec<Option<String>> = conn.mget(&keys).await.map_err(|e| {
@@ -460,7 +507,7 @@ impl CacheUtil {
 
     async fn set_prices_in_cache(
         pool: &Pool,
-        source: &PriceSource,
+        cache_scope: &str,
         prices: &HashMap<String, TokenPrice>,
         ttl: u64,
     ) -> Result<(), KoraError> {
@@ -479,7 +526,7 @@ impl CacheUtil {
                     continue;
                 }
             };
-            let key = Self::get_price_key(mint, source);
+            let key = Self::get_price_key_for_scope(mint, cache_scope);
             pipe.set_ex(&key, serialized, ttl);
         }
 
@@ -546,34 +593,52 @@ impl CacheUtil {
         let Some(pool) = Self::pool(config).filter(|_| config.kora.cache.price_ttl != 0) else {
             return Self::get_price_oracle_singleton(config)
                 .await?
+                .oracle
                 .get_token_prices(mint_addresses)
                 .await;
         };
 
         let min_fresh_block_id = Self::min_fresh_price_block_id(rpc_client, config).await?;
         let source = &config.validation.price_source;
+        let cache_scope = match PRICE_ORACLE.get() {
+            Some(entry) => entry.cache_scope.clone(),
+            None => Self::resolve_price_cache_scope(source)?,
+        };
 
         // Try cache first; on errors, fall through to a full live fetch.
-        let (mut hits, misses) =
-            match Self::get_prices_from_cache(pool, source, mint_addresses, min_fresh_block_id)
-                .await
-            {
-                Ok(result) => result,
-                Err(e) => {
-                    log::warn!("Failed to read prices from cache, falling back to oracle: {e}");
-                    return Self::get_price_oracle_singleton(config)
-                        .await?
-                        .get_token_prices(mint_addresses)
-                        .await;
-                }
-            };
+        let (hits, misses) = match Self::get_prices_from_cache(
+            pool,
+            &cache_scope,
+            mint_addresses,
+            min_fresh_block_id,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(e) => {
+                log::warn!("Failed to read prices from cache, falling back to oracle: {e}");
+                return Self::get_price_oracle_singleton(config)
+                    .await?
+                    .oracle
+                    .get_token_prices(mint_addresses)
+                    .await;
+            }
+        };
 
         if misses.is_empty() {
             return Ok(hits);
         }
 
+        let entry = Self::get_price_oracle_singleton(config).await?;
+        let (mut hits, misses) = if entry.cache_scope == cache_scope {
+            (hits, misses)
+        } else {
+            (HashMap::new(), mint_addresses.to_vec())
+        };
+
         let fetched =
-            Self::fetch_misses_with_singleflight(config, pool, misses, min_fresh_block_id).await?;
+            Self::fetch_misses_with_singleflight(config, pool, entry, misses, min_fresh_block_id)
+                .await?;
         hits.extend(fetched);
         Ok(hits)
     }
@@ -588,6 +653,7 @@ impl CacheUtil {
     async fn fetch_misses_with_singleflight(
         config: &Config,
         pool: &Pool,
+        entry: &InitializedPriceOracle,
         misses: Vec<String>,
         min_fresh_block_id: Option<u64>,
     ) -> Result<HashMap<String, TokenPrice>, KoraError> {
@@ -595,32 +661,36 @@ impl CacheUtil {
         sorted_misses.sort();
         sorted_misses.dedup();
 
+        let cache_scope = &entry.cache_scope;
         let mut guards = Vec::with_capacity(sorted_misses.len());
         for mint in &sorted_misses {
-            let lock = Self::get_price_fetch_lock(mint).await;
+            let key = Self::get_price_key_for_scope(mint, cache_scope);
+            let lock = Self::get_price_fetch_lock(&key).await;
             guards.push(lock.lock_owned().await);
         }
 
-        let source = &config.validation.price_source;
-
         // Re-read the cache while holding the locks: prior leaders may have
         // populated some keys while we waited.
-        let (mut hits, still_missing) =
-            match Self::get_prices_from_cache(pool, source, &sorted_misses, min_fresh_block_id)
-                .await
-            {
-                Ok(result) => result,
-                Err(e) => {
-                    log::warn!("Failed to re-read prices from cache after lock acquisition: {e}");
-                    (HashMap::new(), sorted_misses)
-                }
-            };
+        let (mut hits, still_missing) = match Self::get_prices_from_cache(
+            pool,
+            cache_scope,
+            &sorted_misses,
+            min_fresh_block_id,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(e) => {
+                log::warn!("Failed to re-read prices from cache after lock acquisition: {e}");
+                (HashMap::new(), sorted_misses)
+            }
+        };
 
         if !still_missing.is_empty() {
-            let oracle = Self::get_price_oracle_singleton(config).await?;
-            let fetched = oracle.get_token_prices(&still_missing).await?;
+            let fetched = entry.oracle.get_token_prices(&still_missing).await?;
             if let Err(e) =
-                Self::set_prices_in_cache(pool, source, &fetched, config.kora.cache.price_ttl).await
+                Self::set_prices_in_cache(pool, cache_scope, &fetched, config.kora.cache.price_ttl)
+                    .await
             {
                 log::warn!("Failed to cache fetched prices: {e}");
             }
@@ -860,13 +930,89 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn test_get_price_key_format() {
+        use crate::oracle::jupiter::JupiterEnvGuard;
+
+        let _guard = JupiterEnvGuard::clear();
         let mint = Pubkey::new_unique().to_string();
-        let jupiter_key = CacheUtil::get_price_key(&mint, &PriceSource::Jupiter);
-        let mock_key = CacheUtil::get_price_key(&mint, &PriceSource::Mock);
+
+        let jupiter_key = CacheUtil::get_price_key(&mint, &PriceSource::Jupiter).unwrap();
+        let mock_key = CacheUtil::get_price_key(&mint, &PriceSource::Mock).unwrap();
         assert_eq!(jupiter_key, format!("kora:price:jupiter:{mint}"));
         assert_eq!(mock_key, format!("kora:price:mock:{mint}"));
         assert_ne!(jupiter_key, mock_key);
+
+        // Explicit default Jupiter URL forms preserve backwards-compatible key format
+        for default_form in [
+            "https://api.jup.ag",
+            "https://api.jup.ag/",
+            "https://api.jup.ag/price/v3",
+            "https://API.JUP.AG:443/price/v3/",
+        ] {
+            std::env::set_var("JUPITER_API_URL", default_form);
+            assert_eq!(
+                CacheUtil::get_price_key(&mint, &PriceSource::Jupiter).unwrap(),
+                format!("kora:price:jupiter:{mint}"),
+                "expected default key for '{default_form}'"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_get_price_key_namespaces_custom_jupiter_url() {
+        use crate::oracle::jupiter::JupiterEnvGuard;
+
+        let _guard = JupiterEnvGuard::clear();
+        let mint = Pubkey::new_unique().to_string();
+        let default_key = CacheUtil::get_price_key(&mint, &PriceSource::Jupiter).unwrap();
+
+        // Equivalent custom URL forms normalize to the exact same hashed key
+        std::env::set_var("JUPITER_API_URL", "https://proxy.example.com");
+        let proxy_base = CacheUtil::get_price_key(&mint, &PriceSource::Jupiter).unwrap();
+        assert_ne!(proxy_base, default_key);
+        let hash_segment = proxy_base
+            .strip_prefix("kora:price:jupiter:")
+            .and_then(|s| s.strip_suffix(&format!(":{mint}")))
+            .expect("custom Jupiter cache key should include hashed endpoint segment");
+        assert_eq!(hash_segment.len(), 16);
+        assert!(hash_segment.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+
+        for equivalent in [
+            "https://proxy.example.com/",
+            "https://proxy.example.com/price/v3",
+            "https://proxy.example.com/price/v3/",
+            "https://PROXY.EXAMPLE.COM:443/price/v3",
+        ] {
+            std::env::set_var("JUPITER_API_URL", equivalent);
+            assert_eq!(
+                CacheUtil::get_price_key(&mint, &PriceSource::Jupiter).unwrap(),
+                proxy_base,
+                "expected identical cache key for equivalent URL '{equivalent}'"
+            );
+        }
+
+        // Distinct endpoints produce distinct keys
+        std::env::set_var("JUPITER_API_URL", "https://other.example.com");
+        let other_key = CacheUtil::get_price_key(&mint, &PriceSource::Jupiter).unwrap();
+        assert_ne!(other_key, proxy_base);
+        assert_ne!(other_key, default_key);
+
+        // Mock source is unaffected even when JUPITER_API_URL is set or invalid
+        assert_eq!(
+            CacheUtil::get_price_key(&mint, &PriceSource::Mock).unwrap(),
+            format!("kora:price:mock:{mint}")
+        );
+        std::env::set_var("JUPITER_API_URL", "not-a-url");
+        assert_eq!(
+            CacheUtil::get_price_key(&mint, &PriceSource::Mock).unwrap(),
+            format!("kora:price:mock:{mint}")
+        );
+        assert!(matches!(
+            CacheUtil::get_price_key(&mint, &PriceSource::Jupiter),
+            Err(KoraError::ConfigError(_))
+        ));
     }
 
     #[tokio::test]
