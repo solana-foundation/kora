@@ -5,7 +5,13 @@ use crate::{
         BPF_LOADER_UPGRADEABLE_PROGRAM_ID, LIGHTHOUSE_PROGRAM_ID, LOADER_V4_PROGRAM_ID,
         STAKE_PROGRAM_ID, VOTE_PROGRAM_ID,
     },
-    oracle::PriceSource,
+    oracle::{
+        jupiter::{
+            get_jupiter_api_key_from_env, get_jupiter_api_url_from_env,
+            jupiter_api_url_non_https_warning, parse_jupiter_api_url,
+        },
+        PriceSource,
+    },
 };
 use solana_sdk::pubkey::Pubkey;
 use solana_system_interface::program::ID as SYSTEM_PROGRAM_ID;
@@ -52,12 +58,27 @@ impl ConfigValidator {
             warnings.push("Using Mock price source - not suitable for production".to_string());
         }
 
-        if matches!(config.validation.price_source, PriceSource::Jupiter)
-            && std::env::var("JUPITER_API_KEY").is_err()
-        {
-            errors.push(
-                "JUPITER_API_KEY environment variable not set. Required when price_source = Jupiter".to_string()
-            );
+        if matches!(config.validation.price_source, PriceSource::Jupiter) {
+            let api_key = get_jupiter_api_key_from_env();
+            match get_jupiter_api_url_from_env() {
+                Ok(Some(raw_url)) => match parse_jupiter_api_url(&raw_url) {
+                    Ok(parsed) => {
+                        if let Some(warning) =
+                            jupiter_api_url_non_https_warning(&parsed, api_key.is_some())
+                        {
+                            warnings.push(warning);
+                        }
+                    }
+                    Err(e) => errors.push(e),
+                },
+                Ok(None) if api_key.is_none() => {
+                    errors.push(
+                        "JUPITER_API_KEY environment variable not set. Required when price_source = Jupiter and JUPITER_API_URL is not set".to_string(),
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => errors.push(e),
+            }
         }
 
         if config.validation.allow_durable_transactions {

@@ -146,6 +146,7 @@ fn workspace_path(relative: &str) -> PathBuf {
 #[ctor::ctor]
 fn set_local_key_env_vars() {
     dotenv::dotenv().ok();
+    std::env::remove_var("JUPITER_API_URL");
     for (env_var, filename) in LOCAL_KEY_ENV_FILES {
         let key = read_local_key(filename).expect("failed to read local test keypair");
         std::env::set_var(env_var, key);
@@ -258,7 +259,8 @@ fn kora_command(config: &Path, rpc_url: &str) -> Result<Command> {
         .arg(rpc_url)
         .env("KORA_PRIVATE_KEY", read_local_key("fee-payer-local.json")?)
         .env("KORA_PRIVATE_KEY_2", read_local_key("signer2-local.json")?)
-        .env_remove("KORA_REDIS_URL");
+        .env_remove("KORA_REDIS_URL")
+        .env_remove("JUPITER_API_URL");
 
     if let Ok(jupiter_key) = std::env::var("JUPITER_API_KEY") {
         cmd.env("JUPITER_API_KEY", jupiter_key);
