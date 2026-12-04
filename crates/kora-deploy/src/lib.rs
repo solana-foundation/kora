@@ -162,49 +162,24 @@ impl<'a> DeployCtx<'a> {
     }
 }
 
-macro_rules! cleanup_buffer {
-    ($msg:expr, $ctx:expr, $buffer:expr, $kora_pubkey:expr) => {
-        if $ctx.cleanup_on_failure {
-            println!("{}, attempting to close buffer for cleanup...", $msg);
-            let mut close_ix = loader_v3::close_any(
-                &$buffer.pubkey(),
-                $kora_pubkey,
-                Some($kora_pubkey),
-                None,
+async fn cleanup_buffer(msg: &str, ctx: &DeployCtx<'_>, buffer: &Keypair, kora_pubkey: &Pubkey) {
+    if !ctx.cleanup_on_failure {
+        return;
+    }
+    println!("{msg}, attempting to close buffer for cleanup...");
+    let mut close_ix = loader_v3::close_any(&buffer.pubkey(), kora_pubkey, Some(kora_pubkey), None);
+    mark_signer(&mut close_ix, &buffer.pubkey());
+    match submit(ctx.http, ctx.kora_url, ctx.user_id, ctx.rpc, kora_pubkey, &[close_ix], &[buffer])
+        .await
+    {
+        Ok(()) => remove_state_file(ctx.state_path, "Buffer closed successfully"),
+        Err(e) => {
+            println!(
+                "failed to close buffer: {}; keeping state file for manual recovery",
+                sanitize_error!(e)
             );
-            mark_signer(&mut close_ix, &$buffer.pubkey());
-            match submit_returning_signature(
-                $ctx.http,
-                $ctx.kora_url,
-                $ctx.user_id,
-                $ctx.rpc,
-                $kora_pubkey,
-                &[close_ix],
-                &[$buffer],
-            )
-            .await
-            {
-                Ok(_) => {
-                    let state_path = $ctx.state_path;
-                    if state_path.exists() {
-                        if let Err(err) = fs::remove_file(state_path) {
-                            println!(
-                                "Buffer closed successfully, but failed to delete state file: {}. Please manually delete {} to start a fresh deployment.",
-                                err,
-                                state_path.display()
-                            );
-                        }
-                    }
-                }
-                Err(e) => {
-                    println!(
-                        "failed to close buffer: {}; keeping state file for manual recovery",
-                        sanitize_error!(e)
-                    );
-                }
-            }
         }
-    };
+    }
 }
 
 fn read_program_binary(path: &Path) -> Result<(Vec<u8>, String)> {
@@ -249,7 +224,7 @@ async fn deploy_inner(ctx: &DeployCtx<'_>, cfg: &DeployConfig<'_>) -> Result<Dep
             .is_some();
         if is_already_live {
             println!("Program {} is already live, skipping deployment.", program.pubkey());
-            remove_state_file_on_success(ctx.state_path, "Deploy");
+            remove_state_file(ctx.state_path, "Deploy succeeded");
             return Ok(DeployResult {
                 kora_pubkey,
                 program: program.pubkey(),
@@ -405,7 +380,7 @@ async fn load_or_init_deploy_state(
         new_state.save(state_path).context("failed to save initial deploy state")?;
 
         if let Err(e) = create_buffer_account(ctx, &kora_pubkey, &buffer, bytes.len()).await {
-            cleanup_buffer!("failed to create buffer account", ctx, &buffer, &kora_pubkey);
+            cleanup_buffer("failed to create buffer account", ctx, &buffer, &kora_pubkey).await;
             return Err(e.context("failed to create buffer account"));
         }
 
@@ -465,12 +440,13 @@ async fn handle_state_invariant_violation(
             );
         }
         StateInvariantViolation::ChunkOverflow { written, total } => {
-            cleanup_buffer!(
+            cleanup_buffer(
                 "written_chunks exceeds chunk_count (corrupted state or smaller .so file)",
                 ctx,
                 buffer,
-                kora_pubkey
-            );
+                kora_pubkey,
+            )
+            .await;
 
             let cleanup_status = if ctx.cleanup_on_failure {
                 "Buffer cleanup was attempted."
@@ -661,7 +637,7 @@ async fn load_or_init_upgrade_state(
         new_state.save(state_path).context("failed to save initial upgrade state")?;
 
         if let Err(e) = create_buffer_account(ctx, &kora_pubkey, &buffer, bytes.len()).await {
-            cleanup_buffer!("failed to create buffer account", ctx, &buffer, &kora_pubkey);
+            cleanup_buffer("failed to create buffer account", ctx, &buffer, &kora_pubkey).await;
             return Err(e.context("failed to create buffer account"));
         }
 
@@ -690,7 +666,7 @@ async fn write_chunks<S: ChunkWriterState>(
                 written_chunks += ixs.len();
                 state.set_written_chunks(written_chunks);
                 if let Err(e) = state.save(state_path) {
-                    cleanup_buffer!("failed to save chunk state", ctx, buffer, kora_pubkey);
+                    cleanup_buffer("failed to save chunk state", ctx, buffer, kora_pubkey).await;
                     return Err(e.context("failed to save state after chunk write"));
                 }
                 if written_chunks % 25 < ixs.len() || written_chunks == chunk_count {
@@ -698,7 +674,7 @@ async fn write_chunks<S: ChunkWriterState>(
                 }
             }
             Err(e) => {
-                cleanup_buffer!("chunk write failed", ctx, buffer, kora_pubkey);
+                cleanup_buffer("chunk write failed", ctx, buffer, kora_pubkey).await;
                 return Err(e.context("failed to write chunk"));
             }
         }
@@ -706,11 +682,11 @@ async fn write_chunks<S: ChunkWriterState>(
     Ok(())
 }
 
-fn remove_state_file_on_success(state_path: &Path, action: &str) {
+fn remove_state_file(state_path: &Path, outcome: &str) {
     if state_path.exists() {
         if let Err(err) = fs::remove_file(state_path) {
             println!(
-                "{action} succeeded, but failed to delete state file: {err}. Please manually delete {} to start a fresh deployment.",
+                "{outcome}, but failed to delete state file: {err}. Please manually delete {} to start a fresh deployment.",
                 state_path.display()
             );
         }
@@ -765,11 +741,11 @@ async fn finalize_deploy(
     .await
     {
         Ok(_) => {
-            remove_state_file_on_success(state_path, "Deploy");
+            remove_state_file(state_path, "Deploy succeeded");
             Ok(())
         }
         Err(e) => {
-            cleanup_buffer!("deploy transaction failed", ctx, buffer, kora_pubkey);
+            cleanup_buffer("deploy transaction failed", ctx, buffer, kora_pubkey).await;
             Err(anyhow::anyhow!(
                 "Failed to submit deploy transaction for {}: {}. \n\
                 Verify status: `solana program show {}`",
@@ -837,7 +813,7 @@ async fn check_upgrade_already_landed(
 
     if is_landed {
         println!("Program {program} is already upgraded, skipping upgrade transaction.");
-        remove_state_file_on_success(ctx.state_path, "Upgrade");
+        remove_state_file(ctx.state_path, "Upgrade succeeded");
         Ok(true)
     } else if state.written_chunks == 0 {
         bail!(
@@ -931,11 +907,11 @@ async fn finalize_upgrade(
     .await
     {
         Ok(sig) => {
-            remove_state_file_on_success(state_path, "Upgrade");
+            remove_state_file(state_path, "Upgrade succeeded");
             Ok(sig)
         }
         Err(e) => {
-            cleanup_buffer!("upgrade transaction failed", ctx, buffer, kora_pubkey);
+            cleanup_buffer("upgrade transaction failed", ctx, buffer, kora_pubkey).await;
             Err(anyhow::anyhow!(
                 "Failed to submit upgrade transaction for {program}: {}. \n\
                 Verify status: `solana program show {program}`",
