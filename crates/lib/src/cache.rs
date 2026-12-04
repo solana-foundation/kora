@@ -370,7 +370,8 @@ impl CacheUtil {
 
     /// Return the process-wide `RetryingPriceOracle`, building it on first use.
     ///
-    /// Initialization is fallible (Jupiter requires `JUPITER_API_KEY`); on
+    /// Initialization is fallible (Jupiter requires `JUPITER_API_KEY` unless
+    /// `JUPITER_API_URL` is set, and validates `JUPITER_API_URL` if provided); on
     /// failure the cell is left empty so a later call can retry.
     async fn get_price_oracle_singleton(
         config: &Config,
