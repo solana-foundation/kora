@@ -340,7 +340,7 @@ pub struct SystemInstructionPolicy {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct NonceInstructionPolicy {
     /// Allow fee payer to be set as the nonce authority in InitializeNonceAccount instructions
     pub allow_initialize: bool,
@@ -355,7 +355,7 @@ pub struct NonceInstructionPolicy {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct SplTokenInstructionPolicy {
     /// Allow fee payer to be the owner in SPL Token Transfer/TransferChecked instructions
     pub allow_transfer: bool,
@@ -387,10 +387,8 @@ pub struct SplTokenInstructionPolicy {
     /// Allow fee payer to be the freeze authority in SPL Token ThawAccount instructions
     pub allow_thaw_account: bool,
     /// Allow fee payer to be the authority in SPL Token WithdrawExcessLamports instructions
-    #[serde(default)]
     pub allow_withdraw_excess_lamports: bool,
     /// Allow fee payer to be the authority in SPL Token UnwrapLamports instructions
-    #[serde(default)]
     pub allow_unwrap_lamports: bool,
 }
 
@@ -1560,6 +1558,46 @@ allow_reallocate = true
 
         assert!(config.validation.fee_payer_policy.token_2022.allow_reallocate);
         assert!(!config.validation.fee_payer_policy.token_2022.allow_transfer);
+    }
+
+    #[test]
+    fn test_fee_payer_policy_spl_token_partial_table_uses_defaults() {
+        let mut toml_content = ConfigBuilder::new().build_toml();
+        toml_content.push_str(
+            r#"
+[validation.fee_payer_policy.spl_token]
+allow_transfer = true
+"#,
+        );
+
+        let config: Config = toml::from_str(&toml_content)
+            .expect("Config with partial [validation.fee_payer_policy.spl_token] should parse");
+
+        assert!(config.validation.fee_payer_policy.spl_token.allow_transfer);
+        assert!(!config.validation.fee_payer_policy.spl_token.allow_burn);
+        assert!(!config.validation.fee_payer_policy.spl_token.allow_close_account);
+        assert!(!config.validation.fee_payer_policy.spl_token.allow_withdraw_excess_lamports);
+        assert!(!config.validation.fee_payer_policy.spl_token.allow_unwrap_lamports);
+    }
+
+    #[test]
+    fn test_fee_payer_policy_nonce_partial_table_uses_defaults() {
+        let mut toml_content = ConfigBuilder::new().build_toml();
+        toml_content.push_str(
+            r#"
+[validation.fee_payer_policy.system.nonce]
+allow_advance = true
+"#,
+        );
+
+        let config: Config = toml::from_str(&toml_content)
+            .expect("Config with partial [validation.fee_payer_policy.system.nonce] should parse");
+
+        assert!(config.validation.fee_payer_policy.system.nonce.allow_advance);
+        assert!(!config.validation.fee_payer_policy.system.nonce.allow_initialize);
+        assert!(!config.validation.fee_payer_policy.system.nonce.allow_withdraw);
+        assert!(!config.validation.fee_payer_policy.system.nonce.allow_authorize);
+        assert!(!config.validation.fee_payer_policy.system.allow_assign);
     }
 
     #[test]
