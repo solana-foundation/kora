@@ -72,6 +72,14 @@ impl IxUtils {
         })
     }
 
+    pub(crate) fn fee_payer_signs(
+        fee_payer: &Pubkey,
+        authority: &Pubkey,
+        multisig_signers: &[Pubkey],
+    ) -> bool {
+        authority == fee_payer || multisig_signers.contains(fee_payer)
+    }
+
     fn extract_multisig_signers(instruction: &Instruction, skip: usize) -> Vec<Pubkey> {
         instruction.accounts.iter().skip(skip).map(|a| a.pubkey).collect()
     }

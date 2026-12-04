@@ -7,7 +7,7 @@ use crate::{
         spl_token_2022::{Token2022Extensions, Token2022Mint},
         spl_token_2022_util::{MintExtension, ParsedExtension},
     },
-    transaction::{ParsedSPLInstructionData, TokenMovement},
+    transaction::{IxUtils, ParsedSPLInstructionData, TokenMovement},
     CacheUtil,
 };
 use rust_decimal::{
@@ -354,7 +354,7 @@ impl TokenUtil {
                 ..
             }) = transfer.token_movement()
             {
-                if owner == *fee_payer || multisig_signers.contains(fee_payer) {
+                if IxUtils::fee_payer_signs(fee_payer, &owner, multisig_signers) {
                     let mint_pubkey = if let Some(m) = mint {
                         m
                     } else {

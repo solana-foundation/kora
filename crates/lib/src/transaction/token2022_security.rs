@@ -1,7 +1,11 @@
 use solana_sdk::{instruction::Instruction, pubkey::Pubkey};
 use spl_token_2022_interface::{extension::ExtensionType, instruction::TokenInstruction};
 
-use crate::{error::KoraError, sanitize_error, transaction::TOKEN_2022_BATCH_UNSUPPORTED};
+use crate::{
+    error::KoraError,
+    sanitize_error,
+    transaction::{IxUtils, TOKEN_2022_BATCH_UNSUPPORTED},
+};
 
 mod extensions;
 mod interface;
@@ -47,7 +51,14 @@ pub enum Token2022AuthorityKind {
 
 impl Token2022SecurityInstruction {
     pub fn uses_fee_payer_as_current_extension_authority(&self, fee_payer: &Pubkey) -> bool {
-        self.update_authority == Some(*fee_payer) || self.multisig_signers.contains(fee_payer)
+        match self.update_authority {
+            Some(authority) => {
+                IxUtils::fee_payer_signs(fee_payer, &authority, &self.multisig_signers)
+            }
+            // Parser invariant: `None` implies no signers. Keep the signer check so a directly
+            // constructed instruction cannot bypass the guard.
+            None => self.multisig_signers.contains(fee_payer),
+        }
     }
 
     pub fn find_planted_fee_payer_authority(

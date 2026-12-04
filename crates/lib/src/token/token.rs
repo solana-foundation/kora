@@ -782,16 +782,18 @@ mod tests_token {
         validate_fee_payer_token_use_against_blocked_transfer_fee_mint(
             blocked_mint_extensions,
             fee_payer_is_owner,
-            |source, mint, owner| {
+            false,
+            |source, mint, owner, multisig_signers| {
                 let program_id = spl_token_2022_interface::id();
                 let destination = Pubkey::new_unique();
                 if with_fee {
                     spl_token_2022_interface::extension::transfer_fee::instruction::transfer_checked_with_fee(
-                        &program_id, source, mint, &destination, owner, &[], 1_000, 6, 0,
+                        &program_id, source, mint, &destination, owner, multisig_signers, 1_000, 6,
+                        0,
                     )
                 } else {
                     spl_token_2022_interface::instruction::transfer_checked(
-                        &program_id, source, mint, &destination, owner, &[], 1_000, 6,
+                        &program_id, source, mint, &destination, owner, multisig_signers, 1_000, 6,
                     )
                 }
                 .unwrap()
@@ -803,7 +805,8 @@ mod tests_token {
     async fn validate_fee_payer_token_use_against_blocked_transfer_fee_mint(
         blocked_mint_extensions: Vec<String>,
         fee_payer_is_owner: bool,
-        build_instruction: impl Fn(&Pubkey, &Pubkey, &Pubkey) -> Instruction,
+        fee_payer_is_multisig_signer: bool,
+        build_instruction: impl Fn(&Pubkey, &Pubkey, &Pubkey, &[&Pubkey]) -> Instruction,
     ) -> Result<(), KoraError> {
         let _lock = ConfigMockBuilder::new()
             .with_cache_enabled(false)
@@ -813,7 +816,9 @@ mod tests_token {
         let fee_payer = Pubkey::new_unique();
         let owner = if fee_payer_is_owner { fee_payer } else { Pubkey::new_unique() };
         let mint = Pubkey::new_unique();
-        let instruction = build_instruction(&Pubkey::new_unique(), &mint, &owner);
+        let multisig_signers = if fee_payer_is_multisig_signer { vec![&fee_payer] } else { vec![] };
+        let instruction =
+            build_instruction(&Pubkey::new_unique(), &mint, &owner, &multisig_signers);
         let message = VersionedMessage::Legacy(Message::new(&[instruction], Some(&fee_payer)));
         let mut transaction_resolved =
             TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
@@ -853,46 +858,52 @@ mod tests_token {
     #[tokio::test]
     async fn test_fee_payer_token2022_burn_and_approve_reject_blocked_mint_extension() {
         let program_id = spl_token_2022_interface::id();
-        let burn = |source: &Pubkey, mint: &Pubkey, owner: &Pubkey| {
-            spl_token_2022_interface::instruction::burn_checked(
-                &program_id,
-                source,
-                mint,
-                owner,
-                &[],
-                1_000,
-                6,
-            )
-            .unwrap()
-        };
-        let approve = |source: &Pubkey, mint: &Pubkey, owner: &Pubkey| {
-            spl_token_2022_interface::instruction::approve_checked(
-                &program_id,
-                source,
-                mint,
-                &Pubkey::new_unique(),
-                owner,
-                &[],
-                1_000,
-                6,
-            )
-            .unwrap()
-        };
+        let burn =
+            |source: &Pubkey, mint: &Pubkey, owner: &Pubkey, multisig_signers: &[&Pubkey]| {
+                spl_token_2022_interface::instruction::burn_checked(
+                    &program_id,
+                    source,
+                    mint,
+                    owner,
+                    multisig_signers,
+                    1_000,
+                    6,
+                )
+                .unwrap()
+            };
+        let approve =
+            |source: &Pubkey, mint: &Pubkey, owner: &Pubkey, multisig_signers: &[&Pubkey]| {
+                spl_token_2022_interface::instruction::approve_checked(
+                    &program_id,
+                    source,
+                    mint,
+                    &Pubkey::new_unique(),
+                    owner,
+                    multisig_signers,
+                    1_000,
+                    6,
+                )
+                .unwrap()
+            };
         let blocked = || vec!["transfer_fee_config".to_string()];
 
-        for (name, fee_payer_is_owner, rejected) in
-            [("fee payer owner", true, true), ("foreign owner", false, false)]
-        {
+        for (name, fee_payer_is_owner, fee_payer_is_multisig_signer, rejected) in [
+            ("fee payer owner", true, false, true),
+            ("foreign owner", false, false, false),
+            ("fee payer multisig signer", false, true, true),
+        ] {
             let results = [
                 validate_fee_payer_token_use_against_blocked_transfer_fee_mint(
                     blocked(),
                     fee_payer_is_owner,
+                    fee_payer_is_multisig_signer,
                     burn,
                 )
                 .await,
                 validate_fee_payer_token_use_against_blocked_transfer_fee_mint(
                     blocked(),
                     fee_payer_is_owner,
+                    fee_payer_is_multisig_signer,
                     approve,
                 )
                 .await,

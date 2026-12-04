@@ -7,7 +7,7 @@ use crate::{
         TokenInterface,
     },
     transaction::{
-        ParsedSPLInstructionData, ParsedSPLInstructionType, TokenMovement,
+        IxUtils, ParsedSPLInstructionData, ParsedSPLInstructionType, TokenMovement,
         VersionedTransactionResolved,
     },
     validator::parse_pubkey_set,
@@ -82,18 +82,8 @@ impl TokenUtil {
         let mut validated_mints = HashSet::new();
 
         let spl_instructions = transaction_resolved.get_or_parse_spl_instructions()?;
-        let token_movements: Vec<ParsedSPLInstructionData> = [
-            ParsedSPLInstructionType::SplTokenTransfer,
-            ParsedSPLInstructionType::SplTokenBurn,
-            ParsedSPLInstructionType::SplTokenApprove,
-        ]
-        .iter()
-        .filter_map(|instruction_type| spl_instructions.get(instruction_type))
-        .flatten()
-        .cloned()
-        .collect();
 
-        for movement in token_movements {
+        for movement in ParsedSPLInstructionData::token_movement_instructions(spl_instructions) {
             let Some(TokenMovement {
                 owner, multisig_signers, source_address, mint, is_2022, ..
             }) = movement.token_movement()
@@ -101,7 +91,7 @@ impl TokenUtil {
                 continue;
             };
 
-            if !is_2022 || (owner != *fee_payer && !multisig_signers.contains(fee_payer)) {
+            if !is_2022 || !IxUtils::fee_payer_signs(fee_payer, &owner, multisig_signers) {
                 continue;
             }
 

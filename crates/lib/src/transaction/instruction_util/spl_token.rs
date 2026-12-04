@@ -206,6 +206,20 @@ pub struct TokenMovement<'a> {
 }
 
 impl ParsedSPLInstructionData {
+    pub(crate) fn token_movement_instructions(
+        spl_instructions: &HashMap<ParsedSPLInstructionType, Vec<ParsedSPLInstructionData>>,
+    ) -> impl Iterator<Item = &ParsedSPLInstructionData> {
+        const MOVEMENT_TYPES: [ParsedSPLInstructionType; 3] = [
+            ParsedSPLInstructionType::SplTokenTransfer,
+            ParsedSPLInstructionType::SplTokenBurn,
+            ParsedSPLInstructionType::SplTokenApprove,
+        ];
+        MOVEMENT_TYPES
+            .iter()
+            .filter_map(|instruction_type| spl_instructions.get(instruction_type))
+            .flatten()
+    }
+
     pub fn token_movement(&self) -> Option<TokenMovement<'_>> {
         match self {
             Self::SplTokenTransfer {

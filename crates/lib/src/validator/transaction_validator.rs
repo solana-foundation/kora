@@ -6,7 +6,7 @@ use crate::{
     fee::fee::{FeeConfigUtil, TotalFeeCalculation, TransactionFeeUtil},
     token::token::{TokenType, TokenUtil},
     transaction::{
-        InstructionOrigin, ParsedSPLInstructionData, ParsedSPLInstructionType,
+        InstructionOrigin, IxUtils, ParsedSPLInstructionData, ParsedSPLInstructionType,
         ParsedSystemInstructionData, VersionedTransactionResolved,
     },
     validator::parse_pubkey_set,
@@ -245,7 +245,7 @@ impl TransactionValidator {
     }
 
     fn fee_payer_signs(&self, authority: &Pubkey, multisig_signers: &[Pubkey]) -> bool {
-        *authority == self.fee_payer_pubkey || multisig_signers.contains(&self.fee_payer_pubkey)
+        IxUtils::fee_payer_signs(&self.fee_payer_pubkey, authority, multisig_signers)
     }
 
     fn validate_fee_payer_usage(
