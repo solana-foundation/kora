@@ -182,6 +182,11 @@ async fn cleanup_buffer(msg: &str, ctx: &DeployCtx<'_>, buffer: &Keypair, kora_p
     }
 }
 
+fn sanitize_anyhow<E: Into<anyhow::Error>>(err: E) -> anyhow::Error {
+    let err = err.into();
+    anyhow!(sanitize_error!(err))
+}
+
 fn read_program_binary(path: &Path) -> Result<(Vec<u8>, String)> {
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     if bytes.is_empty() {
@@ -201,7 +206,7 @@ pub async fn deploy(cfg: &DeployConfig<'_>) -> Result<DeployResult> {
     ));
     let ctx = DeployCtx::from_deploy_config(cfg, &http, &rpc);
 
-    deploy_inner(&ctx, cfg).await
+    deploy_inner(&ctx, cfg).await.map_err(sanitize_anyhow)
 }
 
 async fn deploy_inner(ctx: &DeployCtx<'_>, cfg: &DeployConfig<'_>) -> Result<DeployResult> {
@@ -219,7 +224,8 @@ async fn deploy_inner(ctx: &DeployCtx<'_>, cfg: &DeployConfig<'_>) -> Result<Dep
         let is_already_live = ctx
             .rpc
             .get_account_with_commitment(&program_data, CommitmentConfig::confirmed())
-            .await?
+            .await
+            .map_err(sanitize_anyhow)?
             .value
             .is_some();
         if is_already_live {
@@ -235,7 +241,8 @@ async fn deploy_inner(ctx: &DeployCtx<'_>, cfg: &DeployConfig<'_>) -> Result<Dep
         let buffer_account = ctx
             .rpc
             .get_account_with_commitment(&buffer.pubkey(), CommitmentConfig::confirmed())
-            .await?
+            .await
+            .map_err(sanitize_anyhow)?
             .value;
         if buffer_account.is_none() {
             bail!(
@@ -278,7 +285,8 @@ async fn create_buffer_account(
     let buffer_lamports = ctx
         .rpc
         .get_minimum_balance_for_rent_exemption(UpgradeableLoaderState::size_of_buffer(program_len))
-        .await?;
+        .await
+        .map_err(sanitize_anyhow)?;
     let create_buf = loader_v3::create_buffer(
         kora_pubkey,
         &buffer.pubkey(),
@@ -544,11 +552,12 @@ async fn load_or_init_upgrade_state(
     } else {
         let kora_pubkey = fetch_kora_pubkey(ctx.http, ctx.kora_url).await?;
         let program_data = derive_program_data_address(program);
-        let mut pdata_account = ctx
-            .rpc
-            .get_account(&program_data)
-            .await
-            .with_context(|| format!("fetching ProgramData account {program_data}"))?;
+        let mut pdata_account =
+            ctx.rpc
+                .get_account(&program_data)
+                .await
+                .map_err(sanitize_anyhow)
+                .with_context(|| format!("fetching ProgramData account {program_data}"))?;
         let meta_len = UpgradeableLoaderState::size_of_programdata_metadata();
         if pdata_account.data.len() < meta_len {
             bail!("ProgramData account {program_data} data is too short");
@@ -602,9 +611,9 @@ async fn load_or_init_upgrade_state(
             })?;
 
             pdata_account =
-                ctx.rpc.get_account(&program_data).await.with_context(|| {
-                    format!("fetching extended ProgramData account {program_data}")
-                })?;
+                ctx.rpc.get_account(&program_data).await.map_err(sanitize_anyhow).with_context(
+                    || format!("fetching extended ProgramData account {program_data}"),
+                )?;
             let updated_capacity = pdata_account.data.len().saturating_sub(meta_len);
             if bytes.len() > updated_capacity {
                 bail!(
@@ -705,7 +714,8 @@ async fn finalize_deploy(
     let program_lamports = ctx
         .rpc
         .get_minimum_balance_for_rent_exemption(UpgradeableLoaderState::size_of_program())
-        .await?;
+        .await
+        .map_err(sanitize_anyhow)?;
     let mut deploy_ixs = loader_v3::deploy_with_max_program_len(
         kora_pubkey,
         &program.pubkey(),
@@ -766,7 +776,8 @@ async fn check_upgrade_already_landed(
     let buffer_account = ctx
         .rpc
         .get_account_with_commitment(&buffer.pubkey(), CommitmentConfig::confirmed())
-        .await?
+        .await
+        .map_err(sanitize_anyhow)?
         .value;
 
     if buffer_account.is_some() {
@@ -779,7 +790,8 @@ async fn check_upgrade_already_landed(
     let pdata_opt = ctx
         .rpc
         .get_account_with_commitment(&program_data, CommitmentConfig::confirmed())
-        .await?
+        .await
+        .map_err(sanitize_anyhow)?
         .value;
 
     let meta_len = UpgradeableLoaderState::size_of_programdata_metadata();
@@ -931,7 +943,7 @@ pub async fn upgrade(cfg: &UpgradeConfig<'_>) -> Result<UpgradeOutcome> {
     ));
     let ctx = DeployCtx::from_upgrade_config(cfg, &http, &rpc);
 
-    upgrade_inner(&ctx, cfg).await
+    upgrade_inner(&ctx, cfg).await.map_err(sanitize_anyhow)
 }
 
 async fn upgrade_inner(ctx: &DeployCtx<'_>, cfg: &UpgradeConfig<'_>) -> Result<UpgradeOutcome> {
@@ -986,7 +998,8 @@ pub async fn program_is_live(rpc_url: &str, program: &Pubkey) -> Result<bool> {
     let program_data = derive_program_data_address(program);
     Ok(rpc
         .get_account_with_commitment(&program_data, CommitmentConfig::confirmed())
-        .await?
+        .await
+        .map_err(sanitize_anyhow)?
         .value
         .is_some())
 }
@@ -1071,7 +1084,8 @@ async fn assert_registered_owner(
     let entry_address = registry_entry_address(registry_program, program);
     let entry = rpc
         .get_account_with_commitment(&entry_address, CommitmentConfig::confirmed())
-        .await?
+        .await
+        .map_err(sanitize_anyhow)?
         .value
         .ok_or_else(|| {
             anyhow!(
@@ -1099,7 +1113,7 @@ pub async fn verify_upgrade_authority(
     expected: &Pubkey,
 ) -> Result<()> {
     let rpc = RpcClient::new_with_commitment(rpc_url.to_string(), CommitmentConfig::confirmed());
-    let pdata_account = rpc.get_account(program_data).await?;
+    let pdata_account = rpc.get_account(program_data).await.map_err(sanitize_anyhow)?;
     verify_upgrade_authority_account(&pdata_account, program_data, expected)
 }
 
@@ -1149,22 +1163,27 @@ pub async fn close(
     }
     submit_returning_signature(&http, kora_url, user_id, &rpc, kora_pubkey, &[close_ix], &signers)
         .await
+        .map_err(sanitize_anyhow)
 }
 
 async fn fetch_kora_pubkey(http: &reqwest::Client, url: &str) -> Result<Pubkey> {
-    let resp: Value = http
-        .post(url)
-        .json(&json!({"jsonrpc":"2.0","id":1,"method":"getPayerSigner","params":[]}))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    Pubkey::from_str(
-        resp["result"]["signer_address"]
-            .as_str()
-            .ok_or_else(|| anyhow!("getPayerSigner missing signer_address: {resp}"))?,
-    )
+    let resp: Value = async {
+        http.post(url)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"getPayerSigner","params":[]}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await
+    }
+    .await
+    .map_err(sanitize_anyhow)?;
+    Pubkey::from_str(resp["result"]["signer_address"].as_str().ok_or_else(|| {
+        anyhow!(
+            "getPayerSigner missing signer_address: {}",
+            sanitize::sanitize_message(&resp.to_string())
+        )
+    })?)
     .context("parsing kora pubkey")
 }
 
@@ -1178,7 +1197,7 @@ async fn build_b64_tx(
     ixs: &[Instruction],
     extra_signers: &[&Keypair],
 ) -> Result<String> {
-    let blockhash = rpc.get_latest_blockhash().await?;
+    let blockhash = rpc.get_latest_blockhash().await.map_err(sanitize_anyhow)?;
     encode_tx(fee_payer, ixs, extra_signers, blockhash, resource_config(ixs.len()))
 }
 
@@ -1255,24 +1274,27 @@ async fn submit_returning_signature(
     extra_signers: &[&Keypair],
 ) -> Result<Signature> {
     let tx_b64 = build_b64_tx(rpc, fee_payer, ixs, extra_signers).await?;
-    let resp: Value = http
-        .post(kora_url)
-        .json(&json!({
-            "jsonrpc":"2.0","id":1,
-            "method":"signAndSendTransaction",
-            "params":{"transaction": tx_b64, "user_id": user_id}
-        }))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
-        bail!("Kora rejected: {err}");
+    let resp: Value = async {
+        http.post(kora_url)
+            .json(&json!({
+                "jsonrpc":"2.0","id":1,
+                "method":"signAndSendTransaction",
+                "params":{"transaction": tx_b64, "user_id": user_id}
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await
     }
-    let sig_str = resp["result"]["signature"]
-        .as_str()
-        .ok_or_else(|| anyhow!("response missing signature: {resp}"))?;
+    .await
+    .map_err(sanitize_anyhow)?;
+    if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
+        bail!("Kora rejected: {}", sanitize::sanitize_message(&err.to_string()));
+    }
+    let sig_str = resp["result"]["signature"].as_str().ok_or_else(|| {
+        anyhow!("response missing signature: {}", sanitize::sanitize_message(&resp.to_string()))
+    })?;
     let sig = Signature::from_str(sig_str)?;
     await_tx(rpc, &sig).await?;
     Ok(sig)

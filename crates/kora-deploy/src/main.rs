@@ -5,7 +5,10 @@ use std::{
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
-use kora_deploy::{deploy, program_is_live, upgrade, DeployConfig, UpgradeConfig, UpgradeOutcome};
+use kora_deploy::{
+    deploy, program_is_live, sanitize::sanitize_message, upgrade, DeployConfig, UpgradeConfig,
+    UpgradeOutcome,
+};
 use solana_sdk::{
     pubkey::Pubkey,
     signature::{read_keypair_file, Keypair},
@@ -113,7 +116,7 @@ async fn run_deploy(args: &Args, wallet: Option<&Keypair>, user_id: String) -> R
     .await?;
 
     println!();
-    println!("Deployed via {}", args.kora_url);
+    println!("Deployed via {}", sanitize_message(&args.kora_url));
     println!("  paymaster:    {}", result.kora_pubkey);
     println!("  program:      {}", result.program);
     println!("  program_data: {}", result.program_data);
@@ -164,7 +167,7 @@ async fn run_upgrade(
     println!();
     match outcome {
         UpgradeOutcome::Submitted(sig) => {
-            println!("Upgraded {program} via {}", args.kora_url);
+            println!("Upgraded {program} via {}", sanitize_message(&args.kora_url));
             println!("  signature: {sig}");
         }
         UpgradeOutcome::AlreadyUpToDate => {

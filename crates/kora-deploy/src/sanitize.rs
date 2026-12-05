@@ -3,7 +3,7 @@
 //! This module provides utilities to automatically redact sensitive information
 //! from error messages and logs, including:
 //! - URLs with embedded credentials (any protocol: redis://, postgres://, http://, etc.)
-//! - HTTP(S) URL paths and query strings (api-key / path-token RPC providers)
+//! - HTTP(S)/WS(S) URL paths, queries, and fragments (api-key / path-token RPC providers)
 //! - Long hex strings (potential private keys)
 
 use regex::Regex;
@@ -11,17 +11,17 @@ use std::sync::LazyLock;
 
 /// Regex patterns for detecting sensitive data
 static URL_WITH_CREDENTIALS_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    // Generic URL pattern with embedded credentials: protocol://user:password@host
-    // Matches any protocol (redis, http, https, postgres, mysql, mongodb, etc.)
-    Regex::new(r"[a-z][a-z0-9+.-]*://[^:@\s]+:[^@\s]+@[^\s]+")
+    // Generic URL pattern with embedded credentials or token-only userinfo:
+    // protocol://user:password@host or protocol://token@host.
+    Regex::new(r#"(?i:[a-z][a-z0-9+.-]*)://[^@\s]+@(?:[^\s]*[^\s)'".,;!\]])?"#)
         .expect("Failed to create url regex pattern")
 });
 
 static HTTP_URL_PATH_QUERY_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    // HTTP(S) URLs where the secret lives in the path or query string rather than
+    // HTTP(S)/WS(S) URLs where the secret lives in the path, query, or fragment rather than
     // userinfo (e.g. Helius `?api-key=`, QuickNode/Alchemy path tokens). Keeps the
     // scheme+host for debugging context and redacts everything after it.
-    Regex::new(r#"(https?://[^/?\s]+)[/?](?:[^\s)'"\]]*[^\s)'".,;!\]])?"#)
+    Regex::new(r#"((?i:https?|wss?)://[^/?#\s]+)[/?#](?:[^\s]*[^\s)'".,;!\]])?"#)
         .expect("Failed to create http url path/query regex pattern")
 });
 
@@ -32,15 +32,9 @@ static HEX_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Sanitizes a message by redacting sensitive information
 pub fn sanitize_message(message: &str) -> String {
-    let mut result = message.to_string();
-
-    result = URL_WITH_CREDENTIALS_PATTERN.replace_all(&result, "[REDACTED_URL]").to_string();
-
-    result = HTTP_URL_PATH_QUERY_PATTERN.replace_all(&result, "${1}[REDACTED_PATH]").to_string();
-
-    result = HEX_PATTERN.replace_all(&result, "[REDACTED_HEX]").to_string();
-
-    result
+    let result = URL_WITH_CREDENTIALS_PATTERN.replace_all(message, "[REDACTED_URL]");
+    let result = HTTP_URL_PATH_QUERY_PATTERN.replace_all(&result, "${1}[REDACTED_PATH]");
+    HEX_PATTERN.replace_all(&result, "[REDACTED_HEX]").into_owned()
 }
 
 /// Sanitizes an error message by redacting sensitive data
