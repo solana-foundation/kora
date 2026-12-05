@@ -155,6 +155,52 @@ mod tests {
     }
 
     #[test]
+    fn test_sanitize_url_with_token_only_userinfo() {
+        let msg =
+            "error sending request for url (https://SECRET_TOKEN@rpc.example.com/v2/key, please retry)";
+        let sanitized = sanitize_message(msg);
+        assert!(!sanitized.contains("SECRET_TOKEN"));
+        assert!(!sanitized.contains("v2/key"));
+        assert_eq!(sanitized, "error sending request for url ([REDACTED_URL], please retry)");
+    }
+
+    #[test]
+    fn test_sanitize_url_edge_cases_ipv6_delimiters_uppercase_and_fragments() {
+        let ipv6 = "https://user:pass@[::1]:8899/secret-path?api-key=TOP_SECRET";
+        assert_eq!(sanitize_message(ipv6), "[REDACTED_URL]");
+
+        let parens = "error for url (https://rpc.example.com/?filter=(a)&api-key=SECRET)";
+        assert_eq!(
+            sanitize_message(parens),
+            "error for url (https://rpc.example.com[REDACTED_PATH])"
+        );
+
+        let brackets = "https://rpc.example.com/?ids=[1]&api-key=SECRET";
+        assert_eq!(sanitize_message(brackets), "https://rpc.example.com[REDACTED_PATH]");
+
+        let upper_creds = "HTTPS://user:SECRET@rpc.example.com/path";
+        assert_eq!(sanitize_message(upper_creds), "[REDACTED_URL]");
+
+        let upper_query = "HTTPS://rpc.example.com/?api-key=SECRET";
+        assert_eq!(sanitize_message(upper_query), "HTTPS://rpc.example.com[REDACTED_PATH]");
+
+        let empty_host = "builder error for url (https://user:SECRET@)";
+        assert_eq!(sanitize_message(empty_host), "builder error for url ([REDACTED_URL])");
+
+        let fragment = "https://rpc.example.com#SECRET";
+        assert_eq!(sanitize_message(fragment), "https://rpc.example.com[REDACTED_PATH]");
+    }
+
+    #[test]
+    fn test_sanitize_websocket_url_path_query() {
+        let msg = "ws error for url (wss://devnet.helius-rpc.com/?api-key=WS_SECRET)";
+        let sanitized = sanitize_message(msg);
+        assert!(!sanitized.contains("WS_SECRET"));
+        assert!(!sanitized.contains("api-key"));
+        assert_eq!(sanitized, "ws error for url (wss://devnet.helius-rpc.com[REDACTED_PATH])");
+    }
+
+    #[test]
     fn test_sanitize_error_macro_preserves_cause_chain() {
         let root = anyhow::anyhow!("connection refused to https://rpc.example.com/?api-key=secret");
         let wrapped = root.context("RPC request failed");

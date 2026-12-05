@@ -4582,4 +4582,114 @@ mod inline_tests {
 
         let _ = std::fs::remove_file(&state_path);
     }
+
+    #[tokio::test]
+    async fn test_fetch_kora_pubkey_sanitizes_url_secret_on_http_error() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/secret-path-token")
+            .match_query(mockito::Matcher::UrlEncoded("api-key".into(), "TOP_SECRET".into()))
+            .with_status(500)
+            .expect(1)
+            .create_async()
+            .await;
+        let kora_url = format!("{}/secret-path-token?api-key=TOP_SECRET", server.url());
+        let http = reqwest::Client::new();
+
+        let err = fetch_kora_pubkey(&http, &kora_url).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(!msg.contains("secret-path-token"), "leaked path in: {msg}");
+        assert!(!msg.contains("TOP_SECRET"), "leaked query key in: {msg}");
+        assert!(msg.contains("[REDACTED_PATH]"), "expected redaction in: {msg}");
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_submit_returning_signature_sanitizes_url_secret_on_http_error() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/secret-kora-token")
+            .match_query(mockito::Matcher::UrlEncoded("api-key".into(), "TOP_SECRET".into()))
+            .with_status(502)
+            .expect(1)
+            .create_async()
+            .await;
+        let kora_url = format!("{}/secret-kora-token?api-key=TOP_SECRET", server.url());
+        let http = reqwest::Client::new();
+        let mock_rpc = DeployRpcMockBuilder::new().with_blockhash().build();
+        let fee_payer = Pubkey::new_unique();
+
+        let err =
+            submit_returning_signature(&http, &kora_url, "user", &mock_rpc, &fee_payer, &[], &[])
+                .await
+                .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(!msg.contains("secret-kora-token"), "leaked path in: {msg}");
+        assert!(!msg.contains("TOP_SECRET"), "leaked query key in: {msg}");
+        assert!(msg.contains("[REDACTED_PATH]"), "expected redaction in: {msg}");
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_program_is_live_sanitizes_rpc_url_secret_on_http_error() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/rpc-secret")
+            .match_query(mockito::Matcher::UrlEncoded("api-key".into(), "RPC_SECRET".into()))
+            .with_status(500)
+            .expect(1)
+            .create_async()
+            .await;
+        let rpc_url = format!("{}/rpc-secret?api-key=RPC_SECRET", server.url());
+        let program = Pubkey::new_unique();
+
+        let err = program_is_live(&rpc_url, &program).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(!msg.contains("rpc-secret"), "leaked path in: {msg}");
+        assert!(!msg.contains("RPC_SECRET"), "leaked query key in: {msg}");
+        assert!(msg.contains("[REDACTED_PATH]"), "expected redaction in: {msg}");
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_submit_returning_signature_sanitizes_kora_json_error_payload() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "error": {
+                        "code": -32000,
+                        "message": "upstream https://rpc.example.com/?api-key=UPSTREAM_SECRET failed"
+                    }
+                })
+                .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let http = reqwest::Client::new();
+        let mock_rpc = DeployRpcMockBuilder::new().with_blockhash().build();
+        let fee_payer = Pubkey::new_unique();
+
+        let err = submit_returning_signature(
+            &http,
+            &server.url(),
+            "user",
+            &mock_rpc,
+            &fee_payer,
+            &[],
+            &[],
+        )
+        .await
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(!msg.contains("UPSTREAM_SECRET"), "leaked JSON error secret in: {msg}");
+        assert!(msg.contains("[REDACTED_PATH]"), "expected redaction in: {msg}");
+        mock.assert_async().await;
+    }
 }
