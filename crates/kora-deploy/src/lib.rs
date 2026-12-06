@@ -4686,7 +4686,8 @@ mod inline_tests {
                     "id": 1,
                     "error": {
                         "code": -32000,
-                        "message": "upstream https://rpc.example.com/?api-key=UPSTREAM_SECRET failed"
+                        "data": "https://rpc.example.com/?api-key=UPSTREAM_SECRET",
+                        "message": "denied"
                     }
                 })
                 .to_string(),
@@ -4712,6 +4713,7 @@ mod inline_tests {
         let msg = format!("{err:#}");
         assert!(!msg.contains("UPSTREAM_SECRET"), "leaked JSON error secret in: {msg}");
         assert!(msg.contains("[REDACTED_PATH]"), "expected redaction in: {msg}");
+        assert!(msg.contains(r#""message":"denied""#), "lost neighboring JSON field in: {msg}");
         mock.assert_async().await;
     }
 }

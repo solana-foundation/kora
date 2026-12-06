@@ -13,7 +13,7 @@ use std::sync::LazyLock;
 static URL_WITH_CREDENTIALS_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     // Generic URL pattern with embedded credentials or token-only userinfo:
     // protocol://user:password@host or protocol://token@host.
-    Regex::new(r#"(?i:[a-z][a-z0-9+.-]*)://[^@\s]+@(?:[^\s]*[^\s)'".,;!\]])?"#)
+    Regex::new(r#"(?i:[a-z][a-z0-9+.-]*)://[^@\s/?#"]+@(?:[^\s"]*[^\s)'".,;!\]\\])?"#)
         .expect("Failed to create url regex pattern")
 });
 
@@ -21,7 +21,7 @@ static HTTP_URL_PATH_QUERY_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     // HTTP(S)/WS(S) URLs where the secret lives in the path, query, or fragment rather than
     // userinfo (e.g. Helius `?api-key=`, QuickNode/Alchemy path tokens). Keeps the
     // scheme+host for debugging context and redacts everything after it.
-    Regex::new(r#"((?i:https?|wss?)://[^/?#\s]+)[/?#](?:[^\s]*[^\s)'".,;!\]])?"#)
+    Regex::new(r#"((?i:https?|wss?)://[^/?#\s"]+)[/?#](?:[^\s"]*[^\s)'".,;!\]\\])?"#)
         .expect("Failed to create http url path/query regex pattern")
 });
 
@@ -183,6 +183,40 @@ mod tests {
 
         let fragment = "https://rpc.example.com#SECRET";
         assert_eq!(sanitize_message(fragment), "https://rpc.example.com[REDACTED_PATH]");
+    }
+
+    #[test]
+    fn test_sanitize_preserves_neighboring_fields_in_compact_json() {
+        let path_json = r#"{"data":"https://rpc.example.com/key","message":"denied"}"#;
+        assert_eq!(
+            sanitize_message(path_json),
+            r#"{"data":"https://rpc.example.com[REDACTED_PATH]","message":"denied"}"#
+        );
+
+        let parens_brackets_json = r#"{"data":"https://rpc.example.com/?filter=(a)&ids=[1]&api-key=SECRET","message":"denied"}"#;
+        assert_eq!(
+            sanitize_message(parens_brackets_json),
+            r#"{"data":"https://rpc.example.com[REDACTED_PATH]","message":"denied"}"#
+        );
+
+        let creds_json = r#"{"data":"https://user:pass@rpc.example.com/key","message":"denied"}"#;
+        assert_eq!(sanitize_message(creds_json), r#"{"data":"[REDACTED_URL]","message":"denied"}"#);
+
+        let pathless_email_json = r#"{"url":"https://rpc.example.com","email":"a@b.com"}"#;
+        assert_eq!(sanitize_message(pathless_email_json), pathless_email_json);
+
+        let nested_escaped_json =
+            r#"{"error":"{\"data\":\"https://rpc.example.com/key\",\"message\":\"denied\"}"}"#;
+        assert_eq!(
+            sanitize_message(nested_escaped_json),
+            r#"{"error":"{\"data\":\"https://rpc.example.com[REDACTED_PATH]\",\"message\":\"denied\"}"}"#
+        );
+
+        let apostrophe_query = "https://rpc.example.com/?note=a'b&api-key=TOP_SECRET";
+        assert_eq!(sanitize_message(apostrophe_query), "https://rpc.example.com[REDACTED_PATH]");
+
+        let apostrophe_creds = "https://user:p'ass@rpc.example.com/secret";
+        assert_eq!(sanitize_message(apostrophe_creds), "[REDACTED_URL]");
     }
 
     #[test]
