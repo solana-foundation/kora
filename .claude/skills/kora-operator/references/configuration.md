@@ -178,7 +178,7 @@ max_allowed_lamports = 1000000     # Max transaction value in lamports
 # max_priority_fee_lamports = 100000 # Max priority fee in lamports (unset = unlimited, 0 = none).
                                      # Covers ComputeBudget instructions and the v1 transaction config.
 max_signatures = 10                # Max signatures per transaction
-price_source = "Mock"              # "Mock" or "Jupiter" (requires JUPITER_API_KEY)
+price_source = "Mock"              # "Mock" or "Jupiter" (requires JUPITER_API_KEY unless JUPITER_API_URL is set)
 allow_durable_transactions = false # Allow durable nonce transactions (security risk!)
 # allowed_transaction_versions = ["legacy", 0, 1] # Accepted transaction versions (default: all)
 
@@ -205,7 +205,7 @@ disallowed_accounts = []
 
 **`price_source`**:
 - `"Mock"`: Fixed 1:1 price ratio (testing/development)
-- `"Jupiter"`: Live Jupiter API prices (production). Requires `JUPITER_API_KEY` env var.
+- `"Jupiter"`: Live Jupiter API prices (production). Uses `https://api.jup.ag` by default and requires `JUPITER_API_KEY`. Set `JUPITER_API_URL` to override the base URL (requests go to `{JUPITER_API_URL}/price/v3`; a trailing `/price/v3` is not duplicated). When `JUPITER_API_URL` is set, `JUPITER_API_KEY` is optional and is sent as `x-api-key` only when non-empty. Non-HTTPS `JUPITER_API_URL` values emit a startup warning unless the host is loopback (`localhost`, `127.0.0.0/8`, `::1`).
 
 **`allow_durable_transactions`**: Allows nonce-based transactions. Security risk: transactions can be replayed after nonce advance.
 

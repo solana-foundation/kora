@@ -118,7 +118,7 @@ mod tests {
             BPF_LOADER_UPGRADEABLE_PROGRAM_ID, DEFAULT_MAX_REQUEST_BODY_SIZE, LIGHTHOUSE_PROGRAM_ID,
         },
         fee::price::{PriceConfig, PriceModel},
-        oracle::PriceSource,
+        oracle::{jupiter::JupiterEnvGuard, PriceSource},
         state::update_config,
         tests::{
             account_mock::create_mock_token2022_mint_with_extensions,
@@ -142,6 +142,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_validate_with_result_successful_config() {
+        let _jupiter_guard = JupiterEnvGuard::clear();
         std::env::set_var("JUPITER_API_KEY", "test-api-key");
         let config = Config {
             validation: ValidationConfig {
@@ -217,6 +218,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_validate_warns_when_env_overrides_config_auth_secret() {
+        let _jupiter_guard = JupiterEnvGuard::clear();
         std::env::set_var("JUPITER_API_KEY", "test-api-key");
         std::env::set_var(AuthConfig::API_KEY_ENV, "stale-env-key");
         let config = Config {
@@ -238,7 +240,6 @@ mod tests {
         );
         let result = ConfigValidator::validate_with_result(&rpc_client, true).await;
         std::env::remove_var(AuthConfig::API_KEY_ENV);
-        std::env::remove_var("JUPITER_API_KEY");
 
         let warnings = result.expect("validation should succeed with warnings");
         assert!(
@@ -254,6 +255,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_validate_no_false_no_auth_warning_when_env_provides_auth() {
+        let _jupiter_guard = JupiterEnvGuard::clear();
         std::env::set_var("JUPITER_API_KEY", "test-api-key");
         std::env::set_var(AuthConfig::API_KEY_ENV, "env-only-key");
         let config = Config {
@@ -269,7 +271,6 @@ mod tests {
         );
         let result = ConfigValidator::validate_with_result(&rpc_client, true).await;
         std::env::remove_var(AuthConfig::API_KEY_ENV);
-        std::env::remove_var("JUPITER_API_KEY");
 
         let warnings = result.expect("validation should succeed");
         assert!(
@@ -319,6 +320,7 @@ mod tests {
     }
 
     async fn usage_limit_validation_errors(rules: Vec<UsageLimitRuleConfig>) -> Vec<String> {
+        let _jupiter_guard = JupiterEnvGuard::clear();
         std::env::set_var("JUPITER_API_KEY", "test-api-key");
         let config = Config {
             validation: ValidationConfig {
@@ -390,6 +392,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_validate_allows_usage_limit_disabled_without_rules() {
+        let _jupiter_guard = JupiterEnvGuard::clear();
         std::env::set_var("JUPITER_API_KEY", "test-api-key");
         let config = Config {
             validation: ValidationConfig {
@@ -443,6 +446,7 @@ mod tests {
     #[serial]
     async fn test_validate_with_result_warns_for_unblocked_permanent_delegate_when_token2022_enabled(
     ) {
+        let _jupiter_guard = JupiterEnvGuard::clear();
         std::env::set_var("JUPITER_API_KEY", "test-api-key");
         let config = Config {
             validation: ValidationConfig {
@@ -490,6 +494,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_validate_with_result_no_permanent_delegate_warning_when_blocked() {
+        let _jupiter_guard = JupiterEnvGuard::clear();
         std::env::set_var("JUPITER_API_KEY", "test-api-key");
         let config = Config {
             validation: ValidationConfig {
@@ -845,6 +850,7 @@ mod tests {
     async fn test_validate_with_result_empty_allowed_tokens_ok_when_free() {
         // Free-pricing operators (e.g. devnet-deploy paymaster) have no reason to maintain
         // an allowed_tokens list since no SPL token is ever used for payment.
+        let _jupiter_guard = JupiterEnvGuard::clear();
         std::env::set_var("JUPITER_API_KEY", "test-api-key");
         let config = Config {
             validation: ValidationConfig {
@@ -886,6 +892,7 @@ mod tests {
     #[serial]
     async fn test_validate_with_result_empty_allowed_tokens_errors_when_fees_required() {
         // When the price model charges fees, allowed_tokens still must be populated.
+        let _jupiter_guard = JupiterEnvGuard::clear();
         std::env::set_var("JUPITER_API_KEY", "test-api-key");
         let config = Config {
             validation: ValidationConfig {
@@ -928,6 +935,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_validate_with_result_missing_system_program_warning() {
+        let _jupiter_guard = JupiterEnvGuard::clear();
         std::env::set_var("JUPITER_API_KEY", "test-api-key");
         let config = Config {
             validation: ValidationConfig {
@@ -1233,6 +1241,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_validate_with_result_fixed_price_zero_amount_warning() {
+        let _jupiter_guard = JupiterEnvGuard::clear();
         std::env::set_var("JUPITER_API_KEY", "test-api-key");
         let config = Config {
             validation: ValidationConfig {
@@ -1330,6 +1339,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_validate_with_result_fee_and_any_spl_token_allowed() {
+        let _jupiter_guard = JupiterEnvGuard::clear();
         std::env::set_var("JUPITER_API_KEY", "test-api-key");
         let config = Config {
             validation: ValidationConfig {
@@ -1487,6 +1497,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_validate_with_result_rpc_validation_valid_token_mint() {
+        let _jupiter_guard = JupiterEnvGuard::clear();
         std::env::set_var("JUPITER_API_KEY", "test-api-key");
         let config = create_token_only_config();
 
@@ -1577,6 +1588,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_validate_with_result_skip_rpc_validation() {
+        let _jupiter_guard = JupiterEnvGuard::clear();
         std::env::set_var("JUPITER_API_KEY", "test-api-key");
         let config = Config {
             validation: ValidationConfig {
@@ -1613,6 +1625,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_validate_with_result_valid_token2022_extensions() {
+        let _jupiter_guard = JupiterEnvGuard::clear();
         std::env::set_var("JUPITER_API_KEY", "test-api-key");
         let config = Config {
             validation: ValidationConfig {
@@ -1819,6 +1832,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_validate_with_result_fee_payer_policy_warnings() {
+        let _jupiter_guard = JupiterEnvGuard::clear();
         std::env::set_var("JUPITER_API_KEY", "test-api-key");
         let config = Config {
             validation: ValidationConfig {
@@ -2237,6 +2251,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_durable_transactions_warning_when_enabled() {
+        let _jupiter_guard = JupiterEnvGuard::clear();
         std::env::set_var("JUPITER_API_KEY", "test-api-key");
         let config = Config {
             validation: ValidationConfig {
@@ -2281,6 +2296,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_durable_transactions_no_warning_when_disabled() {
+        let _jupiter_guard = JupiterEnvGuard::clear();
         std::env::set_var("JUPITER_API_KEY", "test-api-key");
         let config = Config {
             validation: ValidationConfig {
@@ -2324,7 +2340,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_jupiter_price_source_requires_api_key() {
-        std::env::remove_var("JUPITER_API_KEY");
+        let _guard = JupiterEnvGuard::clear();
 
         let config = Config {
             validation: ValidationConfig {
@@ -2364,6 +2380,126 @@ mod tests {
         let errors = result.unwrap_err();
         assert!(errors.iter().any(|e| e.contains("JUPITER_API_KEY")));
         assert!(errors.iter().any(|e| e.contains("price_source = Jupiter")));
+    }
+
+    fn jupiter_config() -> Config {
+        Config {
+            validation: validation_config_with_auth(),
+            kora: KoraConfig::default(),
+            metrics: MetricsConfig::default(),
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn test_jupiter_price_source_rejects_empty_api_key_and_empty_url() {
+        let _guard = JupiterEnvGuard::clear();
+        let config = jupiter_config();
+
+        for (url, key) in [(None, Some("")), (Some("   "), None)] {
+            match url {
+                Some(v) => std::env::set_var("JUPITER_API_URL", v),
+                None => std::env::remove_var("JUPITER_API_URL"),
+            }
+            match key {
+                Some(v) => std::env::set_var("JUPITER_API_KEY", v),
+                None => std::env::remove_var("JUPITER_API_KEY"),
+            }
+
+            let mut errors = Vec::new();
+            let mut warnings = Vec::new();
+            ConfigValidator::check_transaction_settings(&config, &mut errors, &mut warnings);
+
+            assert!(
+                errors.iter().any(|e| e.contains("JUPITER_API_KEY")),
+                "expected JUPITER_API_KEY error for url={url:?}, key={key:?}, got {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn test_jupiter_price_source_custom_url_startup_validation() {
+        let _guard = JupiterEnvGuard::clear();
+        let config = jupiter_config();
+
+        // HTTPS and loopback HTTP succeed without API key or non-HTTPS warning
+        for url in ["https://proxy.example.com", "http://127.0.0.1:8080", "http://[::1]:8080"] {
+            std::env::set_var("JUPITER_API_URL", url);
+            let mut errors = Vec::new();
+            let mut warnings = Vec::new();
+            ConfigValidator::check_transaction_settings(&config, &mut errors, &mut warnings);
+            assert!(errors.is_empty(), "expected no errors for '{url}', got {errors:?}");
+            assert!(!warnings.iter().any(|w| w.contains("JUPITER_API_URL")));
+        }
+
+        // Non-HTTPS non-loopback (including spoofed hostname) warns
+        std::env::set_var("JUPITER_API_KEY", "test-api-key");
+        for url in ["http://proxy.internal:8080", "http://localhost.evil.com"] {
+            std::env::set_var("JUPITER_API_URL", url);
+            let mut errors = Vec::new();
+            let mut warnings = Vec::new();
+            ConfigValidator::check_transaction_settings(&config, &mut errors, &mut warnings);
+            assert!(errors.is_empty(), "expected no errors for '{url}', got {errors:?}");
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains("JUPITER_API_URL") && w.contains("JUPITER_API_KEY")),
+                "expected non-HTTPS key warning for '{url}', got {warnings:?}"
+            );
+        }
+
+        // Invalid URLs fail startup validation
+        for invalid in
+            ["not-a-url", "ftp://proxy.example.com", "https://user:pass@proxy.example.com"]
+        {
+            std::env::set_var("JUPITER_API_URL", invalid);
+            let mut errors = Vec::new();
+            let mut warnings = Vec::new();
+            ConfigValidator::check_transaction_settings(&config, &mut errors, &mut warnings);
+            assert!(
+                errors.iter().any(|e| e.contains("JUPITER_API_URL")),
+                "expected JUPITER_API_URL error for '{invalid}', got {errors:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn test_jupiter_price_source_rejects_non_utf8_custom_url_at_startup() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let _guard = JupiterEnvGuard::clear();
+        std::env::set_var("JUPITER_API_KEY", "test-api-key");
+        std::env::set_var("JUPITER_API_URL", std::ffi::OsString::from_vec(vec![0xff]));
+
+        let config = jupiter_config();
+        let mut errors = Vec::new();
+        let mut warnings = Vec::new();
+        ConfigValidator::check_transaction_settings(&config, &mut errors, &mut warnings);
+
+        assert!(
+            errors.iter().any(|e| e.contains("JUPITER_API_URL") && e.contains("UTF-8")),
+            "expected UTF-8 error for non-UTF-8 JUPITER_API_URL, got {errors:?}"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn test_mock_price_source_ignores_jupiter_api_url() {
+        let _guard = JupiterEnvGuard::clear();
+        std::env::set_var("JUPITER_API_URL", "not-a-url");
+
+        let mut config = jupiter_config();
+        config.validation.price_source = PriceSource::Mock;
+
+        let mut errors = Vec::new();
+        let mut warnings = Vec::new();
+        ConfigValidator::check_transaction_settings(&config, &mut errors, &mut warnings);
+
+        assert!(errors.is_empty(), "expected no errors for Mock price source, got {errors:?}");
+        assert!(!warnings.iter().any(|w| w.contains("JUPITER_API_URL")));
     }
 
     #[tokio::test]
@@ -2472,6 +2608,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_lighthouse_disabled_no_validation() {
+        let _jupiter_guard = JupiterEnvGuard::clear();
         std::env::set_var("JUPITER_API_KEY", "test-api-key");
         let config = Config {
             validation: ValidationConfig {
@@ -2684,6 +2821,7 @@ mod tests {
         use std::io::Write;
         use tempfile::NamedTempFile;
 
+        let _jupiter_guard = JupiterEnvGuard::clear();
         std::env::set_var("JUPITER_API_KEY", "test-api-key");
         let config = Config {
             validation: ValidationConfig {
@@ -2758,7 +2896,6 @@ http_config = { request_timeout_secs = 0, connect_timeout_secs = 0 }
         std::env::remove_var("TURNKEY_ORG_ID");
         std::env::remove_var("TURNKEY_PRIVATE_KEY_ID");
         std::env::remove_var("TURNKEY_PUBLIC_KEY");
-        std::env::remove_var("JUPITER_API_KEY");
 
         assert!(result.is_err());
         let errors = result.unwrap_err();

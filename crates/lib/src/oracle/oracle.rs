@@ -77,6 +77,7 @@ impl RetryingPriceOracle {
         let client = Client::builder()
             .connect_timeout(ORACLE_CONNECT_TIMEOUT)
             .timeout(ORACLE_REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("Failed to build reqwest client");
         Self { client, max_retries, base_delay, oracle }
@@ -233,5 +234,46 @@ mod tests {
         assert!(result.is_ok(), "Expected request to actually timeout within the window");
         let inner_result = result.unwrap();
         assert!(inner_result.is_err());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_retrying_price_oracle_does_not_follow_redirects() {
+        use crate::{constant::SOL_MINT, oracle::jupiter::JupiterEnvGuard};
+        use mockito::{Matcher, Server};
+
+        let _guard = JupiterEnvGuard::clear();
+
+        let mut target_server = Server::new_async().await;
+        let target_mock = target_server
+            .mock("GET", "/steal")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .expect(0)
+            .create();
+
+        let mut redirect_server = Server::new_async().await;
+        let redirect_mock = redirect_server
+            .mock("GET", "/price/v3")
+            .match_header("x-api-key", "secret-key")
+            .match_query(Matcher::Any)
+            .with_status(302)
+            .with_header("location", &format!("{}/steal", target_server.url()))
+            .expect(1)
+            .create();
+
+        std::env::set_var("JUPITER_API_URL", redirect_server.url());
+        std::env::set_var("JUPITER_API_KEY", "secret-key");
+
+        let oracle = get_price_oracle(PriceSource::Jupiter).unwrap();
+        let retrying_oracle = RetryingPriceOracle::new(1, Duration::from_millis(10), oracle);
+        let result = retrying_oracle.get_token_price(SOL_MINT).await;
+
+        assert!(
+            matches!(result, Err(KoraError::RpcError(ref msg)) if msg.contains("302")),
+            "expected 302 RpcError without following redirect, got {result:?}"
+        );
+        redirect_mock.assert();
+        target_mock.assert();
     }
 }
