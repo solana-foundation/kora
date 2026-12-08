@@ -99,8 +99,7 @@ impl ConfigValidator {
                     "Bundles are enabled with allowed_programs set to \"All\": bundle members are \
                      validated against standalone simulations, so an earlier member can change \
                      state that makes a later one move fee payer tokens or skip its payment when \
-                     the bundle runs. Allowlist programs or set a payment_address separate from \
-                     the fee payer."
+                     the bundle runs. Allowlist programs to prevent this."
                         .to_string(),
                 );
             }
