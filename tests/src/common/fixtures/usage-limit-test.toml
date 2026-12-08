@@ -28,7 +28,6 @@ sign_transaction = true
 sign_and_send_transaction = true
 sign_bundle = true
 sign_and_send_bundle = true
-transfer_transaction = true
 get_blockhash = true
 get_config = true
 get_payer_signer = true
@@ -109,6 +108,7 @@ allow_freeze_account = true
 allow_thaw_account = true
 allow_withdraw_excess_lamports = true
 allow_unwrap_lamports = true
+allow_reallocate = true
 
 # Usage limit configuration - enabled for testing (in-memory store)
 [kora.usage_limit]

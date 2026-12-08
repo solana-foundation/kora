@@ -1,11 +1,9 @@
 use std::collections::HashMap;
 
+use solana_nullable::MaybeNull;
 use solana_program::program_pack::Pack;
 use solana_sdk::{account::Account, program_option::COption, pubkey::Pubkey};
-use spl_pod::{
-    optional_keys::OptionalNonZeroPubkey,
-    primitives::{PodU16, PodU64},
-};
+use spl_pod::primitives::{PodU16, PodU64};
 use spl_token_2022_interface::{
     extension::{
         self,
@@ -149,6 +147,11 @@ impl TokenAccountMockBuilder {
         self
     }
 
+    pub fn with_lamports(mut self, lamports: u64) -> Self {
+        self.lamports = lamports;
+        self
+    }
+
     pub fn with_delegate(mut self, delegate: Option<Pubkey>) -> Self {
         self.delegate = match delegate {
             Some(key) => COption::Some(key),
@@ -163,20 +166,6 @@ impl TokenAccountMockBuilder {
             Some(amount) => COption::Some(amount),
             None => COption::None,
         };
-        self
-    }
-
-    /// Add an extension type (Token2022 only)
-    pub fn with_extension(mut self, extension: ExtensionType) -> Self {
-        if !self.extensions.contains(&extension) {
-            self.extensions.push(extension);
-        }
-        self
-    }
-
-    /// Add multiple extension types (Token2022 only)
-    pub fn with_extensions(mut self, extensions: Vec<ExtensionType>) -> Self {
-        self.extensions = extensions;
         self
     }
 
@@ -201,11 +190,6 @@ impl TokenAccountMockBuilder {
             Some(key) => COption::Some(key),
             None => COption::None,
         };
-        self
-    }
-
-    pub fn with_lamports(mut self, lamports: u64) -> Self {
-        self.lamports = lamports;
         self
     }
 
@@ -470,13 +454,30 @@ impl MintAccountMockBuilder {
                             true,
                         )?;
                     }
+                    ExtensionType::PermissionedBurn => {
+                        state
+                            .init_extension::<extension::permissioned_burn::PermissionedBurnConfig>(
+                                true,
+                            )?;
+                    }
                     ExtensionType::TransferHook => {
                         let transfer_hook =
                             state.init_extension::<extension::transfer_hook::TransferHook>(true)?;
-                        transfer_hook.authority =
-                            OptionalNonZeroPubkey::try_from(self.transfer_hook_authority)?;
+                        transfer_hook.authority = MaybeNull::try_from(self.transfer_hook_authority)
+                            .map_err(|e| e.to_string())?;
                         transfer_hook.program_id =
-                            OptionalNonZeroPubkey::try_from(self.transfer_hook_program_id)?;
+                            MaybeNull::try_from(self.transfer_hook_program_id)
+                                .map_err(|e| e.to_string())?;
+                    }
+                    ExtensionType::ScaledUiAmount => {
+                        state.init_extension::<extension::scaled_ui_amount::ScaledUiAmountConfig>(
+                            true,
+                        )?;
+                    }
+                    ExtensionType::InterestBearingConfig => {
+                        state.init_extension::<extension::interest_bearing_mint::InterestBearingConfig>(
+                            true,
+                        )?;
                     }
                     // Add other extension types as needed
                     _ => {}
@@ -550,10 +551,6 @@ pub fn create_mock_token2022_mint_account(decimals: u8) -> Account {
     MintAccountMockBuilder::new().with_decimals(decimals).build_token2022()
 }
 
-pub fn create_mock_account_with_balance(lamports: u64) -> Account {
-    AccountMockBuilder::new().with_lamports(lamports).build()
-}
-
 pub fn create_mock_account_with_owner(owner: Pubkey) -> Account {
     AccountMockBuilder::new().with_owner(owner).build()
 }
@@ -572,11 +569,11 @@ pub fn create_mock_token2022_mint_with_extensions(
 /// Helper to create Transfer Fee Config for testing
 pub fn create_transfer_fee_config(basis_points: u16, max_fee: u64) -> TransferFeeConfig {
     TransferFeeConfig {
-        transfer_fee_config_authority: OptionalNonZeroPubkey::try_from(Some(
+        transfer_fee_config_authority: MaybeNull::try_from(Some(
             spl_pod::solana_pubkey::Pubkey::new_unique(),
         ))
         .unwrap(),
-        withdraw_withheld_authority: OptionalNonZeroPubkey::try_from(Some(
+        withdraw_withheld_authority: MaybeNull::try_from(Some(
             spl_pod::solana_pubkey::Pubkey::new_unique(),
         ))
         .unwrap(),

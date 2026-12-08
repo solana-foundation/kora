@@ -18,7 +18,7 @@
   <br />
 </div>
 
-> **Branch Model (Mar 18, 2026):** `main` is the integration branch and may contain audited and unaudited commits. Audit status is tracked per commit/tag in [`audits/AUDIT_STATUS.md`](audits/AUDIT_STATUS.md). Stable production releases are published from tagged audited snapshots.
+> **Branch Model (Mar 18, 2026):** `main` is the integration branch and may contain audited and unaudited commits. Audit status is tracked per commit/tag in [`audits/AUDIT_STATUS.md`](audits/AUDIT_STATUS.md). Releases are published as immutable tags and may include commits after the audited-through commit; check [`audits/AUDIT_STATUS.md`](audits/AUDIT_STATUS.md) for the unaudited delta of a given tag.
 
 **Kora is your Solana signing infrastructure.** Enable gasless transactions where users pay fees in any token—USDC, BONK, or your app's native token—or handle any transaction signing that requires a trusted signer.
 
@@ -60,7 +60,7 @@ cargo install kora-cli
 Basic usage:
 
 ```bash
-kora rpc [OPTIONS] # --help for full list of options
+kora rpc start [OPTIONS] # --help for full list of options
 ```
 
 **[→ Full Documentation](https://launch.solana.com/docs/kora/getting-started)** - Learn how Kora works
@@ -68,6 +68,8 @@ kora rpc [OPTIONS] # --help for full list of options
 **[→ Quick Start Guide](https://launch.solana.com/docs/kora/getting-started/quick-start)** - Get Kora running locally minutes
 
 **[→ Node Operator Guide](https://launch.solana.com/docs/kora/operators)** - Run a paymaster
+
+**[→ Kora Node Providers](https://solana.com/docs/tools/kora/providers)** - Use a hosted Kora node (for example Openfort or Pimlico) instead of running your own
 
 
 ## TypeScript SDK
@@ -113,7 +115,7 @@ just build
 Basic usage:
 
 ```bash
-kora rpc [OPTIONS]
+kora rpc start [OPTIONS]
 ```
 
 Or for running with a test configuration, run:
@@ -174,3 +176,7 @@ Audit status, audited-through commit, and the current unaudited delta are tracke
 Built and maintained by the [Solana Foundation](https://solana.org).
 
 Licensed under MIT. See [LICENSE](LICENSE) for details.
+
+## Disclaimer
+
+The content herein is provided for educational, informational, and entertainment purposes only, and does not constitute an offer to sell or a solicitation of an offer to buy any securities, options, futures, or other derivatives related to securities in any jurisdiction, nor should not be relied upon as advice to buy, sell or hold any of the foregoing. This content is intended to be general in nature and is not specific to you, the user or anyone else. You should not make any decision, financial, investment, trading or otherwise, based on any of the information presented without undertaking independent due diligence and consultation with a professional advisor. Solana Foundation Foundation and its agents, advisors, council members, officers and employees (the "Foundation Parties") make no representation or warranties, expressed or implied, as to the accuracy of the information herein and expressly disclaims any and all liability that may be based on such information or any errors or omissions therein. The Foundation Parties shall have no liability whatsoever, under contract, tort, trust or otherwise, to any person arising from or related to the content or any use of the information contained herein by you or any of your representatives.

@@ -1,4 +1,4 @@
-import { Instruction, type MicroLamports, type TransactionSigner } from '@solana/kit';
+import { Instruction, type TransactionSigner } from '@solana/kit';
 
 /**
  * Parameters for signing a transaction.
@@ -264,10 +264,14 @@ export type PriceSource = 'Jupiter' | 'Mock';
 export interface ValidationConfig {
     /** List of allowed Solana program IDs, or "All" to allow any program. */
     allowed_programs: 'All' | string[];
+    /** Programs that may run only when no instruction for them includes the fee payer, or "All". */
+    sponsor_only_programs?: 'All' | string[];
     /** List of SPL tokens accepted for paid transactions */
     allowed_spl_paid_tokens: string[];
-    /** List of allowed token mint addresses for fee payment */
+    /** Token mints the node supports; fee payer token outflows are limited to these mints */
     allowed_tokens: string[];
+    /** Transaction message versions the node accepts */
+    allowed_transaction_versions?: ('legacy' | 0 | 1)[];
     /** List of blocked account addresses */
     disallowed_accounts: string[];
     /** Policy controlling fee payer permissions */
@@ -308,7 +312,9 @@ export interface Token2022Config {
  * - `free`: No additional fees charged
  */
 export type PriceModel =
-    { amount: number; token: string; type: 'fixed' } | { margin: number; type: 'margin' } | { type: 'free' };
+    | { amount: number; token: string; type: 'fixed' }
+    | { margin: number; type: 'margin' }
+    | { type: 'free' };
 
 export type PriceConfig = PriceModel;
 
@@ -414,6 +420,10 @@ export interface SplTokenInstructionPolicy {
     allow_thaw_account: boolean;
     /** Allow fee payer to be source in SPL token transfers */
     allow_transfer: boolean;
+    /** Allow fee payer to be the authority in SPL Token UnwrapLamports instructions */
+    allow_unwrap_lamports: boolean;
+    /** Allow fee payer to be the authority in SPL Token WithdrawExcessLamports instructions */
+    allow_withdraw_excess_lamports: boolean;
 }
 
 /**
@@ -430,12 +440,18 @@ export interface Token2022InstructionPolicy {
     allow_freeze_account: boolean;
     /** Allow fee payer to initialize Token2022 accounts */
     allow_initialize_account: boolean;
+    /** Allow fee payer to be planted as a future Token2022 extension authority or delegate during extension initialization */
+    allow_initialize_extension_authority: boolean;
+    /** Allow fee payer to sign as mint authority in Token2022 TokenMetadata Initialize and TokenGroup InitializeGroup instructions */
+    allow_initialize_interface_extension: boolean;
     /** Allow fee payer to initialize Token2022 mints */
     allow_initialize_mint: boolean;
     /** Allow fee payer to initialize Token2022 multisig accounts */
     allow_initialize_multisig: boolean;
     /** Allow fee payer to mint Token2022 tokens */
     allow_mint_to: boolean;
+    /** Allow fee payer to fund or authorize Token2022 Reallocate (funding the grow also requires system.allow_transfer) */
+    allow_reallocate: boolean;
     /** Allow fee payer to revoke Token2022 delegates */
     allow_revoke: boolean;
     /** Allow fee payer to set authority on Token2022 accounts */
@@ -444,6 +460,14 @@ export interface Token2022InstructionPolicy {
     allow_thaw_account: boolean;
     /** Allow fee payer to be source in Token2022 transfers */
     allow_transfer: boolean;
+    /** Allow fee payer to be the authority in Token2022 UnwrapLamports instructions */
+    allow_unwrap_lamports: boolean;
+    /** Allow fee payer to be the current authority for Token2022 extension update/admin instructions */
+    allow_update_extension_authority: boolean;
+    /** Allow fee payer to be the authority in Token2022 WithdrawExcessLamports instructions */
+    allow_withdraw_excess_lamports: boolean;
+    /** Allow fee payer to be the withdraw-withheld authority in Token2022 WithdrawWithheldTokens instructions */
+    allow_withdraw_withheld_tokens: boolean;
 }
 
 /**
@@ -660,10 +684,14 @@ export interface KitSignAndSendBundleResponse {
 export interface KitValidationConfig {
     /** List of allowed Solana program IDs, or "All" to allow any program. */
     allowed_programs: 'All' | Address[];
+    /** Programs that may run only when no instruction for them includes the fee payer, or "All". */
+    sponsor_only_programs?: 'All' | Address[];
     /** List of SPL tokens accepted for paid transactions */
     allowed_spl_paid_tokens: Address[];
     /** List of allowed token mint addresses for fee payment */
     allowed_tokens: Address[];
+    /** Transaction message versions the node accepts */
+    allowed_transaction_versions?: ('legacy' | 0 | 1)[];
     /** List of blocked account addresses */
     disallowed_accounts: Address[];
     /** Policy controlling fee payer permissions */
@@ -688,12 +716,19 @@ export interface KitValidationConfig {
  */
 export interface KoraBundleConfig {
     readonly apiKey?: string;
+    /** Compute unit limit written to the v1 message config. Estimated by simulation when omitted. */
     readonly computeUnitLimit?: number;
-    readonly computeUnitPrice?: MicroLamports;
     readonly endpoint: string;
     readonly feeToken: Address;
     readonly getRecaptchaToken?: () => Promise<string> | string;
     readonly hmacSecret?: string;
+    /**
+     * Loaded accounts data size limit in bytes, written to the v1 message config. Estimated by simulation when
+     * omitted. Simulation is skipped only when both this and `computeUnitLimit` are set.
+     */
+    readonly loadedAccountsDataSizeLimit?: number;
+    /** Flat priority fee in lamports for the whole transaction, written to the v1 message config. */
+    readonly priorityFeeLamports?: bigint;
     readonly rpcUrl: string;
     readonly tokenProgramId?: Address;
     readonly userId?: string;

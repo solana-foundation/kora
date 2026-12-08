@@ -9,6 +9,7 @@ use crate::{
 };
 use solana_sdk::pubkey::Pubkey;
 use solana_system_interface::program::ID as SYSTEM_PROGRAM_ID;
+use solana_transaction::versioned::TransactionVersion;
 use spl_token_2022_interface::ID as TOKEN_2022_PROGRAM_ID;
 use spl_token_interface::ID as SPL_TOKEN_PROGRAM_ID;
 use std::{collections::HashSet, str::FromStr};
@@ -26,6 +27,25 @@ impl ConfigValidator {
 
         if config.validation.max_signatures == 0 {
             warnings.push("Max signatures is 0 - this will block all transactions".to_string());
+        }
+
+        if config.validation.allowed_transaction_versions.is_empty() {
+            errors.push(
+                "allowed_transaction_versions is empty - this will block all transactions. \
+                Remove it to allow all versions, or list the versions to accept"
+                    .to_string(),
+            );
+        }
+
+        for version in &config.validation.allowed_transaction_versions {
+            if let TransactionVersion::Number(number) = version {
+                if *number > 1 {
+                    errors.push(format!(
+                        "allowed_transaction_versions contains unsupported version {number}. \
+                        Supported versions are \"legacy\", 0 and 1"
+                    ));
+                }
+            }
         }
 
         if matches!(config.validation.price_source, PriceSource::Mock) {
@@ -70,25 +90,15 @@ impl ConfigValidator {
             );
             if sponsor_only_configured {
                 warnings.push(
-                    "sponsor_only_programs has no effect while allowed_programs is \"All\": \
-                     the fee payer is permitted to participate in every program, so nothing is \
-                     gated. To use the participation gate, set allowed_programs to a restricted \
-                     list (the trusted programs the fee payer may participate in) and put the \
-                     unvetted programs in sponsor_only_programs instead."
+                    "sponsor_only_programs has no effect while allowed_programs is \"All\""
                         .to_string(),
                 );
             }
         } else if config.validation.allowed_programs.as_slice().is_empty() {
             if sponsor_only_configured {
-                // Programs in sponsor_only_programs still run when the fee payer does not
-                // participate, so this is a usable (fee-only) configuration, not a dead one.
                 warnings.push(
-                    "allowed_programs is empty: the fee payer may not participate in any program. \
-                     Only transactions where the fee payer is purely the fee payer (never an \
-                     account in an instruction) can be sponsored, limited to the programs in \
-                     sponsor_only_programs. Add the trusted built-ins (System, Token, ATA, ...) to \
-                     allowed_programs if the fee payer needs to fund accounts or otherwise \
-                     participate."
+                    "allowed_programs is empty: only transactions that never pass the fee payer \
+                     to an instruction can be sponsored"
                         .to_string(),
                 );
             } else {
@@ -104,6 +114,24 @@ impl ConfigValidator {
                 && !config.validation.allowed_programs.contains(&TOKEN_2022_PROGRAM_ID.to_string())
             {
                 warnings.push("Missing Token Program in allowed programs - SPL token operations will be blocked".to_string());
+            }
+        }
+
+        if !is_wildcard && config.validation.sponsor_only_programs.is_all() {
+            warnings.push(
+                "sponsor_only_programs is set to \"All\": Kora sponsors calls to any program \
+                 that is never passed the fee payer. Bound the cost with max_allowed_lamports, \
+                 usage limits or a paid price model."
+                    .to_string(),
+            );
+        }
+
+        for program in config.validation.sponsor_only_programs.as_slice() {
+            if config.validation.allowed_programs.contains(program) {
+                warnings.push(format!(
+                    "Program {program} is in both allowed_programs and sponsor_only_programs; \
+                     allowed_programs wins"
+                ));
             }
         }
 
@@ -147,10 +175,18 @@ impl ConfigValidator {
             }
         }
 
+        let only_via_programs = (
+            "[kora.plugins.create_account_only_via] programs",
+            config.kora.plugins.create_account_only_via.programs.as_slice(),
+        );
+        let require_one_of_programs =
+            ("require_one_of_programs", config.validation.require_one_of_programs.as_slice());
+
         for (field, pubkeys) in [
             ("allowed_programs", config.validation.allowed_programs.as_slice()),
             ("sponsor_only_programs", config.validation.sponsor_only_programs.as_slice()),
-            ("require_one_of_programs", config.validation.require_one_of_programs.as_slice()),
+            require_one_of_programs,
+            only_via_programs,
         ] {
             for pubkey_str in pubkeys {
                 if Pubkey::from_str(pubkey_str).is_err() {
@@ -159,15 +195,21 @@ impl ConfigValidator {
             }
         }
 
-        for program in &config.validation.require_one_of_programs {
-            // A required program must be runnable, which now means it is in either program set:
-            // allowed_programs (fee payer may participate) or sponsor_only_programs (runs while the
-            // fee payer does not participate). Requiring a sponsor-only program is valid.
+        for program in require_one_of_programs.1 {
             if !config.validation.allowed_programs.contains(program)
                 && !config.validation.sponsor_only_programs.contains(program)
             {
                 errors.push(format!(
                     "Program {program} in require_one_of_programs must also be in allowed_programs or sponsor_only_programs"
+                ));
+            }
+        }
+
+        for program in only_via_programs.1 {
+            if !config.validation.allowed_programs.contains(program) {
+                errors.push(format!(
+                    "Program {program} in {} must also be in allowed_programs",
+                    only_via_programs.0
                 ));
             }
         }
@@ -178,7 +220,8 @@ impl ConfigValidator {
     ///
     /// Two tiers:
     /// 1. **High-risk native programs** (Vote, Stake) — these can directly control funds
-    ///    without routing through inner System/SPL instructions, so a targeted warning is
+    ///    without routing through inner System/SPL instructions. The fee payer is barred from
+    ///    them outright, but their instruction data is not parsed, so a targeted warning is
     ///    emitted.
     /// 2. **Any other unrecognised program** — custom programs always use inner instructions
     ///    (System, SPL Token, Token-2022, ALT, Loader-v4) for actual fund movement, so only
@@ -197,9 +240,10 @@ impl ConfigValidator {
             if allowed_programs.contains(program_id) {
                 warnings.push(format!(
                     "{program_name} ({program_id}) is in allowed_programs but has no \
-                    fee-payer instruction parser. Instructions for this program involving \
-                    the fee payer will not be subject to any policy enforcement. Only add \
-                    this program if you understand and accept the risk."
+                    instruction parser. Instructions for this program that reference the fee \
+                    payer are always rejected, but authorities carried in instruction data are \
+                    not checked against disallowed_accounts. Only add this program if you \
+                    understand and accept the risk."
                 ));
             }
         }

@@ -1,16 +1,20 @@
 use crate::{
+    cache::CacheUtil,
     config::{Config, FeePayerPolicy, ProgramsConfig},
+    constant::{STAKE_PROGRAM_ID, VOTE_PROGRAM_ID},
     error::KoraError,
     fee::fee::{FeeConfigUtil, TotalFeeCalculation, TransactionFeeUtil},
-    token::{interface::TokenMint, token::TokenUtil},
+    token::token::{TokenType, TokenUtil},
     transaction::{
-        ParsedSPLInstructionData, ParsedSystemInstructionData, VersionedTransactionResolved,
+        InstructionOrigin, IxUtils, ParsedSPLInstructionData, ParsedSPLInstructionType,
+        ParsedSystemInstructionData, VersionedTransactionResolved,
     },
     validator::parse_pubkey_set,
 };
 use solana_client::nonblocking::rpc_client::RpcClient;
 use solana_message::VersionedMessage;
-use solana_sdk::{pubkey::Pubkey, transaction::VersionedTransaction};
+use solana_sdk::{instruction::Instruction, pubkey::Pubkey, transaction::VersionedTransaction};
+use solana_transaction::versioned::TransactionVersion;
 use std::collections::HashSet;
 
 use crate::fee::price::PriceModel;
@@ -32,25 +36,26 @@ pub struct TransactionValidator {
     allow_all_sponsor_only_programs: bool,
     require_one_of_programs: HashSet<Pubkey>,
     max_signatures: u64,
-    allowed_tokens: HashSet<Pubkey>,
     disallowed_accounts: HashSet<Pubkey>,
     fee_payer_policy: FeePayerPolicy,
     allow_durable_transactions: bool,
+    allowed_transaction_versions: Vec<TransactionVersion>,
 }
 
 impl TransactionValidator {
     pub fn new(config: &Config, fee_payer_pubkey: Pubkey) -> Result<Self, KoraError> {
         let config = &config.validation;
 
-        let (allow_all_programs, allowed_programs) = match &config.allowed_programs {
-            ProgramsConfig::All => (true, HashSet::new()),
-            ProgramsConfig::Allowlist(programs) => (false, parse_pubkey_set(programs)?),
-        };
-        let (allow_all_sponsor_only_programs, sponsor_only_programs) =
-            match &config.sponsor_only_programs {
-                ProgramsConfig::All => (true, HashSet::new()),
-                ProgramsConfig::Allowlist(programs) => (false, parse_pubkey_set(programs)?),
+        let program_set =
+            |programs: &ProgramsConfig| -> Result<(bool, HashSet<Pubkey>), KoraError> {
+                match programs {
+                    ProgramsConfig::All => Ok((true, HashSet::new())),
+                    ProgramsConfig::Allowlist(programs) => Ok((false, parse_pubkey_set(programs)?)),
+                }
             };
+        let (allow_all_programs, allowed_programs) = program_set(&config.allowed_programs)?;
+        let (allow_all_sponsor_only_programs, sponsor_only_programs) =
+            program_set(&config.sponsor_only_programs)?;
 
         Ok(Self {
             fee_payer_pubkey,
@@ -62,28 +67,11 @@ impl TransactionValidator {
             allow_all_sponsor_only_programs,
             require_one_of_programs: parse_pubkey_set(&config.require_one_of_programs)?,
             max_signatures: config.max_signatures,
-            allowed_tokens: parse_pubkey_set(&config.allowed_tokens)?,
             disallowed_accounts: parse_pubkey_set(&config.disallowed_accounts)?,
             fee_payer_policy: config.fee_payer_policy.clone(),
             allow_durable_transactions: config.allow_durable_transactions,
+            allowed_transaction_versions: config.allowed_transaction_versions.clone(),
         })
-    }
-
-    pub async fn fetch_and_validate_token_mint(
-        &self,
-        mint: &Pubkey,
-        config: &Config,
-        rpc_client: &RpcClient,
-    ) -> Result<Box<dyn TokenMint + Send + Sync>, KoraError> {
-        if !self.allowed_tokens.contains(mint) {
-            return Err(KoraError::InvalidTransaction(format!(
-                "Mint {mint} is not a valid token mint"
-            )));
-        }
-
-        let mint = TokenUtil::get_mint(config, rpc_client, mint).await?;
-
-        Ok(mint)
     }
 
     /*
@@ -95,7 +83,9 @@ impl TransactionValidator {
         transaction_resolved: &mut VersionedTransactionResolved,
         rpc_client: &RpcClient,
     ) -> Result<(), KoraError> {
-        if transaction_resolved.all_instructions.is_empty() {
+        self.validate_transaction_version(&transaction_resolved.transaction)?;
+
+        if transaction_resolved.all_instructions().is_empty() {
             return Err(KoraError::InvalidTransaction(
                 "Transaction contains no instructions".to_string(),
             ));
@@ -116,9 +106,11 @@ impl TransactionValidator {
         self.validate_fee_payer_participation(transaction_resolved)?;
         self.validate_require_one_of_programs(transaction_resolved)?;
         self.validate_priority_fee(transaction_resolved)?;
-        self.validate_transfer_amounts(config, transaction_resolved, rpc_client).await?;
         self.validate_disallowed_accounts(transaction_resolved)?;
         self.validate_fee_payer_usage(config, transaction_resolved)?;
+        self.validate_fee_payer_token_account_closes(config, transaction_resolved, rpc_client)
+            .await?;
+        self.validate_transfer_amounts(config, transaction_resolved, rpc_client).await?;
 
         Ok(())
     }
@@ -129,7 +121,7 @@ impl TransactionValidator {
     ) -> Result<(), KoraError> {
         let compute_budget_program_id = solana_compute_budget_interface::id();
         let has_non_compute_instruction = transaction_resolved
-            .all_instructions
+            .all_instructions()
             .iter()
             .any(|ix| ix.program_id != compute_budget_program_id);
 
@@ -154,7 +146,7 @@ impl TransactionValidator {
 
         let compute_budget_program_id = solana_compute_budget_interface::id();
         if transaction_resolved
-            .all_instructions
+            .all_instructions()
             .iter()
             .any(|ix| ix.program_id == compute_budget_program_id)
         {
@@ -196,6 +188,17 @@ impl TransactionValidator {
         Ok(())
     }
 
+    pub fn validate_transaction_version(
+        &self,
+        transaction: &VersionedTransaction,
+    ) -> Result<(), KoraError> {
+        if self.allowed_transaction_versions.contains(&transaction.version()) {
+            return Ok(());
+        }
+
+        Err(KoraError::InvalidTransaction("Transaction version is not allowed".to_string()))
+    }
+
     fn validate_signatures(&self, transaction: &VersionedTransaction) -> Result<(), KoraError> {
         if transaction.signatures.len() > self.max_signatures as usize {
             return Err(KoraError::InvalidTransaction(format!(
@@ -212,29 +215,15 @@ impl TransactionValidator {
         Ok(())
     }
 
-    /// Whether the participation gate is configured. It engages only when at least one program is
-    /// permitted to run solely because the fee payer does not participate in it (i.e.
-    /// `sponsor_only_programs` is non-empty or `"All"`). When it is not configured, validation
-    /// behaves exactly as before this feature existed.
     fn participation_gate_active(&self) -> bool {
         self.allow_all_sponsor_only_programs || !self.sponsor_only_programs.is_empty()
     }
 
-    /// A program may appear in a sponsored transaction if it is in `allowed_programs` (the fee payer
-    /// may also participate in it) or in `sponsor_only_programs` (it may run only while the fee
-    /// payer does not participate — enforced separately by `validate_fee_payer_participation`).
     fn program_may_run(&self, program: &Pubkey) -> bool {
         self.allow_all_programs
             || self.allowed_programs.contains(program)
             || self.allow_all_sponsor_only_programs
             || self.sponsor_only_programs.contains(program)
-    }
-
-    /// Whether the fee payer is permitted to be a participating account of `program`. Only programs
-    /// in `allowed_programs` (or `"All"`) are trusted for participation; `sponsor_only_programs`
-    /// grants run permission without participation.
-    fn program_allows_fee_payer_participation(&self, program: &Pubkey) -> bool {
-        self.allow_all_programs || self.allowed_programs.contains(program)
     }
 
     fn validate_programs(
@@ -244,7 +233,7 @@ impl TransactionValidator {
         if self.allow_all_programs {
             return Ok(());
         }
-        for instruction in &transaction_resolved.all_instructions {
+        for instruction in transaction_resolved.all_instructions() {
             if !self.program_may_run(&instruction.program_id) {
                 return Err(KoraError::InvalidTransaction(format!(
                     "Program {} is not in the allowed list",
@@ -255,49 +244,23 @@ impl TransactionValidator {
         Ok(())
     }
 
-    /// Reject any transaction where the fee payer is a participating account of a program it is not
-    /// trusted to participate in (a program not in `allowed_programs`).
-    ///
-    /// This is the safety half of the participation gate: `sponsor_only_programs` lets Kora
-    /// sponsor calls to arbitrary, unvetted programs, but only while it is a pure fee payer. A
-    /// program can only move the fee payer's funds if the fee payer's account is passed to it, and a
-    /// CPI can only forward accounts its caller held, so the fee payer reaches any program only
-    /// through a top-level instruction that lists it. Checking the top-level message is therefore
-    /// sufficient and needs no simulation (immune to a program that behaves differently at execution
-    /// than in simulation). The fee payer is always a static account (signers cannot come from a
-    /// lookup table), so participation is detected against its static index regardless of any
-    /// lookup tables.
+    /// Rejects any instruction, top-level or simulated CPI, that passes the fee payer to a program
+    /// outside `allowed_programs`.
     fn validate_fee_payer_participation(
         &self,
         transaction_resolved: &VersionedTransactionResolved,
     ) -> Result<(), KoraError> {
-        if !self.participation_gate_active() {
+        if !self.participation_gate_active() || self.allow_all_programs {
             return Ok(());
         }
 
-        let message = &transaction_resolved.transaction.message;
-        let static_keys = message.static_account_keys();
-        let Some(fee_payer_index) =
-            static_keys.iter().position(|key| *key == self.fee_payer_pubkey)
-        else {
-            // The fee payer is not even a static account key; it cannot participate in any
-            // instruction, so there is nothing to gate.
-            return Ok(());
-        };
-        let fee_payer_index = fee_payer_index as u8;
-
-        let all_account_keys = &transaction_resolved.all_account_keys;
-        for instruction in message.instructions() {
-            let Some(program_id) = all_account_keys.get(instruction.program_id_index as usize)
-            else {
-                return Err(KoraError::InvalidTransaction(
-                    "Instruction references an out-of-bounds program id index".to_string(),
-                ));
-            };
-            let fee_payer_participates = instruction.accounts.contains(&fee_payer_index);
-            if fee_payer_participates && !self.program_allows_fee_payer_participation(program_id) {
+        for instruction in transaction_resolved.all_instructions() {
+            if !self.allowed_programs.contains(&instruction.program_id)
+                && instruction.accounts.iter().any(|meta| meta.pubkey == self.fee_payer_pubkey)
+            {
                 return Err(KoraError::InvalidTransaction(format!(
-                    "Fee payer participates in program {program_id}, which is not in allowed_programs"
+                    "Fee payer participates in program {}, which is not in allowed_programs",
+                    instruction.program_id
                 )));
             }
         }
@@ -314,7 +277,7 @@ impl TransactionValidator {
         }
 
         let called = transaction_resolved
-            .all_instructions
+            .all_instructions()
             .iter()
             .any(|ix| self.require_one_of_programs.contains(&ix.program_id));
         if !called {
@@ -327,38 +290,8 @@ impl TransactionValidator {
         Ok(())
     }
 
-    /// Validate the owner program of a created or reassigned account.
-    ///
-    /// The allowed-programs restriction on the owner exists to stop Kora from funding rent into an
-    /// account owned by an unvetted program. It only makes sense when the fee payer funds/owns the
-    /// operation; a create funded by someone else, or an assign of an account the fee payer does not
-    /// own, costs Kora nothing. When the participation gate is active this restriction is therefore
-    /// scoped to the fee-payer-involved case, so that sponsoring a non-participating DeFi
-    /// transaction that creates a program-owned account is not falsely rejected. When the gate is
-    /// inactive the historical broad behavior is preserved for compatibility. The disallowed-account
-    /// blocklist always applies.
-    fn validate_created_or_assigned_owner(
-        &self,
-        owner: &Pubkey,
-        fee_payer_involved: bool,
-        kind: &str,
-    ) -> Result<(), KoraError> {
-        let restrict_owner = fee_payer_involved || !self.participation_gate_active();
-        if restrict_owner && !self.allow_all_programs && !self.allowed_programs.contains(owner) {
-            return Err(KoraError::InvalidTransaction(format!(
-                "{kind} owner program {owner} is not in the allowed programs list"
-            )));
-        }
-        if self.disallowed_accounts.contains(owner) {
-            return Err(KoraError::InvalidTransaction(format!(
-                "{kind} owner program {owner} is in the disallowed accounts list"
-            )));
-        }
-        Ok(())
-    }
-
     fn fee_payer_signs(&self, authority: &Pubkey, multisig_signers: &[Pubkey]) -> bool {
-        *authority == self.fee_payer_pubkey || multisig_signers.contains(&self.fee_payer_pubkey)
+        IxUtils::fee_payer_signs(&self.fee_payer_pubkey, authority, multisig_signers)
     }
 
     fn validate_fee_payer_usage(
@@ -367,6 +300,7 @@ impl TransactionValidator {
         transaction_resolved: &mut VersionedTransactionResolved,
     ) -> Result<(), KoraError> {
         self.validate_ata_create_instructions(transaction_resolved)?;
+        self.validate_stake_vote_fee_payer_usage(transaction_resolved)?;
 
         self.validate_system_fee_payer_usage(
             transaction_resolved.get_or_parse_system_instructions()?,
@@ -398,7 +332,7 @@ impl TransactionValidator {
         }
 
         let has_fee_payer_ata_create = !TokenUtil::find_fee_payer_ata_creations(
-            &transaction_resolved.all_instructions,
+            transaction_resolved.all_instructions(),
             &self.fee_payer_pubkey,
         )
         .is_empty();
@@ -406,6 +340,91 @@ impl TransactionValidator {
         if has_fee_payer_ata_create {
             return Err(KoraError::InvalidTransaction(
                 "Fee payer cannot fund ATA creation (Create or CreateIdempotent)".to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Rejects a fee payer CloseAccount of a token account the fee payer owns or that is missing
+    /// before the transaction, whatever `allow_close_account` says. Token-2022 mint closes pass.
+    async fn validate_fee_payer_token_account_closes(
+        &self,
+        config: &Config,
+        transaction_resolved: &mut VersionedTransactionResolved,
+        rpc_client: &RpcClient,
+    ) -> Result<(), KoraError> {
+        let closes: Vec<Pubkey> = transaction_resolved
+            .get_or_parse_spl_instructions()?
+            .get(&ParsedSPLInstructionType::SplTokenCloseAccount)
+            .into_iter()
+            .flatten()
+            .filter_map(|instruction| match instruction {
+                ParsedSPLInstructionData::SplTokenCloseAccount {
+                    owner,
+                    account,
+                    multisig_signers,
+                    ..
+                } if self.fee_payer_signs(owner, multisig_signers) => Some(*account),
+                _ => None,
+            })
+            .collect();
+
+        for account in closes {
+            let account_data =
+                match CacheUtil::get_account(config, rpc_client, &account, true).await {
+                    Ok(account_data) => account_data,
+                    Err(KoraError::AccountNotFound(_)) => {
+                        return Err(KoraError::InvalidTransaction(format!(
+                            "Fee payer cannot close token account {account} missing before the \
+                             transaction"
+                        )))
+                    }
+                    Err(e) => return Err(e),
+                };
+            let token_program = TokenType::get_token_program_from_owner(&account_data.owner)?;
+            let token_account = match token_program.unpack_token_account(&account_data.data) {
+                Ok(token_account) => token_account,
+                Err(_) if token_program.unpack_mint(&account, &account_data.data).is_ok() => {
+                    continue
+                }
+                Err(e) => {
+                    return Err(KoraError::InvalidTransaction(format!(
+                        "Invalid token account: {e}"
+                    )))
+                }
+            };
+            if token_account.owner() == self.fee_payer_pubkey {
+                return Err(KoraError::InvalidTransaction(format!(
+                    "Fee payer cannot close token account {account} owned by the fee payer"
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn validate_stake_vote_fee_payer_usage(
+        &self,
+        transaction_resolved: &VersionedTransactionResolved,
+    ) -> Result<(), KoraError> {
+        let instructions: Vec<_> = transaction_resolved.instructions_with_origins().collect();
+        let references_fee_payer =
+            |ix: &Instruction| ix.accounts.iter().any(|meta| meta.pubkey == self.fee_payer_pubkey);
+        let fee_payer_in_stake_or_vote = instructions.iter().any(|(ix, origin)| {
+            if ix.program_id != STAKE_PROGRAM_ID && ix.program_id != VOTE_PROGRAM_ID {
+                return false;
+            }
+            // Simulation returns inner Stake and Vote instructions without their accounts, and
+            // a CPI can only pass on accounts its top-level instruction received.
+            references_fee_payer(ix)
+                || matches!(origin, InstructionOrigin::Inner { parent_index, .. }
+                    if instructions.get(*parent_index).is_some_and(|(parent, _)| references_fee_payer(parent)))
+        });
+
+        if fee_payer_in_stake_or_vote {
+            return Err(KoraError::InvalidTransaction(
+                "Fee payer cannot be used in Stake or Vote program instructions".to_string(),
             ));
         }
 
@@ -435,7 +454,7 @@ impl TransactionValidator {
         &self,
         transaction_resolved: &mut VersionedTransactionResolved,
     ) -> Result<(), KoraError> {
-        for instruction in &transaction_resolved.all_instructions {
+        for instruction in transaction_resolved.all_instructions() {
             if self.disallowed_accounts.contains(&instruction.program_id) {
                 return Err(KoraError::InvalidTransaction(format!(
                     "Program {} is disallowed",
@@ -542,7 +561,7 @@ impl TransactionValidator {
         self.disallowed_accounts.contains(account)
     }
 
-    async fn calculate_total_outflow(
+    pub(crate) async fn calculate_total_outflow(
         &self,
         config: &Config,
         transaction_resolved: &mut VersionedTransactionResolved,
@@ -555,7 +574,8 @@ impl TransactionValidator {
             config,
         )
         .await?;
-        Ok(net.max(0) as u64)
+        u64::try_from(net.max(0))
+            .map_err(|_| KoraError::ValidationError("Outflow calculation overflow".to_string()))
     }
 
     pub async fn validate_token_payment(
@@ -564,6 +584,7 @@ impl TransactionValidator {
         required_lamports: u64,
         rpc_client: &RpcClient,
         expected_payment_destination: &Pubkey,
+        fee_payer: &Pubkey,
     ) -> Result<(), KoraError> {
         if TokenUtil::verify_token_payment(
             config,
@@ -571,6 +592,7 @@ impl TransactionValidator {
             rpc_client,
             required_lamports,
             expected_payment_destination,
+            fee_payer,
             None,
         )
         .await?
@@ -591,8 +613,21 @@ impl TransactionValidator {
             return Ok(());
         }
 
-        let fixed_price_lamports = fee_calculation.total_fee_lamports;
-        let total_fee_lamports = fee_calculation.get_total_fee_lamports()?;
+        Self::validate_strict_pricing(
+            config,
+            fee_calculation.total_fee_lamports,
+            fee_calculation.get_total_fee_lamports()?,
+        )
+    }
+
+    pub fn validate_strict_pricing(
+        config: &Config,
+        fixed_price_lamports: u64,
+        total_fee_lamports: u64,
+    ) -> Result<(), KoraError> {
+        if !matches!(&config.validation.price.model, PriceModel::Fixed { strict: true, .. }) {
+            return Ok(());
+        }
 
         if fixed_price_lamports < total_fee_lamports {
             log::error!(
@@ -631,7 +666,7 @@ mod tests {
         transaction::TransactionUtil,
     };
     use serial_test::serial;
-    use spl_pod::optional_keys::OptionalNonZeroPubkey;
+    use solana_nullable::MaybeNull;
     use std::str::FromStr;
 
     use super::*;
@@ -657,11 +692,16 @@ mod tests {
         update_config(config).unwrap();
     }
 
+    fn allowed_mint() -> Pubkey {
+        Pubkey::new_from_array([7; 32])
+    }
+
     fn setup_default_config() {
         let config = ConfigMockBuilder::new()
             .with_price_source(PriceSource::Mock)
             .with_allowed_programs(vec![SYSTEM_PROGRAM_ID.to_string()])
             .with_max_allowed_lamports(1_000_000)
+            .with_allowed_tokens(vec![allowed_mint().to_string()])
             .with_fee_payer_policy(FeePayerPolicy::default())
             .build();
         setup_both_configs(config);
@@ -672,6 +712,7 @@ mod tests {
             .with_price_source(PriceSource::Mock)
             .with_allowed_programs(vec![SYSTEM_PROGRAM_ID.to_string()])
             .with_max_allowed_lamports(1_000_000)
+            .with_allowed_tokens(vec![allowed_mint().to_string()])
             .with_fee_payer_policy(policy)
             .build();
         setup_both_configs(config);
@@ -682,6 +723,7 @@ mod tests {
             .with_price_source(PriceSource::Mock)
             .with_allowed_programs(vec![spl_token_interface::id().to_string()])
             .with_max_allowed_lamports(1_000_000)
+            .with_allowed_tokens(vec![allowed_mint().to_string()])
             .with_fee_payer_policy(policy)
             .build();
         setup_both_configs(config);
@@ -692,6 +734,7 @@ mod tests {
             .with_price_source(PriceSource::Mock)
             .with_allowed_programs(vec![spl_token_2022_interface::id().to_string()])
             .with_max_allowed_lamports(1_000_000)
+            .with_allowed_tokens(vec![allowed_mint().to_string()])
             .with_fee_payer_policy(policy)
             .build();
         setup_both_configs(config);
@@ -702,6 +745,7 @@ mod tests {
             .with_price_source(PriceSource::Mock)
             .with_allowed_programs(vec![spl_token_2022_interface::id().to_string()])
             .with_max_allowed_lamports(1_000_000)
+            .with_allowed_tokens(vec![allowed_mint().to_string()])
             .with_fee_payer_policy(policy)
             .build();
         config.validation.token_2022.allow_confidential_transfers = true;
@@ -718,6 +762,47 @@ mod tests {
         config.validation.token_2022.allow_token_metadata_instructions = true;
         config.validation.token_2022.allow_token_group_instructions = true;
         setup_both_configs(config);
+    }
+
+    async fn validate_with_parsed_token2022_cpi(
+        fee_payer: Pubkey,
+        cpi: Instruction,
+    ) -> Result<(), KoraError> {
+        use crate::transaction::IxUtils;
+        use solana_message::AccountKeys;
+        use solana_transaction_status::parse_instruction;
+        use solana_transaction_status_client_types::{UiInstruction, UiParsedInstruction};
+
+        let cpi_message = Message::new(std::slice::from_ref(&cpi), None);
+        let parsed = parse_instruction::parse(
+            &spl_token_2022_interface::id(),
+            &cpi_message.instructions[0],
+            &AccountKeys::new(&cpi_message.account_keys, None),
+            None,
+        )
+        .unwrap();
+        let mut account_keys = cpi_message.account_keys.clone();
+        let compiled = IxUtils::reconstruct_instruction_from_ui(
+            &UiInstruction::Parsed(UiParsedInstruction::Parsed(parsed)),
+            &mut account_keys,
+        )?;
+        let reconstructed =
+            IxUtils::uncompile_instructions(&[compiled], &account_keys).unwrap().remove(0);
+
+        let rpc_client = RpcMockBuilder::new().with_mint_account(2).build();
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer).unwrap();
+        let outer = spl_token_2022_interface::instruction::sync_native(
+            &spl_token_2022_interface::id(),
+            &Pubkey::new_unique(),
+        )
+        .unwrap();
+        let message = VersionedMessage::Legacy(Message::new(&[outer], Some(&fee_payer)));
+        let mut transaction =
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+        transaction.push_inner_instruction(0, Some(0), reconstructed).unwrap();
+
+        validator.validate_transaction(config, &mut transaction, &rpc_client).await
     }
 
     fn setup_config_with_policy_and_disallowed(
@@ -1653,6 +1738,47 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn test_fee_payer_cannot_be_reassigned_to_token_program() {
+        use solana_system_interface::instruction::{allocate, assign_with_seed};
+
+        let fee_payer = Pubkey::new_unique();
+        let token_program = spl_token_interface::id();
+        let rpc_client = RpcMockBuilder::new().build();
+
+        let mut policy = FeePayerPolicy::default();
+        policy.system.allow_assign = true;
+        policy.system.allow_allocate = true;
+        setup_config_with_policy_and_disallowed(
+            policy,
+            vec![SYSTEM_PROGRAM_ID.to_string(), token_program.to_string()],
+            vec![],
+        );
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer).unwrap();
+
+        let instructions = [allocate(&fee_payer, 165), assign(&fee_payer, &token_program)];
+        let message = VersionedMessage::Legacy(Message::new(&instructions, Some(&fee_payer)));
+        let mut transaction =
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+        let err = validator
+            .validate_transaction(config, &mut transaction, &rpc_client)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Fee payer cannot be reassigned"), "{err}");
+
+        let derived = Pubkey::new_unique();
+        let instruction = assign_with_seed(&derived, &fee_payer, "seed", &token_program);
+        let message = VersionedMessage::Legacy(Message::new(&[instruction], Some(&fee_payer)));
+        let mut transaction =
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+        assert!(validator
+            .validate_transaction(config, &mut transaction, &rpc_client)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_fee_payer_policy_assign_rejects_off_policy_owner() {
         use solana_system_interface::instruction::assign_with_seed;
 
@@ -1760,12 +1886,52 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn test_allocate_with_seed_owner_checked_against_program_policy() {
+        use solana_system_interface::instruction::allocate_with_seed;
+        let fee_payer = Pubkey::new_unique();
+        let base = Pubkey::new_unique();
+        let off_policy_owner = Pubkey::new_unique();
+        let rpc_client = RpcMockBuilder::new().build();
+        let validate = |owner: Pubkey| {
+            let derived = Pubkey::create_with_seed(&base, "seed", &owner).unwrap();
+            let instruction = allocate_with_seed(&derived, &base, "seed", 8, &owner);
+            let message = VersionedMessage::Legacy(Message::new(&[instruction], Some(&fee_payer)));
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap()
+        };
+
+        setup_config_with_policy(FeePayerPolicy::default());
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer).unwrap();
+        assert!(validator
+            .validate_transaction(config, &mut validate(SYSTEM_PROGRAM_ID), &rpc_client)
+            .await
+            .is_ok());
+        assert!(validator
+            .validate_transaction(config, &mut validate(off_policy_owner), &rpc_client)
+            .await
+            .is_err());
+
+        setup_config_with_policy_and_disallowed(
+            FeePayerPolicy::default(),
+            vec![SYSTEM_PROGRAM_ID.to_string(), off_policy_owner.to_string()],
+            vec![off_policy_owner.to_string()],
+        );
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer).unwrap();
+        assert!(validator
+            .validate_transaction(config, &mut validate(off_policy_owner), &rpc_client)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_fee_payer_policy_spl_transfers() {
         let fee_payer = Pubkey::new_unique();
 
         let fee_payer_token_account = Pubkey::new_unique();
         let recipient_token_account = Pubkey::new_unique();
-        let mint = Pubkey::new_unique();
+        let mint = allowed_mint();
 
         let source_token_account =
             TokenAccountMockBuilder::new().with_mint(&mint).with_owner(&fee_payer).build();
@@ -1851,11 +2017,55 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn test_fee_payer_transfer_of_mint_outside_allowed_tokens_rejected() {
+        let fee_payer = Pubkey::new_unique();
+        let mut policy = FeePayerPolicy::default();
+        policy.spl_token.allow_transfer = true;
+        setup_spl_config_with_policy(policy);
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer).unwrap();
+
+        let off_list_mint = Pubkey::new_unique();
+        let transfer_from = |owner: &Pubkey| {
+            let ix = spl_token_interface::instruction::transfer_checked(
+                &spl_token_interface::id(),
+                &Pubkey::new_unique(),
+                &off_list_mint,
+                &Pubkey::new_unique(),
+                owner,
+                &[],
+                10,
+                6,
+            )
+            .unwrap();
+            let message = VersionedMessage::Legacy(Message::new(&[ix], Some(&fee_payer)));
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap()
+        };
+
+        let rpc_client = RpcMockBuilder::new().with_mint_account(6).build();
+        let result = validator
+            .validate_transaction(config, &mut transfer_from(&fee_payer), &rpc_client)
+            .await;
+        assert!(
+            matches!(&result, Err(KoraError::InvalidTransaction(message)) if message.contains("not in allowed_tokens")),
+            "{result:?}"
+        );
+
+        let rpc_client = RpcMockBuilder::new().with_mint_account(6).build();
+        let client = Pubkey::new_unique();
+        assert!(validator
+            .validate_transaction(config, &mut transfer_from(&client), &rpc_client)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_fee_payer_policy_spl_transfer_wrapped_in_batch_is_enforced() {
         let fee_payer = Pubkey::new_unique();
         let fee_payer_token_account = Pubkey::new_unique();
         let recipient_token_account = Pubkey::new_unique();
-        let mint = Pubkey::new_unique();
+        let mint = allowed_mint();
 
         let source_token_account =
             TokenAccountMockBuilder::new().with_mint(&mint).with_owner(&fee_payer).build();
@@ -1965,12 +2175,44 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn test_spl_unwrap_lamports_above_max_allowed_lamports_rejected() {
+        let fee_payer = Pubkey::new_unique();
+        let mut policy = FeePayerPolicy::default();
+        policy.spl_token.allow_unwrap_lamports = true;
+        setup_spl_config_with_policy(policy);
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer).unwrap();
+
+        let ix = spl_token_interface::instruction::unwrap_lamports(
+            &spl_token_interface::id(),
+            &Pubkey::new_unique(),
+            &Pubkey::new_unique(),
+            &fee_payer,
+            &[],
+            Some(2_000_000),
+        )
+        .unwrap();
+        let message = VersionedMessage::Legacy(Message::new(&[ix], Some(&fee_payer)));
+        let mut transaction =
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+        let rpc_client = RpcMockBuilder::new().build();
+
+        let result = validator.validate_transaction(config, &mut transaction, &rpc_client).await;
+        assert!(matches!(
+            result,
+            Err(KoraError::InvalidTransaction(message))
+                if message.contains("Total transfer amount 2000000 exceeds maximum allowed 1000000")
+        ));
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_fee_payer_policy_token2022_transfers() {
         let fee_payer = Pubkey::new_unique();
 
         let fee_payer_token_account = Pubkey::new_unique();
         let recipient_token_account = Pubkey::new_unique();
-        let mint = Pubkey::new_unique();
+        let mint = allowed_mint();
 
         let rpc_client = RpcMockBuilder::new()
             .with_mint_account(2) // Mock mint with 2 decimals for SPL outflow calculation
@@ -2315,10 +2557,12 @@ mod tests {
         let message = VersionedMessage::Legacy(Message::new(&[close_ix], Some(&fee_payer)));
         let mut transaction =
             TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
-        assert!(validator
-            .validate_transaction(config, &mut transaction, &rpc_client)
-            .await
-            .is_ok());
+        let result = validator.validate_transaction(config, &mut transaction, &rpc_client).await;
+        assert!(matches!(
+            result,
+            Err(KoraError::InvalidTransaction(message))
+                if message.contains("recipient must also be the fee payer")
+        ));
 
         let rpc_client = RpcMockBuilder::new().with_account_info(&alt_account).build();
         let mut policy = FeePayerPolicy::default();
@@ -2348,44 +2592,6 @@ mod tests {
             .validate_transaction(config, &mut transaction, &rpc_client)
             .await
             .is_ok());
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_validate_transfer_amounts_rejects_alt_close_outflow_above_max_allowed_lamports() {
-        let fee_payer = Pubkey::new_unique();
-        let lookup_table = Pubkey::new_unique();
-        let recipient = Pubkey::new_unique();
-        let alt_account = AccountMockBuilder::new()
-            .with_owner(ADDRESS_LOOKUP_TABLE_PROGRAM_ID)
-            .with_lamports(2_000_000)
-            .build();
-
-        let mut policy = FeePayerPolicy::default();
-        policy.alt.allow_close = true;
-        let config = ConfigMockBuilder::new()
-            .with_price_source(PriceSource::Mock)
-            .with_allowed_programs(vec![ADDRESS_LOOKUP_TABLE_PROGRAM_ID.to_string()])
-            .with_max_allowed_lamports(1_000_000)
-            .with_fee_payer_policy(policy)
-            .build();
-        setup_both_configs(config);
-
-        let rpc_client = RpcMockBuilder::new().with_account_info(&alt_account).build();
-        let config = get_config().unwrap();
-        let validator = TransactionValidator::new(config, fee_payer).unwrap();
-
-        let close_ix = alt_instruction::close_lookup_table(lookup_table, fee_payer, recipient);
-        let message = VersionedMessage::Legacy(Message::new(&[close_ix], Some(&fee_payer)));
-        let mut transaction =
-            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
-
-        let result = validator.validate_transaction(config, &mut transaction, &rpc_client).await;
-        assert!(matches!(
-            result,
-            Err(KoraError::InvalidTransaction(message))
-                if message.contains("Total transfer amount 2000000 exceeds maximum allowed 1000000")
-        ));
     }
 
     #[tokio::test]
@@ -2429,7 +2635,10 @@ mod tests {
         let fee_payer = Pubkey::new_unique();
         let closed_account = Pubkey::new_unique();
         let recipient = Pubkey::new_unique();
-        let rent_account = AccountMockBuilder::new().with_lamports(2_000_000).build();
+        let rent_account = TokenAccountMockBuilder::new()
+            .with_close_authority(Some(fee_payer))
+            .with_lamports(2_000_000)
+            .build_token2022();
 
         let mut policy = FeePayerPolicy::default();
         policy.token_2022.allow_close_account = true;
@@ -2441,7 +2650,8 @@ mod tests {
             .build();
         setup_both_configs(config);
 
-        let rpc_client = RpcMockBuilder::new().with_account_info(&rent_account).build();
+        let rpc_client = RpcMockBuilder::new()
+            .build_with_sequential_accounts(vec![&rent_account, &rent_account]);
         let config = get_config().unwrap();
         let validator = TransactionValidator::new(config, fee_payer).unwrap();
 
@@ -2624,12 +2834,44 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn test_burn_above_max_allowed_lamports_rejected() {
+        let fee_payer = Pubkey::new_unique();
+        let mut policy = FeePayerPolicy::default();
+        policy.spl_token.allow_burn = true;
+        setup_spl_config_with_policy(policy);
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer).unwrap();
+
+        let burn_ix = spl_token_interface::instruction::burn(
+            &spl_token_interface::id(),
+            &Pubkey::new_unique(),
+            &allowed_mint(),
+            &fee_payer,
+            &[],
+            2_000_000,
+        )
+        .unwrap();
+        let message = VersionedMessage::Legacy(Message::new(&[burn_ix], Some(&fee_payer)));
+        let mut transaction =
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+        let rpc_client = RpcMockBuilder::new().with_mint_account(6).build();
+
+        let result = validator.validate_transaction(config, &mut transaction, &rpc_client).await;
+        assert!(matches!(
+            result,
+            Err(KoraError::InvalidTransaction(message))
+                if message.contains("Total transfer amount 2000000 exceeds maximum allowed 1000000")
+        ));
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_fee_payer_policy_burn() {
         let fee_payer = Pubkey::new_unique();
         let fee_payer_token_account = Pubkey::new_unique();
-        let mint = Pubkey::new_unique();
+        let mint = allowed_mint();
 
-        let rpc_client = RpcMockBuilder::new().build();
+        let rpc_client = RpcMockBuilder::new().with_mint_account(6).build();
         let mut policy = FeePayerPolicy::default();
         policy.spl_token.allow_burn = true;
         setup_spl_config_with_policy(policy);
@@ -2655,7 +2897,7 @@ mod tests {
             .await
             .is_ok());
 
-        let rpc_client = RpcMockBuilder::new().build();
+        let rpc_client = RpcMockBuilder::new().with_mint_account(6).build();
         let mut policy = FeePayerPolicy::default();
         policy.spl_token.allow_burn = false;
         setup_spl_config_with_policy(policy);
@@ -2707,11 +2949,15 @@ mod tests {
     #[serial]
     async fn test_fee_payer_policy_close_account() {
         let fee_payer = Pubkey::new_unique();
-        let fee_payer_token_account = Pubkey::new_unique();
+        let user_token_account = Pubkey::new_unique();
         let destination = Pubkey::new_unique();
 
-        let closed_account = AccountMockBuilder::new().with_lamports(5_000).build();
-        let rpc_client = RpcMockBuilder::new().with_account_info(&closed_account).build();
+        let closed_account = TokenAccountMockBuilder::new()
+            .with_close_authority(Some(fee_payer))
+            .with_lamports(5_000)
+            .build();
+        let rpc_client = RpcMockBuilder::new()
+            .build_with_sequential_accounts(vec![&closed_account, &closed_account]);
         let mut policy = FeePayerPolicy::default();
         policy.spl_token.allow_close_account = true;
         setup_spl_config_with_policy(policy);
@@ -2721,7 +2967,7 @@ mod tests {
 
         let close_ix = spl_token_interface::instruction::close_account(
             &spl_token_interface::id(),
-            &fee_payer_token_account,
+            &user_token_account,
             &destination,
             &fee_payer,
             &[],
@@ -2746,7 +2992,7 @@ mod tests {
 
         let close_ix = spl_token_interface::instruction::close_account(
             &spl_token_interface::id(),
-            &fee_payer_token_account,
+            &user_token_account,
             &destination,
             &fee_payer,
             &[],
@@ -2763,6 +3009,336 @@ mod tests {
             .is_err());
     }
 
+    async fn close_token_account_as_fee_payer(
+        fee_payer: Pubkey,
+        token_account_owner: Option<Pubkey>,
+    ) -> Result<(), KoraError> {
+        let mut policy = FeePayerPolicy::default();
+        policy.spl_token.allow_close_account = true;
+        setup_spl_config_with_policy(policy);
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer).unwrap();
+
+        let rpc_client = match token_account_owner {
+            Some(owner) => RpcMockBuilder::new()
+                .with_account_info(
+                    &TokenAccountMockBuilder::new()
+                        .with_owner(&owner)
+                        .with_close_authority(Some(fee_payer))
+                        .with_amount(0)
+                        .with_lamports(5_000)
+                        .build(),
+                )
+                .build(),
+            None => RpcMockBuilder::new().with_account_not_found().build(),
+        };
+
+        let close_ix = spl_token_interface::instruction::close_account(
+            &spl_token_interface::id(),
+            &Pubkey::new_unique(),
+            &fee_payer,
+            &fee_payer,
+            &[],
+        )
+        .unwrap();
+        let message = VersionedMessage::Legacy(Message::new(&[close_ix], Some(&fee_payer)));
+        let mut transaction =
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+        validator.validate_transaction(config, &mut transaction, &rpc_client).await
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_fee_payer_cannot_close_token_account_it_owns_even_when_allowed() {
+        let fee_payer = Pubkey::new_unique();
+        let result = close_token_account_as_fee_payer(fee_payer, Some(fee_payer)).await;
+        assert!(matches!(
+            result,
+            Err(KoraError::InvalidTransaction(message)) if message.contains("owned by the fee payer")
+        ));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_fee_payer_cannot_close_token_account_missing_before_the_transaction() {
+        let result = close_token_account_as_fee_payer(Pubkey::new_unique(), None).await;
+        assert!(matches!(
+            result,
+            Err(KoraError::InvalidTransaction(message))
+                if message.contains("missing before the transaction")
+        ));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_fee_payer_can_close_token_2022_mint_it_is_close_authority_of() {
+        let fee_payer = Pubkey::new_unique();
+        let mut policy = FeePayerPolicy::default();
+        policy.token_2022.allow_close_account = true;
+        setup_token2022_config_with_policy(policy);
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer).unwrap();
+        let rpc_client = RpcMockBuilder::new()
+            .with_account_info(&MintAccountMockBuilder::new().with_supply(0).build_token2022())
+            .build();
+
+        let close_ix = spl_token_2022_interface::instruction::close_account(
+            &spl_token_2022_interface::id(),
+            &Pubkey::new_unique(),
+            &fee_payer,
+            &fee_payer,
+            &[],
+        )
+        .unwrap();
+        let message = VersionedMessage::Legacy(Message::new(&[close_ix], Some(&fee_payer)));
+        let mut transaction =
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+
+        let result = validator.validate_transaction(config, &mut transaction, &rpc_client).await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_fee_payer_can_close_user_token_account_it_is_close_authority_of() {
+        let result =
+            close_token_account_as_fee_payer(Pubkey::new_unique(), Some(Pubkey::new_unique()))
+                .await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_approve_above_max_allowed_lamports_rejected() {
+        let fee_payer = Pubkey::new_unique();
+        let mut policy = FeePayerPolicy::default();
+        policy.spl_token.allow_approve = true;
+        setup_spl_config_with_policy(policy);
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer).unwrap();
+
+        let approve_ix = spl_token_interface::instruction::approve_checked(
+            &spl_token_interface::id(),
+            &Pubkey::new_unique(),
+            &allowed_mint(),
+            &Pubkey::new_unique(),
+            &fee_payer,
+            &[],
+            2_000_000,
+            6,
+        )
+        .unwrap();
+        let message = VersionedMessage::Legacy(Message::new(&[approve_ix], Some(&fee_payer)));
+        let mut transaction =
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+        let rpc_client = RpcMockBuilder::new().with_mint_account(6).build();
+
+        let result = validator.validate_transaction(config, &mut transaction, &rpc_client).await;
+        assert!(matches!(
+            result,
+            Err(KoraError::InvalidTransaction(message))
+                if message.contains("Total transfer amount 2000000 exceeds maximum allowed 1000000")
+        ));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_set_authority_handoff_counts_token_account_value() {
+        let fee_payer = Pubkey::new_unique();
+        let token_account = Pubkey::new_unique();
+        let mut policy = FeePayerPolicy::default();
+        policy.spl_token.allow_set_authority = true;
+        setup_spl_config_with_policy(policy);
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer).unwrap();
+
+        let set_authority = |new_authority: Option<&Pubkey>, authority_type| {
+            let ix = spl_token_interface::instruction::set_authority(
+                &spl_token_interface::id(),
+                &token_account,
+                new_authority,
+                authority_type,
+                &fee_payer,
+                &[],
+            )
+            .unwrap();
+            let message = VersionedMessage::Legacy(Message::new(&[ix], Some(&fee_payer)));
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap()
+        };
+        let handoff = |new_owner: &Pubkey| {
+            set_authority(
+                Some(new_owner),
+                spl_token_interface::instruction::AuthorityType::AccountOwner,
+            )
+        };
+        let clear_close_authority =
+            || set_authority(None, spl_token_interface::instruction::AuthorityType::CloseAccount);
+        let mint = allowed_mint();
+        let funded_account = TokenAccountMockBuilder::new()
+            .with_mint(&mint)
+            .with_owner(&fee_payer)
+            .with_amount(600_000)
+            .with_lamports(500_000)
+            .build();
+        let mint_account = MintAccountMockBuilder::new().with_decimals(6).build();
+
+        let rpc_client = RpcMockBuilder::new()
+            .build_with_sequential_accounts(vec![&funded_account, &mint_account]);
+        let mut transaction = handoff(&Pubkey::new_unique());
+        let result = validator.validate_transaction(config, &mut transaction, &rpc_client).await;
+        assert!(
+            matches!(
+                &result,
+                Err(KoraError::InvalidTransaction(message))
+                    if message.contains("Total transfer amount 1100000 exceeds maximum allowed 1000000")
+            ),
+            "{result:?}"
+        );
+
+        let rpc_client = RpcMockBuilder::new().build();
+        let mut transaction = handoff(&fee_payer);
+        assert!(validator
+            .validate_transaction(config, &mut transaction, &rpc_client)
+            .await
+            .is_ok());
+
+        let rpc_client = RpcMockBuilder::new().with_account_not_found().build();
+        let mut transaction = handoff(&Pubkey::new_unique());
+        let result = validator.validate_transaction(config, &mut transaction, &rpc_client).await;
+        assert!(
+            result.is_ok(),
+            "an account created in the same transaction holds nothing yet: {result:?}"
+        );
+
+        let deposit_then_handoff = || {
+            let deposit = spl_token_interface::instruction::transfer_checked(
+                &spl_token_interface::id(),
+                &Pubkey::new_unique(),
+                &mint,
+                &token_account,
+                &Pubkey::new_unique(),
+                &[],
+                1_100_000,
+                6,
+            )
+            .unwrap();
+            let handoff = spl_token_interface::instruction::set_authority(
+                &spl_token_interface::id(),
+                &token_account,
+                Some(&Pubkey::new_unique()),
+                spl_token_interface::instruction::AuthorityType::AccountOwner,
+                &fee_payer,
+                &[],
+            )
+            .unwrap();
+            let message =
+                VersionedMessage::Legacy(Message::new(&[deposit, handoff], Some(&fee_payer)));
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap()
+        };
+        let rpc_client = RpcMockBuilder::new()
+            .build_with_sequential_account_responses(vec![None, Some(&mint_account)]);
+        let mut transaction = deposit_then_handoff();
+        let result = validator.validate_transaction(config, &mut transaction, &rpc_client).await;
+        assert!(
+            matches!(
+                &result,
+                Err(KoraError::InvalidTransaction(message))
+                    if message.contains("Total transfer amount 1100000 exceeds maximum allowed 1000000")
+            ),
+            "tokens paid into a new account leave with it when it is handed off: {result:?}"
+        );
+
+        let rpc_client =
+            RpcMockBuilder::new().build_with_sequential_accounts(vec![&funded_account]);
+        let mut transaction = clear_close_authority();
+        let result = validator.validate_transaction(config, &mut transaction, &rpc_client).await;
+        assert!(
+            result.is_ok(),
+            "clearing the close authority returns it to the fee payer owner: {result:?}"
+        );
+
+        let foreign_owned_account = TokenAccountMockBuilder::new()
+            .with_mint(&mint)
+            .with_owner(&Pubkey::new_unique())
+            .with_amount(600_000)
+            .with_lamports(500_000)
+            .build();
+        let rpc_client = RpcMockBuilder::new()
+            .build_with_sequential_accounts(vec![&foreign_owned_account, &mint_account]);
+        let mut transaction = clear_close_authority();
+        let result = validator.validate_transaction(config, &mut transaction, &rpc_client).await;
+        assert!(
+            matches!(
+                &result,
+                Err(KoraError::InvalidTransaction(message))
+                    if message.contains("Total transfer amount 1100000 exceeds maximum allowed 1000000")
+            ),
+            "clearing the close authority hands it to a foreign owner: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_set_authority_handoff_counts_each_token_once() {
+        let fee_payer = Pubkey::new_unique();
+        let token_account = Pubkey::new_unique();
+        setup_spl_config_with_policy(FeePayerPolicy::default());
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer).unwrap();
+        let mint = allowed_mint();
+        let mint_account = MintAccountMockBuilder::new().with_decimals(6).build();
+
+        let transfer_then_handoff = |source: &Pubkey, destination: &Pubkey, amount: u64| {
+            let transfer = spl_token_interface::instruction::transfer_checked(
+                &spl_token_interface::id(),
+                source,
+                &mint,
+                destination,
+                &fee_payer,
+                &[],
+                amount,
+                6,
+            )
+            .unwrap();
+            let handoff = spl_token_interface::instruction::set_authority(
+                &spl_token_interface::id(),
+                &token_account,
+                Some(&Pubkey::new_unique()),
+                spl_token_interface::instruction::AuthorityType::AccountOwner,
+                &fee_payer,
+                &[],
+            )
+            .unwrap();
+            let message =
+                VersionedMessage::Legacy(Message::new(&[transfer, handoff], Some(&fee_payer)));
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap()
+        };
+
+        let rpc_client = RpcMockBuilder::new()
+            .build_with_sequential_account_responses(vec![None, Some(&mint_account)]);
+        let mut transaction = transfer_then_handoff(&Pubkey::new_unique(), &token_account, 600_000);
+        assert_eq!(
+            validator.calculate_total_outflow(config, &mut transaction, &rpc_client).await.unwrap(),
+            600_000,
+            "a fee payer transfer into the handed off account is already charged as a transfer"
+        );
+
+        let funded_account = TokenAccountMockBuilder::new()
+            .with_mint(&mint)
+            .with_owner(&fee_payer)
+            .with_amount(600_000)
+            .with_lamports(100_000)
+            .build();
+        let rpc_client = RpcMockBuilder::new()
+            .build_with_sequential_accounts(vec![&funded_account, &mint_account]);
+        let mut transaction = transfer_then_handoff(&token_account, &Pubkey::new_unique(), 400_000);
+        assert_eq!(
+            validator.calculate_total_outflow(config, &mut transaction, &rpc_client).await.unwrap(),
+            700_000,
+            "tokens transferred out before the handoff no longer leave with the account"
+        );
+    }
+
     #[tokio::test]
     #[serial]
     async fn test_fee_payer_policy_approve() {
@@ -2770,7 +3346,12 @@ mod tests {
         let fee_payer_token_account = Pubkey::new_unique();
         let delegate = Pubkey::new_unique();
 
-        let rpc_client = RpcMockBuilder::new().build();
+        let mint = allowed_mint();
+        let source_token_account =
+            TokenAccountMockBuilder::new().with_mint(&mint).with_owner(&fee_payer).build();
+        let mint_account = MintAccountMockBuilder::new().with_decimals(6).build();
+        let rpc_client = RpcMockBuilder::new()
+            .build_with_sequential_accounts(vec![&source_token_account, &mint_account]);
         let mut policy = FeePayerPolicy::default();
         policy.spl_token.allow_approve = true;
         setup_spl_config_with_policy(policy);
@@ -2823,7 +3404,6 @@ mod tests {
             .await
             .is_err());
 
-        let mint = Pubkey::new_unique();
         let approve_checked_ix = spl_token_interface::instruction::approve_checked(
             &spl_token_interface::id(),
             &fee_payer_token_account,
@@ -2921,7 +3501,14 @@ mod tests {
         let fee_payer_token_account = Pubkey::new_unique();
         let delegate = Pubkey::new_unique();
 
-        let rpc_client = RpcMockBuilder::new().build();
+        let mint = allowed_mint();
+        let source_token_account = TokenAccountMockBuilder::new()
+            .with_mint(&mint)
+            .with_owner(&fee_payer)
+            .build_token2022();
+        let mint_account = MintAccountMockBuilder::new().with_decimals(6).build_token2022();
+        let rpc_client = RpcMockBuilder::new()
+            .build_with_sequential_accounts(vec![&source_token_account, &mint_account]);
         let mut policy = FeePayerPolicy::default();
         policy.token_2022.allow_approve = true;
         setup_token2022_config_with_policy(policy);
@@ -2974,7 +3561,6 @@ mod tests {
             .await
             .is_err());
 
-        let mint = Pubkey::new_unique();
         let approve_checked_ix = spl_token_2022_interface::instruction::approve_checked(
             &spl_token_2022_interface::id(),
             &fee_payer_token_account,
@@ -3079,7 +3665,13 @@ mod tests {
                 false,
                 false,
             ),
-            ("brick vector, allowed", build_ix(fee_payer, other, 1000, allowed_owner), true, true),
+            ("brick vector, allowed", build_ix(fee_payer, other, 1000, allowed_owner), true, false),
+            (
+                "retype vector no funding, allowed",
+                build_ix(fee_payer, fee_payer, 0, allowed_owner),
+                true,
+                false,
+            ),
             // lamports == 0 omits the funder; fee payer as new account must still be gated.
             (
                 "brick vector no funding, disallowed",
@@ -3135,11 +3727,21 @@ mod tests {
             TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
 
         // Fee payer funds the prefund create as a CPI inner instruction.
-        transaction.all_instructions.push(Instruction {
-            program_id: SYSTEM_PROGRAM_ID,
-            accounts: vec![AccountMeta::new(new_account, true), AccountMeta::new(fee_payer, true)],
-            data: bincode::serialize(&(DISCRIMINATOR, 1_000u64, 0u64, SYSTEM_PROGRAM_ID)).unwrap(),
-        });
+        transaction
+            .push_inner_instruction(
+                0,
+                Some(0),
+                Instruction {
+                    program_id: SYSTEM_PROGRAM_ID,
+                    accounts: vec![
+                        AccountMeta::new(new_account, true),
+                        AccountMeta::new(fee_payer, true),
+                    ],
+                    data: bincode::serialize(&(DISCRIMINATOR, 1_000u64, 0u64, SYSTEM_PROGRAM_ID))
+                        .unwrap(),
+                },
+            )
+            .unwrap();
 
         let err = validator
             .validate_transaction(config, &mut transaction, &rpc_client)
@@ -3210,125 +3812,140 @@ mod tests {
             .is_ok());
     }
 
-    // ---- Fee-payer participation gate --------------------------------------------------------
-
-    /// With `sponsor_only_programs = All` and a restricted `allowed_programs`, a call to an
-    /// unlisted program is allowed to run as long as the fee payer does not participate in it.
-    #[tokio::test]
-    #[serial]
-    async fn test_participation_gate_allows_unlisted_program_when_fee_payer_absent() {
-        let fee_payer = Pubkey::new_unique();
-        let other_account = Pubkey::new_unique();
-        let unlisted_program = Pubkey::new_unique();
-
+    async fn validate_with_sponsor_only(
+        fee_payer: Pubkey,
+        allowed_programs: Vec<String>,
+        sponsor_only_programs: ProgramsConfig,
+        policy: FeePayerPolicy,
+        instructions: Vec<Instruction>,
+        inner: Vec<Instruction>,
+    ) -> Result<(), KoraError> {
         let rpc_client = RpcMockBuilder::new().build();
         let config = ConfigMockBuilder::new()
             .with_price_source(PriceSource::Mock)
-            .with_allowed_programs(vec![SYSTEM_PROGRAM_ID.to_string()])
-            .with_sponsor_only_programs(ProgramsConfig::All)
+            .with_allowed_programs(allowed_programs)
+            .with_sponsor_only_programs(sponsor_only_programs)
             .with_max_allowed_lamports(1_000_000)
+            .with_fee_payer_policy(policy)
             .build();
         setup_both_configs(config);
 
         let config = get_config().unwrap();
         let validator = TransactionValidator::new(config, fee_payer).unwrap();
-        // Fee payer is only the transaction fee payer; it is not an account of the unlisted program.
-        let instruction = Instruction::new_with_bytes(
-            unlisted_program,
-            &[1, 2, 3],
-            vec![AccountMeta::new(other_account, false)],
-        );
-        let message = VersionedMessage::Legacy(Message::new(&[instruction], Some(&fee_payer)));
+        let message = VersionedMessage::Legacy(Message::new(&instructions, Some(&fee_payer)));
         let mut transaction =
             TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
-
-        assert!(validator
-            .validate_transaction(config, &mut transaction, &rpc_client)
-            .await
-            .is_ok());
+        for instruction in inner {
+            transaction.push_inner_instruction(0, Some(0), instruction).unwrap();
+        }
+        validator.validate_transaction(config, &mut transaction, &rpc_client).await
     }
 
-    /// Same configuration, but the fee payer is passed as an account of the unlisted program. The
-    /// participation gate rejects it because the unlisted program is not in `allowed_programs`.
     #[tokio::test]
     #[serial]
-    async fn test_participation_gate_rejects_unlisted_program_when_fee_payer_participates() {
+    async fn test_sponsor_only_program_runs_without_the_fee_payer() {
         let fee_payer = Pubkey::new_unique();
-        let unlisted_program = Pubkey::new_unique();
+        let sponsor_only = Pubkey::new_unique();
+        let call = |program| {
+            Instruction::new_with_bytes(
+                program,
+                &[1],
+                vec![AccountMeta::new(Pubkey::new_unique(), false)],
+            )
+        };
+        let validate = |program| {
+            validate_with_sponsor_only(
+                fee_payer,
+                vec![SYSTEM_PROGRAM_ID.to_string()],
+                ProgramsConfig::Allowlist(vec![sponsor_only.to_string()]),
+                FeePayerPolicy::default(),
+                vec![call(program)],
+                vec![],
+            )
+        };
 
-        let rpc_client = RpcMockBuilder::new().build();
-        let config = ConfigMockBuilder::new()
-            .with_price_source(PriceSource::Mock)
-            .with_allowed_programs(vec![SYSTEM_PROGRAM_ID.to_string()])
-            .with_sponsor_only_programs(ProgramsConfig::All)
-            .with_max_allowed_lamports(1_000_000)
-            .build();
-        setup_both_configs(config);
+        validate(sponsor_only).await.unwrap();
+        let err = validate(Pubkey::new_unique()).await.unwrap_err();
+        assert!(err.to_string().contains("not in the allowed list"), "{err}");
+    }
 
-        let config = get_config().unwrap();
-        let validator = TransactionValidator::new(config, fee_payer).unwrap();
-        let instruction = Instruction::new_with_bytes(
-            unlisted_program,
-            &[1, 2, 3],
+    #[tokio::test]
+    #[serial]
+    async fn test_sponsor_only_program_never_sees_the_fee_payer() {
+        let fee_payer = Pubkey::new_unique();
+        let sponsor_only = Pubkey::new_unique();
+
+        for fee_payer_meta in
+            [AccountMeta::new(fee_payer, true), AccountMeta::new_readonly(fee_payer, false)]
+        {
+            let instruction = Instruction::new_with_bytes(sponsor_only, &[1], vec![fee_payer_meta]);
+            let err = validate_with_sponsor_only(
+                fee_payer,
+                vec![SYSTEM_PROGRAM_ID.to_string()],
+                ProgramsConfig::Allowlist(vec![sponsor_only.to_string()]),
+                FeePayerPolicy::default(),
+                vec![instruction],
+                vec![],
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("Fee payer participates in program"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_sponsor_only_program_never_sees_the_fee_payer_through_a_cpi() {
+        let fee_payer = Pubkey::new_unique();
+        let router = Pubkey::new_unique();
+        let sponsor_only = Pubkey::new_unique();
+        let route = Instruction::new_with_bytes(router, &[1], vec![]);
+        let forwarded = Instruction::new_with_bytes(
+            sponsor_only,
+            &[1],
             vec![AccountMeta::new(fee_payer, true)],
         );
-        let message = VersionedMessage::Legacy(Message::new(&[instruction], Some(&fee_payer)));
-        let mut transaction =
-            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
 
-        let err = validator
-            .validate_transaction(config, &mut transaction, &rpc_client)
-            .await
-            .expect_err("fee payer participating in an unlisted program must be rejected");
-        assert!(
-            err.to_string().contains("Fee payer participates in program"),
-            "unexpected error: {err}"
-        );
+        let err = validate_with_sponsor_only(
+            fee_payer,
+            vec![SYSTEM_PROGRAM_ID.to_string(), router.to_string()],
+            ProgramsConfig::All,
+            FeePayerPolicy::default(),
+            vec![route],
+            vec![forwarded],
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains(&format!("program {sponsor_only}")), "{err}");
     }
 
-    /// Backward compatibility: with `sponsor_only_programs` unset (the default), the gate is
-    /// inactive and an unlisted program is rejected by the run filter, exactly as before.
     #[tokio::test]
     #[serial]
-    async fn test_participation_gate_inactive_by_default_rejects_unlisted_program() {
+    async fn test_unset_sponsor_only_programs_rejects_unlisted_program() {
         let fee_payer = Pubkey::new_unique();
-        let other_account = Pubkey::new_unique();
-        let unlisted_program = Pubkey::new_unique();
-
-        let rpc_client = RpcMockBuilder::new().build();
-        let config = ConfigMockBuilder::new()
-            .with_price_source(PriceSource::Mock)
-            .with_allowed_programs(vec![SYSTEM_PROGRAM_ID.to_string()])
-            .with_max_allowed_lamports(1_000_000)
-            .build();
-        setup_both_configs(config);
-
-        let config = get_config().unwrap();
-        let validator = TransactionValidator::new(config, fee_payer).unwrap();
         let instruction = Instruction::new_with_bytes(
-            unlisted_program,
-            &[1, 2, 3],
-            vec![AccountMeta::new(other_account, false)],
+            Pubkey::new_unique(),
+            &[1],
+            vec![AccountMeta::new(Pubkey::new_unique(), false)],
         );
-        let message = VersionedMessage::Legacy(Message::new(&[instruction], Some(&fee_payer)));
-        let mut transaction =
-            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
 
-        let err = validator
-            .validate_transaction(config, &mut transaction, &rpc_client)
-            .await
-            .expect_err("unlisted program must be rejected when the gate is inactive");
-        assert!(err.to_string().contains("not in the allowed list"), "unexpected error: {err}");
+        let err = validate_with_sponsor_only(
+            fee_payer,
+            vec![SYSTEM_PROGRAM_ID.to_string()],
+            ProgramsConfig::default(),
+            FeePayerPolicy::default(),
+            vec![instruction],
+            vec![],
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("not in the allowed list"), "{err}");
     }
 
-    /// With `allowed_programs = All`, the participation gate is a no-op: the fee payer is permitted
-    /// to participate everywhere, matching pre-feature wildcard behavior.
     #[tokio::test]
     #[serial]
-    async fn test_participation_gate_noop_when_allowed_programs_all() {
+    async fn test_sponsor_only_programs_ignored_when_allowed_programs_is_all() {
         let fee_payer = Pubkey::new_unique();
-        let unlisted_program = Pubkey::new_unique();
-
         let rpc_client = RpcMockBuilder::new().build();
         let mut config = ConfigMockBuilder::new()
             .with_price_source(PriceSource::Mock)
@@ -3341,121 +3958,96 @@ mod tests {
         let config = get_config().unwrap();
         let validator = TransactionValidator::new(config, fee_payer).unwrap();
         let instruction = Instruction::new_with_bytes(
-            unlisted_program,
-            &[1, 2, 3],
+            Pubkey::new_unique(),
+            &[1],
             vec![AccountMeta::new(fee_payer, true)],
         );
         let message = VersionedMessage::Legacy(Message::new(&[instruction], Some(&fee_payer)));
         let mut transaction =
             TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
 
-        assert!(validator
-            .validate_transaction(config, &mut transaction, &rpc_client)
-            .await
-            .is_ok());
+        validator.validate_transaction(config, &mut transaction, &rpc_client).await.unwrap();
     }
 
-    /// When the gate is active, the create-account owner allowlist is scoped to fee-payer-funded
-    /// creates: a create funded by someone else may use an unlisted owner program, but a
-    /// fee-payer-funded create with an unlisted owner is still rejected.
     #[tokio::test]
     #[serial]
-    async fn test_participation_gate_scopes_owner_check_to_fee_payer_funded_creates() {
+    async fn test_sponsor_only_create_owner_must_be_runnable_unless_fee_payer_funds_it() {
         let fee_payer = Pubkey::new_unique();
-        let attacker = Pubkey::new_unique();
-        let base = Pubkey::new_unique();
-        let new_account = Pubkey::new_unique();
-        let unlisted_owner = Pubkey::new_unique();
-
-        let rpc_client = RpcMockBuilder::new().build();
+        let funder = Pubkey::new_unique();
+        let sponsor_only = Pubkey::new_unique();
         let mut policy = FeePayerPolicy::default();
         policy.system.allow_create_account = true;
-        let config = ConfigMockBuilder::new()
-            .with_price_source(PriceSource::Mock)
-            .with_allowed_programs(vec![SYSTEM_PROGRAM_ID.to_string()])
-            .with_sponsor_only_programs(ProgramsConfig::All)
-            .with_max_allowed_lamports(1_000_000)
-            .with_fee_payer_policy(policy)
-            .build();
-        setup_both_configs(config);
+        let validate = |payer: Pubkey, owner: Pubkey| {
+            let create = create_account(&payer, &Pubkey::new_unique(), 1000, 100, &owner);
+            validate_with_sponsor_only(
+                fee_payer,
+                vec![SYSTEM_PROGRAM_ID.to_string()],
+                ProgramsConfig::Allowlist(vec![sponsor_only.to_string()]),
+                policy.clone(),
+                vec![create],
+                vec![],
+            )
+        };
 
-        let config = get_config().unwrap();
-        let validator = TransactionValidator::new(config, fee_payer).unwrap();
+        validate(funder, sponsor_only).await.unwrap();
+        for (payer, owner) in [(funder, Pubkey::new_unique()), (fee_payer, sponsor_only)] {
+            let err = validate(payer, owner).await.unwrap_err();
+            assert!(err.to_string().contains("not in the allowed programs list"), "{err}");
+        }
+    }
 
-        // Funded by the attacker, not the fee payer: unlisted owner is now allowed.
-        let non_fee_payer_funded = create_account_with_seed(
-            &attacker,
-            &new_account,
-            &base,
+    #[tokio::test]
+    #[serial]
+    async fn test_sponsor_only_create_owner_checked_when_fee_payer_is_the_seed_base() {
+        let fee_payer = Pubkey::new_unique();
+        let sponsor_only = Pubkey::new_unique();
+        let mut policy = FeePayerPolicy::default();
+        policy.system.allow_create_account = true;
+        let create = create_account_with_seed(
+            &Pubkey::new_unique(),
+            &Pubkey::new_unique(),
+            &fee_payer,
             "seed",
             1000,
             100,
-            &unlisted_owner,
-        );
-        let message =
-            VersionedMessage::Legacy(Message::new(&[non_fee_payer_funded], Some(&fee_payer)));
-        let mut transaction =
-            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
-        assert!(
-            validator.validate_transaction(config, &mut transaction, &rpc_client).await.is_ok(),
-            "non-fee-payer-funded create with unlisted owner should be allowed when gate is active"
+            &sponsor_only,
         );
 
-        // Funded by the fee payer: the owner allowlist still applies.
-        let fee_payer_funded = create_account(&fee_payer, &new_account, 1000, 100, &unlisted_owner);
-        let message = VersionedMessage::Legacy(Message::new(&[fee_payer_funded], Some(&fee_payer)));
-        let mut transaction =
-            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
-        let err = validator
-            .validate_transaction(config, &mut transaction, &rpc_client)
-            .await
-            .expect_err("fee-payer-funded create with unlisted owner must be rejected");
-        assert!(
-            err.to_string().contains("not in the allowed programs list"),
-            "unexpected error: {err}"
-        );
+        let err = validate_with_sponsor_only(
+            fee_payer,
+            vec![SYSTEM_PROGRAM_ID.to_string()],
+            ProgramsConfig::Allowlist(vec![sponsor_only.to_string()]),
+            policy,
+            vec![create],
+            vec![],
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("CreateAccount owner program"), "{err}");
     }
 
-    /// Regression: with the gate active, the owner allowlist must cover every role the fee payer
-    /// plays in a create, not just the payer. A foreign payer prefund-creating KORA's own account
-    /// with an unlisted owner would otherwise take ownership of the sponsored account.
     #[tokio::test]
     #[serial]
-    async fn test_participation_gate_owner_check_covers_fee_payer_as_created_account() {
+    async fn test_sponsor_only_assign_owner_checked_when_fee_payer_is_the_seed_base() {
+        use solana_system_interface::instruction::assign_with_seed;
+
         let fee_payer = Pubkey::new_unique();
-        let attacker = Pubkey::new_unique();
-        let unlisted_owner = Pubkey::new_unique();
-
-        let rpc_client = RpcMockBuilder::new().build();
+        let sponsor_only = Pubkey::new_unique();
+        let derived = Pubkey::create_with_seed(&fee_payer, "seed", &sponsor_only).unwrap();
         let mut policy = FeePayerPolicy::default();
-        policy.system.allow_create_account = true;
-        let config = ConfigMockBuilder::new()
-            .with_price_source(PriceSource::Mock)
-            .with_allowed_programs(vec![SYSTEM_PROGRAM_ID.to_string()])
-            .with_sponsor_only_programs(ProgramsConfig::All)
-            .with_max_allowed_lamports(1_000_000)
-            .with_fee_payer_policy(policy)
-            .build();
-        setup_both_configs(config);
+        policy.system.allow_assign = true;
 
-        let config = get_config().unwrap();
-        let validator = TransactionValidator::new(config, fee_payer).unwrap();
-
-        // Foreign payer, but the created account IS the fee payer. Even though the fee payer is not
-        // the create funder, the owner allowlist must still reject the unlisted owner.
-        let instruction = create_account(&attacker, &fee_payer, 1000, 100, &unlisted_owner);
-        let message = VersionedMessage::Legacy(Message::new(&[instruction], Some(&fee_payer)));
-        let mut transaction =
-            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
-
-        let err = validator
-            .validate_transaction(config, &mut transaction, &rpc_client)
-            .await
-            .expect_err("fee payer as the created account with an unlisted owner must be rejected");
-        assert!(
-            err.to_string().contains("not in the allowed programs list"),
-            "unexpected error: {err}"
-        );
+        let err = validate_with_sponsor_only(
+            fee_payer,
+            vec![SYSTEM_PROGRAM_ID.to_string()],
+            ProgramsConfig::Allowlist(vec![sponsor_only.to_string()]),
+            policy,
+            vec![assign_with_seed(&derived, &fee_payer, "seed", &sponsor_only)],
+            vec![],
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Assign owner program"), "{err}");
     }
 
     #[tokio::test]
@@ -3621,6 +4213,91 @@ mod tests {
 
         let result = validator.validate_transaction(config, &mut transaction, &rpc_client).await;
         assert!(result.is_ok(), "expected Ok, got {:?}", result);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_stake_and_vote_instructions_reject_fee_payer_account() {
+        let fee_payer = Pubkey::new_unique();
+        let rpc_client = RpcMockBuilder::new().build();
+        let config = ConfigMockBuilder::new()
+            .with_price_source(PriceSource::Mock)
+            .with_allowed_programs(vec![STAKE_PROGRAM_ID.to_string(), VOTE_PROGRAM_ID.to_string()])
+            .with_max_allowed_lamports(10_000_000)
+            .build();
+        update_config(config).unwrap();
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer).unwrap();
+
+        let withdraw = |program_id: Pubkey, authority: Pubkey| {
+            Instruction::new_with_bytes(
+                program_id,
+                &[4, 0, 0, 0, 0, 202, 154, 59, 0, 0, 0, 0],
+                vec![
+                    AccountMeta::new(Pubkey::new_unique(), false),
+                    AccountMeta::new(Pubkey::new_unique(), false),
+                    AccountMeta::new_readonly(authority, true),
+                ],
+            )
+        };
+
+        for program_id in [STAKE_PROGRAM_ID, VOTE_PROGRAM_ID] {
+            let message = VersionedMessage::Legacy(Message::new(
+                &[withdraw(program_id, Pubkey::new_unique())],
+                Some(&fee_payer),
+            ));
+            let mut transaction =
+                TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+            let result =
+                validator.validate_transaction(config, &mut transaction, &rpc_client).await;
+            assert!(result.is_ok(), "expected Ok for {program_id}, got {result:?}");
+
+            let message = VersionedMessage::Legacy(Message::new(
+                &[withdraw(program_id, fee_payer)],
+                Some(&fee_payer),
+            ));
+            let mut transaction =
+                TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+            let result =
+                validator.validate_transaction(config, &mut transaction, &rpc_client).await;
+            match result {
+                Err(KoraError::InvalidTransaction(msg)) => {
+                    assert!(msg.contains("Stake or Vote"), "{msg}");
+                }
+                other => panic!("expected Stake/Vote fee payer rejection, got {other:?}"),
+            }
+
+            let forwarder = Pubkey::new_unique();
+            let forward = |account: Pubkey| {
+                Instruction::new_with_bytes(
+                    forwarder,
+                    &[0],
+                    vec![AccountMeta::new_readonly(account, true)],
+                )
+            };
+            for (forwarded_account, rejected) in [(Pubkey::new_unique(), false), (fee_payer, true)]
+            {
+                let message = VersionedMessage::Legacy(Message::new(
+                    &[forward(forwarded_account)],
+                    Some(&fee_payer),
+                ));
+                let mut transaction =
+                    TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+                transaction
+                    .push_inner_instruction(
+                        0,
+                        Some(0),
+                        Instruction::new_with_bytes(program_id, &[], vec![]),
+                    )
+                    .unwrap();
+                let result = validator.validate_stake_vote_fee_payer_usage(&transaction);
+                assert_eq!(
+                    result.is_err(),
+                    rejected,
+                    "inner {program_id} call under a top-level instruction holding the fee payer: {result:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -3804,6 +4481,37 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn test_allocated_fee_payer_cannot_be_initialized_as_foreign_nonce() {
+        use solana_system_interface::instruction::{allocate, create_nonce_account};
+
+        let fee_payer = Pubkey::new_unique();
+        let attacker = Pubkey::new_unique();
+
+        let rpc_client = RpcMockBuilder::new().build();
+        let mut policy = FeePayerPolicy::default();
+        policy.system.allow_allocate = true;
+        policy.system.nonce.allow_initialize = true;
+        setup_config_with_policy(policy);
+
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer).unwrap();
+        let initialize_nonce =
+            create_nonce_account(&attacker, &fee_payer, &attacker, 1_000_000).swap_remove(1);
+        let message = VersionedMessage::Legacy(Message::new(
+            &[allocate(&fee_payer, 80), initialize_nonce],
+            Some(&fee_payer),
+        ));
+        let mut transaction =
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+        let err = validator
+            .validate_transaction(config, &mut transaction, &rpc_client)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot be initialized as a nonce account"), "{err}");
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_fee_payer_policy_nonce_advance() {
         use solana_system_interface::instruction::advance_nonce_account;
 
@@ -3943,6 +4651,93 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn test_nonce_withdraw_to_fee_payer_recipient_is_gated_and_never_an_inflow() {
+        use solana_system_interface::instruction::withdraw_nonce_account;
+
+        let fee_payer = Pubkey::new_unique();
+        let decoy_authority = Pubkey::new_unique();
+        let instructions = vec![
+            withdraw_nonce_account(&Pubkey::new_unique(), &decoy_authority, &fee_payer, 1_000),
+            transfer(&fee_payer, &Pubkey::new_unique(), 900),
+        ];
+
+        for (allow_withdraw, expected) in
+            [(false, "System Withdraw Nonce Account"), (true, "exceeds maximum allowed")]
+        {
+            let rpc_client = RpcMockBuilder::new().build();
+            let mut policy = FeePayerPolicy::default();
+            policy.system.allow_transfer = true;
+            policy.system.nonce.allow_withdraw = allow_withdraw;
+            let config = ConfigMockBuilder::new()
+                .with_price_source(PriceSource::Mock)
+                .with_allowed_programs(vec![SYSTEM_PROGRAM_ID.to_string()])
+                .with_max_allowed_lamports(800)
+                .with_fee_payer_policy(policy)
+                .with_allow_durable_transactions(true)
+                .build();
+            update_config(config).unwrap();
+
+            let config = get_config().unwrap();
+            let validator = TransactionValidator::new(config, fee_payer).unwrap();
+            let message = VersionedMessage::Legacy(Message::new(&instructions, Some(&fee_payer)));
+            let mut transaction =
+                TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+
+            match validator.validate_transaction(config, &mut transaction, &rpc_client).await {
+                Err(KoraError::InvalidTransaction(msg)) => assert!(msg.contains(expected), "{msg}"),
+                other => {
+                    panic!("allow_withdraw={allow_withdraw}: expected rejection, got {other:?}")
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_withdraw_from_allocated_fee_payer_is_gated_and_capped() {
+        use solana_system_interface::instruction::{allocate, withdraw_nonce_account};
+
+        let fee_payer = Pubkey::new_unique();
+        let unrelated_authority = Pubkey::new_unique();
+        let recipient = Pubkey::new_unique();
+        let instructions = vec![
+            allocate(&fee_payer, 80),
+            withdraw_nonce_account(&fee_payer, &unrelated_authority, &recipient, 1_000),
+        ];
+
+        for (allow_withdraw, max_allowed_lamports, expected) in [
+            (false, u64::MAX, "System Withdraw Nonce Account"),
+            (true, 800, "exceeds maximum allowed"),
+        ] {
+            let rpc_client = RpcMockBuilder::new().build();
+            let mut policy = FeePayerPolicy::default();
+            policy.system.allow_allocate = true;
+            policy.system.nonce.allow_withdraw = allow_withdraw;
+            let config = ConfigMockBuilder::new()
+                .with_price_source(PriceSource::Mock)
+                .with_allowed_programs(vec![SYSTEM_PROGRAM_ID.to_string()])
+                .with_max_allowed_lamports(max_allowed_lamports)
+                .with_fee_payer_policy(policy)
+                .build();
+            update_config(config).unwrap();
+
+            let config = get_config().unwrap();
+            let validator = TransactionValidator::new(config, fee_payer).unwrap();
+            let message = VersionedMessage::Legacy(Message::new(&instructions, Some(&fee_payer)));
+            let mut transaction =
+                TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+
+            match validator.validate_transaction(config, &mut transaction, &rpc_client).await {
+                Err(KoraError::InvalidTransaction(msg)) => assert!(msg.contains(expected), "{msg}"),
+                other => {
+                    panic!("allow_withdraw={allow_withdraw}: expected rejection, got {other:?}")
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_fee_payer_policy_nonce_authorize() {
         use solana_system_interface::instruction::authorize_nonce_account;
 
@@ -3950,7 +4745,14 @@ mod tests {
         let nonce_account = Pubkey::new_unique();
         let new_authority = Pubkey::new_unique();
 
-        let rpc_client = RpcMockBuilder::new().build();
+        let nonce_with_balance = |lamports: u64| solana_sdk::account::Account {
+            lamports,
+            data: vec![0; 80],
+            owner: SYSTEM_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0,
+        };
+
         let mut policy = FeePayerPolicy::default();
         policy.system.nonce.allow_authorize = true;
         setup_config_with_policy(policy);
@@ -3961,10 +4763,24 @@ mod tests {
         let message = VersionedMessage::Legacy(Message::new(&[instruction], Some(&fee_payer)));
         let mut transaction =
             TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+        let rpc_client =
+            RpcMockBuilder::new().with_account_info(&nonce_with_balance(1_000)).build();
         assert!(validator
             .validate_transaction(config, &mut transaction, &rpc_client)
             .await
             .is_ok());
+
+        let instruction = authorize_nonce_account(&nonce_account, &fee_payer, &new_authority);
+        let message = VersionedMessage::Legacy(Message::new(&[instruction], Some(&fee_payer)));
+        let mut transaction =
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+        let rpc_client =
+            RpcMockBuilder::new().with_account_info(&nonce_with_balance(2_000_000)).build();
+        let err = validator
+            .validate_transaction(config, &mut transaction, &rpc_client)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "got {err}");
 
         let rpc_client = RpcMockBuilder::new().build();
         let mut policy = FeePayerPolicy::default();
@@ -3981,6 +4797,58 @@ mod tests {
             .validate_transaction(config, &mut transaction, &rpc_client)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_fee_payer_policy_nonce_rejects_fee_payer_as_extra_signer() {
+        use solana_system_interface::instruction::{
+            advance_nonce_account, authorize_nonce_account, withdraw_nonce_account,
+        };
+
+        let fee_payer = Pubkey::new_unique();
+        let nonce_account = Pubkey::new_unique();
+        let decoy = Pubkey::new_unique();
+        let recipient = Pubkey::new_unique();
+
+        let cases = [
+            (
+                advance_nonce_account(&nonce_account, &decoy),
+                "Fee payer cannot be used for 'System Advance Nonce Account'",
+            ),
+            (
+                authorize_nonce_account(&nonce_account, &decoy, &recipient),
+                "Fee payer cannot be used for 'System Authorize Nonce Account'",
+            ),
+            (
+                withdraw_nonce_account(&nonce_account, &decoy, &recipient, 1000),
+                "Fee payer cannot be used for 'System Withdraw Nonce Account'",
+            ),
+        ];
+
+        for (mut instruction, expected) in cases {
+            let config = ConfigMockBuilder::new()
+                .with_price_source(PriceSource::Mock)
+                .with_allowed_programs(vec![SYSTEM_PROGRAM_ID.to_string()])
+                .with_max_allowed_lamports(1_000_000)
+                .with_fee_payer_policy(FeePayerPolicy::default())
+                .with_allow_durable_transactions(true)
+                .build();
+            update_config(config).unwrap();
+            let config = get_config().unwrap();
+            let validator = TransactionValidator::new(config, fee_payer).unwrap();
+
+            instruction.accounts.push(AccountMeta::new_readonly(fee_payer, true));
+            let message = VersionedMessage::Legacy(Message::new(&[instruction], Some(&fee_payer)));
+            let mut transaction =
+                TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+            let rpc_client = RpcMockBuilder::new().build();
+            let err = validator
+                .validate_transaction(config, &mut transaction, &rpc_client)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(expected), "{expected}: got {err}");
+        }
     }
 
     #[test]
@@ -4326,7 +5194,10 @@ mod tests {
         let fee_payer_token_account = Pubkey::new_unique();
         let new_authority = Pubkey::new_unique();
 
-        let rpc_client = RpcMockBuilder::new().build();
+        let empty_token_account =
+            TokenAccountMockBuilder::new().with_owner(&fee_payer).with_amount(0).build();
+        let rpc_client =
+            RpcMockBuilder::new().build_with_sequential_accounts(vec![&empty_token_account]);
         let mut policy = FeePayerPolicy::default();
         policy.spl_token.allow_set_authority = true;
         setup_spl_config_with_policy(policy);
@@ -4352,7 +5223,8 @@ mod tests {
             .await
             .is_ok());
 
-        let rpc_client = RpcMockBuilder::new().build();
+        let rpc_client =
+            RpcMockBuilder::new().build_with_sequential_accounts(vec![&empty_token_account]);
         let mut policy = FeePayerPolicy::default();
         policy.spl_token.allow_set_authority = false;
         setup_spl_config_with_policy(policy);
@@ -4388,7 +5260,10 @@ mod tests {
         let fee_payer_token_account = Pubkey::new_unique();
         let new_authority = Pubkey::new_unique();
 
-        let rpc_client = RpcMockBuilder::new().build();
+        let empty_token_account =
+            TokenAccountMockBuilder::new().with_owner(&fee_payer).with_amount(0).build_token2022();
+        let rpc_client =
+            RpcMockBuilder::new().build_with_sequential_accounts(vec![&empty_token_account]);
         let mut policy = FeePayerPolicy::default();
         policy.token_2022.allow_set_authority = true;
         setup_token2022_config_with_policy(policy);
@@ -4414,7 +5289,8 @@ mod tests {
             .await
             .is_ok());
 
-        let rpc_client = RpcMockBuilder::new().build();
+        let rpc_client =
+            RpcMockBuilder::new().build_with_sequential_accounts(vec![&empty_token_account]);
         let mut policy = FeePayerPolicy::default();
         policy.token_2022.allow_set_authority = false;
         setup_token2022_config_with_policy(policy);
@@ -4440,6 +5316,55 @@ mod tests {
             assert!(msg.contains("Fee payer cannot be used for"));
         } else {
             panic!("Expected InvalidTransaction error for token2022_set_authority policy");
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_fee_payer_policy_token2022_rejects_fee_payer_as_new_authority() {
+        let fee_payer = Pubkey::new_unique();
+        let mint = Pubkey::new_unique();
+        let current_authority = Pubkey::new_unique();
+
+        setup_token2022_config_with_policy(FeePayerPolicy::default());
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer).unwrap();
+
+        let instructions = [
+            spl_token_2022_interface::instruction::set_authority(
+                &spl_token_2022_interface::id(),
+                &mint,
+                Some(&fee_payer),
+                spl_token_2022_interface::instruction::AuthorityType::PermanentDelegate,
+                &current_authority,
+                &[],
+            )
+            .unwrap(),
+            spl_token_2022_interface::instruction::initialize_mint2(
+                &spl_token_2022_interface::id(),
+                &mint,
+                &current_authority,
+                Some(&fee_payer),
+                6,
+            )
+            .unwrap(),
+        ];
+
+        for instruction in instructions {
+            let rpc_client = RpcMockBuilder::new().build();
+            let message = VersionedMessage::Legacy(Message::new(&[instruction], Some(&fee_payer)));
+            let mut transaction =
+                TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+            let result =
+                validator.validate_transaction(config, &mut transaction, &rpc_client).await;
+            match result {
+                Err(KoraError::InvalidTransaction(msg)) => {
+                    assert!(msg.contains("Fee payer cannot be used for"), "{msg}")
+                }
+                other => {
+                    panic!("Expected fee payer as new authority to be rejected, got {other:?}")
+                }
+            }
         }
     }
 
@@ -5164,36 +6089,277 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn test_fee_payer_policy_token2022_reallocate_rejected_for_fee_payer() {
+    async fn test_fee_payer_policy_token2022_withdraw_excess_lamports_is_enforced() {
         let fee_payer = Pubkey::new_unique();
         let token_account = Pubkey::new_unique();
+        let other = Pubkey::new_unique();
+        let withdraw_source_rpc = || {
+            RpcMockBuilder::new()
+                .with_account_info(&AccountMockBuilder::new().with_lamports(2_100_000).build())
+                .with_custom_mock(
+                    solana_client::rpc_request::RpcRequest::GetMinimumBalanceForRentExemption,
+                    serde_json::json!(2_039_280),
+                )
+                .build()
+        };
+
+        let build_withdraw = |destination: &Pubkey, authority: &Pubkey| {
+            let ix = spl_token_2022_interface::instruction::withdraw_excess_lamports(
+                &spl_token_2022_interface::id(),
+                &token_account,
+                destination,
+                authority,
+                &[],
+            )
+            .unwrap();
+            let message = VersionedMessage::Legacy(Message::new(&[ix], Some(&fee_payer)));
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap()
+        };
+
+        let rpc_client = withdraw_source_rpc();
+        let mut policy = FeePayerPolicy::default();
+        policy.token_2022.allow_withdraw_excess_lamports = false;
+        setup_token2022_config_with_policy(policy);
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer).unwrap();
+        let mut transaction = build_withdraw(&other, &fee_payer);
+        let result = validator.validate_transaction(config, &mut transaction, &rpc_client).await;
+        if let Err(KoraError::InvalidTransaction(msg)) = result {
+            assert!(msg.contains("WithdrawExcessLamports"));
+        } else {
+            panic!("Expected InvalidTransaction error for token2022 WithdrawExcessLamports policy");
+        }
+
+        let mut transaction = build_withdraw(&fee_payer, &other);
+        assert!(validator
+            .validate_transaction(config, &mut transaction, &rpc_client)
+            .await
+            .is_ok());
+
+        let rpc_client = withdraw_source_rpc();
+        let mut policy = FeePayerPolicy::default();
+        policy.token_2022.allow_withdraw_excess_lamports = true;
+        setup_token2022_config_with_policy(policy);
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer).unwrap();
+        let mut transaction = build_withdraw(&other, &fee_payer);
+        assert!(validator
+            .validate_transaction(config, &mut transaction, &rpc_client)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_fee_payer_policy_token2022_unwrap_lamports_is_enforced() {
+        let fee_payer = Pubkey::new_unique();
+        let token_account = Pubkey::new_unique();
+        let destination = Pubkey::new_unique();
+
+        let build_unwrap = || {
+            let ix = spl_token_2022_interface::instruction::unwrap_lamports(
+                &spl_token_2022_interface::id(),
+                &token_account,
+                &destination,
+                &fee_payer,
+                &[],
+                Some(1000),
+            )
+            .unwrap();
+            let message = VersionedMessage::Legacy(Message::new(&[ix], Some(&fee_payer)));
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap()
+        };
 
         let rpc_client = RpcMockBuilder::new().build();
-        setup_token2022_config_with_policy(FeePayerPolicy::default());
+        let mut policy = FeePayerPolicy::default();
+        policy.token_2022.allow_unwrap_lamports = false;
+        policy.spl_token.allow_unwrap_lamports = true;
+        setup_token2022_config_with_policy(policy);
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer).unwrap();
+        let mut transaction = build_unwrap();
+        let result = validator.validate_transaction(config, &mut transaction, &rpc_client).await;
+        if let Err(KoraError::InvalidTransaction(msg)) = result {
+            assert!(msg.contains("UnwrapLamports"));
+        } else {
+            panic!("Expected InvalidTransaction error for token2022 UnwrapLamports policy");
+        }
+
+        let rpc_client = RpcMockBuilder::new().build();
+        let mut policy = FeePayerPolicy::default();
+        policy.token_2022.allow_unwrap_lamports = true;
+        setup_token2022_config_with_policy(policy);
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer).unwrap();
+        let mut transaction = build_unwrap();
+        assert!(validator
+            .validate_transaction(config, &mut transaction, &rpc_client)
+            .await
+            .is_ok());
+    }
+
+    enum ReallocateSlot {
+        Payer,
+        Owner,
+        PayerAndOwner,
+        MultisigSigner,
+        None,
+    }
+
+    fn token2022_reallocate_ix(fee_payer: &Pubkey, slot: &ReallocateSlot) -> Instruction {
+        let other_payer = Pubkey::new_unique();
+        let other_owner = Pubkey::new_unique();
+        let other_signer = Pubkey::new_unique();
+        let (payer, owner, signers) = match slot {
+            ReallocateSlot::Payer => (fee_payer, &other_owner, vec![]),
+            ReallocateSlot::Owner => (&other_payer, fee_payer, vec![]),
+            ReallocateSlot::PayerAndOwner => (fee_payer, fee_payer, vec![]),
+            ReallocateSlot::MultisigSigner => {
+                (&other_payer, &other_owner, vec![&other_signer, fee_payer])
+            }
+            ReallocateSlot::None => (&other_payer, &other_owner, vec![]),
+        };
+        spl_token_2022_interface::instruction::reallocate(
+            &spl_token_2022_interface::id(),
+            &Pubkey::new_unique(),
+            payer,
+            owner,
+            &signers,
+            &[spl_token_2022_interface::extension::ExtensionType::MemoTransfer],
+        )
+        .unwrap()
+    }
+
+    async fn validate_token2022_reallocate(
+        policy: FeePayerPolicy,
+        slot: ReallocateSlot,
+    ) -> Result<(), KoraError> {
+        let fee_payer = Pubkey::new_unique();
+        let rpc_client = RpcMockBuilder::new().build();
+        setup_token2022_config_with_policy(policy);
 
         let config = get_config().unwrap();
         let validator = TransactionValidator::new(config, fee_payer).unwrap();
-
-        let reallocate_ix = spl_token_2022_interface::instruction::reallocate(
-            &spl_token_2022_interface::id(),
-            &token_account,
-            &fee_payer,
-            &fee_payer,
-            &[],
-            &[spl_token_2022_interface::extension::ExtensionType::MemoTransfer],
-        )
-        .unwrap();
-
-        let message = VersionedMessage::Legacy(Message::new(&[reallocate_ix], Some(&fee_payer)));
+        let ix = token2022_reallocate_ix(&fee_payer, &slot);
+        let message = VersionedMessage::Legacy(Message::new(&[ix], Some(&fee_payer)));
         let mut transaction =
             TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
 
-        let result = validator.validate_transaction(config, &mut transaction, &rpc_client).await;
-        if let Err(KoraError::InvalidTransaction(msg)) = result {
-            assert!(msg.contains("Token2022 Reallocate is not allowed"));
-        } else {
-            panic!("Expected InvalidTransaction error for token2022 reallocate");
+        validator.validate_transaction(config, &mut transaction, &rpc_client).await
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_fee_payer_policy_token2022_reallocate_rejects_each_fee_payer_slot_by_default() {
+        for slot in [
+            ReallocateSlot::Payer,
+            ReallocateSlot::Owner,
+            ReallocateSlot::PayerAndOwner,
+            ReallocateSlot::MultisigSigner,
+        ] {
+            let result = validate_token2022_reallocate(FeePayerPolicy::default(), slot).await;
+            assert!(
+                matches!(result, Err(KoraError::InvalidTransaction(ref msg))
+                    if msg.contains("Token2022 Reallocate is not allowed when involving fee payer")),
+                "Expected Reallocate rejection with the flag off, got: {result:?}"
+            );
         }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_fee_payer_policy_token2022_reallocate_allows_each_fee_payer_slot_when_enabled() {
+        for slot in [
+            ReallocateSlot::Payer,
+            ReallocateSlot::Owner,
+            ReallocateSlot::PayerAndOwner,
+            ReallocateSlot::MultisigSigner,
+        ] {
+            let mut policy = FeePayerPolicy::default();
+            policy.token_2022.allow_reallocate = true;
+            let result = validate_token2022_reallocate(policy, slot).await;
+            assert!(
+                result.is_ok(),
+                "allow_reallocate should allow Token2022 Reallocate: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_fee_payer_policy_token2022_reallocate_without_fee_payer_allowed_by_default() {
+        let result =
+            validate_token2022_reallocate(FeePayerPolicy::default(), ReallocateSlot::None).await;
+        assert!(result.is_ok(), "Reallocate not involving the fee payer must pass: {result:?}");
+    }
+
+    /// Token-2022 funds the rent delta of `Reallocate` with a System `Transfer` CPI from `payer`.
+    /// Simulation surfaces that CPI as an inner instruction, and this mirrors it by appending the
+    /// transfer to `all_instructions`.
+    async fn validate_token2022_reallocate_with_rent_cpi(
+        policy: FeePayerPolicy,
+        rent_lamports: u64,
+    ) -> Result<(), KoraError> {
+        let fee_payer = Pubkey::new_unique();
+        let rpc_client = RpcMockBuilder::new().build();
+        let config = ConfigMockBuilder::new()
+            .with_price_source(PriceSource::Mock)
+            .with_allowed_programs(vec![
+                spl_token_2022_interface::id().to_string(),
+                SYSTEM_PROGRAM_ID.to_string(),
+            ])
+            .with_max_allowed_lamports(1_000_000)
+            .with_fee_payer_policy(policy)
+            .build();
+        setup_both_configs(config);
+
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer).unwrap();
+        let reallocate_ix = token2022_reallocate_ix(&fee_payer, &ReallocateSlot::Payer);
+        let token_account = reallocate_ix.accounts[0].pubkey;
+        let message = VersionedMessage::Legacy(Message::new(&[reallocate_ix], Some(&fee_payer)));
+        let mut transaction =
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+        transaction
+            .push_inner_instruction(0, Some(0), transfer(&fee_payer, &token_account, rent_lamports))
+            .unwrap();
+
+        validator.validate_transaction(config, &mut transaction, &rpc_client).await
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_token2022_reallocate_rent_counts_toward_max_allowed_lamports() {
+        let mut policy = FeePayerPolicy::default();
+        policy.token_2022.allow_reallocate = true;
+        policy.system.allow_transfer = true;
+
+        let result = validate_token2022_reallocate_with_rent_cpi(policy.clone(), 2_000_000).await;
+        assert!(
+            matches!(result, Err(KoraError::InvalidTransaction(ref msg))
+                if msg.contains("Total transfer amount 2000000 exceeds maximum allowed 1000000")),
+            "Expected Reallocate rent above max_allowed_lamports to be rejected, got: {result:?}"
+        );
+
+        let result = validate_token2022_reallocate_with_rent_cpi(policy, 500_000).await;
+        assert!(
+            result.is_ok(),
+            "Reallocate rent within max_allowed_lamports should pass: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_token2022_reallocate_rent_cpi_still_needs_system_transfer_policy() {
+        let mut policy = FeePayerPolicy::default();
+        policy.token_2022.allow_reallocate = true;
+
+        let result = validate_token2022_reallocate_with_rent_cpi(policy, 500_000).await;
+        assert!(
+            matches!(result, Err(KoraError::InvalidTransaction(ref msg))
+                if msg.contains("Fee payer cannot be used for 'System Transfer'")),
+            "Expected the rent CPI to be gated by system.allow_transfer, got: {result:?}"
+        );
     }
 
     #[tokio::test]
@@ -5282,6 +6448,48 @@ mod tests {
             matches!(result, Err(KoraError::InvalidTransaction(ref msg)) if msg.contains("Token2022 InitializePausable authority")),
             "Expected rejection when fee payer is assigned as pausable authority, got: {result:?}"
         );
+    }
+
+    async fn validate_permissioned_burn_initialize_with_fee_payer_authority(
+        allow_initialize_extension_authority: bool,
+    ) -> Result<(), KoraError> {
+        let fee_payer = Keypair::new();
+        let rpc_client = RpcMockBuilder::new().build();
+        let mut policy = FeePayerPolicy::default();
+        policy.token_2022.allow_initialize_extension_authority =
+            allow_initialize_extension_authority;
+        setup_token2022_config_with_policy(policy);
+
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer.pubkey()).unwrap();
+        let ix = spl_token_2022_interface::extension::permissioned_burn::instruction::initialize(
+            &spl_token_2022_interface::id(),
+            &Pubkey::new_unique(),
+            &fee_payer.pubkey(),
+        )
+        .unwrap();
+
+        let message = VersionedMessage::Legacy(Message::new(&[ix], Some(&fee_payer.pubkey())));
+        let mut transaction =
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+        validator.validate_transaction(config, &mut transaction, &rpc_client).await
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_token2022_permissioned_burn_initialize_rejects_fee_payer_authority_by_default() {
+        let result = validate_permissioned_burn_initialize_with_fee_payer_authority(false).await;
+        assert!(
+            matches!(result, Err(KoraError::InvalidTransaction(ref msg)) if msg.contains("Token2022 InitializePermissionedBurn authority")),
+            "Expected rejection when fee payer is assigned as permissioned burn authority, got: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_token2022_permissioned_burn_initialize_allowed_with_extension_authority_opt_in() {
+        let result = validate_permissioned_burn_initialize_with_fee_payer_authority(true).await;
+        assert!(result.is_ok(), "Opt-in should allow the fee payer as authority: {result:?}");
     }
 
     #[tokio::test]
@@ -5400,6 +6608,45 @@ mod tests {
             matches!(result, Err(KoraError::InvalidTransaction(ref msg)) if msg.contains("InitializeTransferHook program_id")),
             "Expected disallowed transfer-hook program id rejection, got: {result:?}"
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_token2022_transfer_hook_cpi_rejects_fee_payer_as_extra_account() {
+        let fee_payer = Pubkey::new_unique();
+
+        for (extra_account, expect_denied) in [(fee_payer, true), (Pubkey::new_unique(), false)] {
+            let mut policy = FeePayerPolicy::default();
+            policy.token_2022.allow_transfer = false;
+            setup_token2022_config_with_policy(policy);
+
+            let mut hooked = spl_token_2022_interface::instruction::transfer_checked(
+                &spl_token_2022_interface::id(),
+                &Pubkey::new_unique(),
+                &Pubkey::new_unique(),
+                &Pubkey::new_unique(),
+                &Pubkey::new_unique(),
+                &[],
+                1,
+                2,
+            )
+            .unwrap();
+            hooked.accounts.extend([
+                AccountMeta::new_readonly(Pubkey::new_unique(), false),
+                AccountMeta::new_readonly(extra_account, false),
+            ]);
+
+            let result = validate_with_parsed_token2022_cpi(fee_payer, hooked).await;
+            if expect_denied {
+                assert!(
+                    matches!(result, Err(KoraError::InvalidTransaction(ref msg))
+                        if msg.contains("Fee payer cannot be used for 'Token2022 Token Transfer'")),
+                    "fee payer as a hook extra account must be denied, got {result:?}"
+                );
+            } else {
+                assert!(result.is_ok(), "hooked transfer without fee payer failed: {result:?}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -5541,6 +6788,45 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn test_token2022_withdraw_withheld_needs_its_own_policy_flag() {
+        let fee_payer = Keypair::new();
+        let withdraw = || {
+            let ix = spl_token_2022_interface::extension::transfer_fee::instruction::withdraw_withheld_tokens_from_mint(
+                &spl_token_2022_interface::id(),
+                &Pubkey::new_unique(),
+                &Pubkey::new_unique(),
+                &fee_payer.pubkey(),
+                &[],
+            )
+            .unwrap();
+            let message = VersionedMessage::Legacy(Message::new(&[ix], Some(&fee_payer.pubkey())));
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap()
+        };
+
+        let mut policy = FeePayerPolicy::default();
+        policy.token_2022.allow_update_extension_authority = true;
+        setup_token2022_config_with_policy(policy.clone());
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer.pubkey()).unwrap();
+        let rpc_client = RpcMockBuilder::new().build();
+        let result = validator.validate_transaction(config, &mut withdraw(), &rpc_client).await;
+        assert!(
+            matches!(result, Err(KoraError::InvalidTransaction(ref msg)) if msg.contains("current Token2022 extension authority")),
+            "Extension update opt-in alone must not allow withheld withdrawals, got: {result:?}"
+        );
+
+        policy.token_2022.allow_update_extension_authority = false;
+        policy.token_2022.allow_withdraw_withheld_tokens = true;
+        setup_token2022_config_with_policy(policy);
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer.pubkey()).unwrap();
+        let rpc_client = RpcMockBuilder::new().build();
+        let result = validator.validate_transaction(config, &mut withdraw(), &rpc_client).await;
+        assert!(result.is_ok(), "Withdraw-withheld opt-in should allow the withdrawal: {result:?}");
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_token2022_initialize_mint_close_authority_rejects_disallowed_new_authority() {
         let fee_payer = Keypair::new();
         let mint = Pubkey::new_unique();
@@ -5641,6 +6927,38 @@ mod tests {
             matches!(result, Err(KoraError::InvalidTransaction(ref msg)) if msg.contains(&expected)),
             "Expected blocked {expected_extension} rejection, got: {result:?}"
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_token2022_pause_and_resume_reject_blocked_pausable_extension() {
+        let mint = Pubkey::new_unique();
+        let authority = Pubkey::new_unique();
+        let program_id = spl_token_2022_interface::id();
+        for instruction in [
+            spl_token_2022_interface::extension::pausable::instruction::pause(
+                &program_id,
+                &mint,
+                &authority,
+                &[],
+            )
+            .unwrap(),
+            spl_token_2022_interface::extension::pausable::instruction::resume(
+                &program_id,
+                &mint,
+                &authority,
+                &[],
+            )
+            .unwrap(),
+        ] {
+            assert_blocked_token2022_extension_rejected(
+                instruction,
+                vec![],
+                vec!["pausable".to_string()],
+                "Pausable",
+            )
+            .await;
+        }
     }
 
     #[tokio::test]
@@ -5868,7 +7186,7 @@ mod tests {
     async fn test_fee_payer_policy_mixed_instructions() {
         let fee_payer = Pubkey::new_unique();
         let fee_payer_token_account = Pubkey::new_unique();
-        let mint = Pubkey::new_unique();
+        let mint = allowed_mint();
 
         let revoke_ix = spl_token_interface::instruction::revoke(
             &spl_token_interface::id(),
@@ -5888,7 +7206,7 @@ mod tests {
         )
         .unwrap();
 
-        let rpc_client = RpcMockBuilder::new().build();
+        let rpc_client = RpcMockBuilder::new().with_mint_account(6).build();
         let mut policy = FeePayerPolicy::default();
         policy.spl_token.allow_revoke = true;
         policy.spl_token.allow_burn = true;
@@ -5908,7 +7226,7 @@ mod tests {
             "Both policies true should pass"
         );
 
-        let rpc_client = RpcMockBuilder::new().build();
+        let rpc_client = RpcMockBuilder::new().with_mint_account(6).build();
         let mut policy = FeePayerPolicy::default();
         policy.spl_token.allow_revoke = true;
         policy.spl_token.allow_burn = false;
@@ -5930,7 +7248,7 @@ mod tests {
             panic!("Expected InvalidTransaction error for burn policy");
         }
 
-        let rpc_client = RpcMockBuilder::new().build();
+        let rpc_client = RpcMockBuilder::new().with_mint_account(6).build();
         let mut policy = FeePayerPolicy::default();
         policy.spl_token.allow_revoke = false;
         policy.spl_token.allow_burn = true;
@@ -6376,6 +7694,31 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn test_bpf_v3_authorityless_close_of_fee_payer_to_foreign_recipient_rejected() {
+        use solana_loader_v3_interface::instruction as loader_v3;
+        let fee_payer = Pubkey::new_unique();
+        let attacker = Pubkey::new_unique();
+        let mut policy = FeePayerPolicy::default();
+        policy.bpf_loader_upgradeable.allow_close = true;
+        setup_bpf_v3_config_with_policy(policy);
+
+        let rpc_client = RpcMockBuilder::new().build();
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer).unwrap();
+
+        let ix = loader_v3::close_any(&fee_payer, &attacker, None, None);
+        let message = VersionedMessage::Legacy(Message::new(&[ix], Some(&fee_payer)));
+        let mut transaction =
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+        let err = validator
+            .validate_transaction(config, &mut transaction, &rpc_client)
+            .await
+            .expect_err("closing the fee payer to a foreign recipient must be rejected");
+        assert!(err.to_string().contains("must refund the fee payer"), "got: {err}");
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_bpf_v3_close_with_self_recipient_accepted() {
         // Closing back to Kora is fine — Kora reclaims its own rent.
         use solana_loader_v3_interface::instruction as loader_v3;
@@ -6397,6 +7740,33 @@ mod tests {
             .validate_transaction(config, &mut transaction, &rpc_client)
             .await
             .is_ok());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_bpf_v3_upgrade_with_foreign_spill_blocked_by_drainage_guard() {
+        use solana_loader_v3_interface::instruction as loader_v3;
+        let fee_payer = Pubkey::new_unique();
+        let program = Pubkey::new_unique();
+        let buffer = Pubkey::new_unique();
+        let attacker = Pubkey::new_unique();
+        let mut policy = FeePayerPolicy::default();
+        policy.bpf_loader_upgradeable.allow_upgrade = true;
+        setup_bpf_v3_config_with_policy(policy);
+
+        let rpc_client = RpcMockBuilder::new().build();
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer).unwrap();
+
+        let ix = loader_v3::upgrade(&program, &buffer, &fee_payer, &attacker);
+        let message = VersionedMessage::Legacy(Message::new(&[ix], Some(&fee_payer)));
+        let mut transaction =
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+        let err = validator
+            .validate_transaction(config, &mut transaction, &rpc_client)
+            .await
+            .expect_err("foreign spill must be rejected");
+        assert!(err.to_string().contains("drainage guard"), "got: {err}");
     }
 
     #[tokio::test]
@@ -6669,6 +8039,75 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn test_interface_initialize_with_fee_payer_mint_authority_needs_own_flag() {
+        let fee_payer = Pubkey::new_unique();
+        let mint = Pubkey::new_unique();
+        let foreign_authority = Pubkey::new_unique();
+        let initializers = [
+            spl_token_metadata_interface::instruction::initialize(
+                &spl_token_2022_interface::id(),
+                &mint,
+                &foreign_authority,
+                &mint,
+                &fee_payer,
+                "Token".to_string(),
+                "TKN".to_string(),
+                "https://example.com/token.json".to_string(),
+            ),
+            spl_token_group_interface::instruction::initialize_group(
+                &spl_token_2022_interface::id(),
+                &mint,
+                &mint,
+                &fee_payer,
+                Some(foreign_authority),
+                8,
+            ),
+            spl_token_group_interface::instruction::initialize_member(
+                &spl_token_2022_interface::id(),
+                &mint,
+                &mint,
+                &fee_payer,
+                &Pubkey::new_unique(),
+                &foreign_authority,
+            ),
+        ];
+
+        for instruction in initializers {
+            let mut policy = FeePayerPolicy::default();
+            policy.token_2022.allow_update_extension_authority = true;
+            setup_token2022_config_interface_allowed(policy.clone());
+            let config = get_config().unwrap();
+            let validator = TransactionValidator::new(config, fee_payer).unwrap();
+            let rpc_client = RpcMockBuilder::new().build();
+            let message = VersionedMessage::Legacy(Message::new(
+                std::slice::from_ref(&instruction),
+                Some(&fee_payer),
+            ));
+            let mut transaction =
+                TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+            let result =
+                validator.validate_transaction(config, &mut transaction, &rpc_client).await;
+            assert!(
+                matches!(result, Err(KoraError::InvalidTransaction(ref msg)) if msg.contains("current Token2022 extension authority")),
+                "extension update opt-in alone must not allow mint-authority interface init, got: {result:?}"
+            );
+
+            policy.token_2022.allow_update_extension_authority = false;
+            policy.token_2022.allow_initialize_interface_extension = true;
+            setup_token2022_config_interface_allowed(policy);
+            let config = get_config().unwrap();
+            let validator = TransactionValidator::new(config, fee_payer).unwrap();
+            let message = VersionedMessage::Legacy(Message::new(&[instruction], Some(&fee_payer)));
+            let mut transaction =
+                TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+            let result =
+                validator.validate_transaction(config, &mut transaction, &rpc_client).await;
+            assert!(result.is_ok(), "interface init opt-in should allow it: {result:?}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_metadata_initialize_allowed_when_fee_payer_absent() {
         let fee_payer = Pubkey::new_unique();
         let mint = Pubkey::new_unique();
@@ -6721,7 +8160,7 @@ mod tests {
             &spl_token_2022_interface::id(),
             &metadata,
             &current_authority,
-            OptionalNonZeroPubkey::try_from(Some(fee_payer)).unwrap(),
+            MaybeNull::try_from(Some(fee_payer)).unwrap(),
         );
         let message = VersionedMessage::Legacy(Message::new(&[instruction], Some(&fee_payer)));
         let mut transaction =
@@ -6752,7 +8191,7 @@ mod tests {
             &spl_token_2022_interface::id(),
             &metadata,
             &current_authority,
-            OptionalNonZeroPubkey::try_from(Some(fee_payer)).unwrap(),
+            MaybeNull::try_from(Some(fee_payer)).unwrap(),
         );
         let message = VersionedMessage::Legacy(Message::new(&[instruction], Some(&fee_payer)));
         let mut transaction =
@@ -6763,6 +8202,98 @@ mod tests {
             result.is_ok(),
             "allow_initialize_extension_authority opt-in should allow assigning the fee payer: {result:?}"
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_metadata_cpi_rejected_when_metadata_opt_in_disabled() {
+        let fee_payer = Pubkey::new_unique();
+        let mint = Pubkey::new_unique();
+        let cases = [
+            spl_token_metadata_interface::instruction::initialize(
+                &spl_token_2022_interface::id(),
+                &mint,
+                &fee_payer,
+                &mint,
+                &Pubkey::new_unique(),
+                "Token".to_string(),
+                "TKN".to_string(),
+                "https://example.com/token.json".to_string(),
+            ),
+            spl_token_metadata_interface::instruction::update_authority(
+                &spl_token_2022_interface::id(),
+                &mint,
+                &fee_payer,
+                MaybeNull::try_from(None).unwrap(),
+            ),
+        ];
+
+        for cpi in cases {
+            setup_token2022_config_with_policy(FeePayerPolicy::default());
+            let result = validate_with_parsed_token2022_cpi(fee_payer, cpi).await;
+            assert!(
+                matches!(result, Err(KoraError::InvalidTransaction(ref msg))
+                    if msg.contains("token-metadata interface instructions are not supported")),
+                "metadata CPI must be rejected while the opt-in is off, got {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_metadata_cpi_with_opt_in_still_gates_fee_payer_authority() {
+        let fee_payer = Pubkey::new_unique();
+        let mint = Pubkey::new_unique();
+        let other = Pubkey::new_unique();
+        let initialize_metadata = |update_authority: &Pubkey| {
+            spl_token_metadata_interface::instruction::initialize(
+                &spl_token_2022_interface::id(),
+                &mint,
+                update_authority,
+                &mint,
+                &other,
+                "Token".to_string(),
+                "TKN".to_string(),
+                "https://example.com/token.json".to_string(),
+            )
+        };
+        let cases = [
+            ("planted update authority", initialize_metadata(&fee_payer), Some("planted")),
+            (
+                "current update authority",
+                spl_token_metadata_interface::instruction::update_authority(
+                    &spl_token_2022_interface::id(),
+                    &mint,
+                    &fee_payer,
+                    MaybeNull::try_from(Some(other)).unwrap(),
+                ),
+                Some("current Token2022 extension authority"),
+            ),
+            (
+                "planted metadata pointer authority",
+                spl_token_2022_interface::extension::metadata_pointer::instruction::initialize(
+                    &spl_token_2022_interface::id(),
+                    &mint,
+                    Some(fee_payer),
+                    Some(mint),
+                )
+                .unwrap(),
+                Some("planted"),
+            ),
+            ("fee payer not involved", initialize_metadata(&other), None),
+        ];
+
+        for (label, cpi, expected_error) in cases {
+            setup_token2022_config_interface_allowed(FeePayerPolicy::default());
+            let result = validate_with_parsed_token2022_cpi(fee_payer, cpi).await;
+            match expected_error {
+                Some(expected) => assert!(
+                    matches!(result, Err(KoraError::InvalidTransaction(ref msg)) if msg.contains(expected)),
+                    "{label}: expected '{expected}' rejection, got {result:?}"
+                ),
+                None => assert!(result.is_ok(), "{label}: expected success, got {result:?}"),
+            }
+        }
     }
 
     #[tokio::test]
@@ -6823,9 +8354,78 @@ mod tests {
             "allow_update_extension_authority opt-in should allow group authority use: {result:?}"
         );
     }
+
+    fn transaction_of_each_version() -> Vec<VersionedTransaction> {
+        let fee_payer = Pubkey::new_unique();
+        [
+            create_legacy_message(&fee_payer, &[transfer(&fee_payer, &Pubkey::new_unique(), 1)]),
+            create_v0_message_with_alt_loaded_program(&fee_payer, vec![]),
+            create_v1_message(&fee_payer, v1::TransactionConfig::empty()),
+        ]
+        .into_iter()
+        .map(TransactionUtil::new_unsigned_versioned_transaction)
+        .collect()
+    }
+
+    fn validator_allowing(versions: Vec<TransactionVersion>) -> (Config, TransactionValidator) {
+        let config = ConfigMockBuilder::new()
+            .with_allowed_programs(vec![SYSTEM_PROGRAM_ID.to_string()])
+            .with_allowed_transaction_versions(versions)
+            .build();
+        let validator = TransactionValidator::new(&config, Pubkey::new_unique()).unwrap();
+        (config, validator)
+    }
+
+    #[test]
+    fn test_validate_transaction_version_accepts_only_listed_version() {
+        let transactions = transaction_of_each_version();
+
+        for (allowed_index, allowed) in transactions.iter().enumerate() {
+            let (_, validator) = validator_allowing(vec![allowed.version()]);
+
+            for (candidate_index, candidate) in transactions.iter().enumerate() {
+                let result = validator.validate_transaction_version(candidate);
+
+                if candidate_index == allowed_index {
+                    assert!(
+                        result.is_ok(),
+                        "{candidate_index} should pass when listed: {result:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        result.unwrap_err(),
+                        KoraError::InvalidTransaction(
+                            "Transaction version is not allowed".to_string()
+                        )
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_validate_transaction_rejects_disallowed_version() {
+        let (config, validator) = validator_allowing(vec![TransactionVersion::Number(0)]);
+        let rpc_client = RpcMockBuilder::new().build();
+        let fee_payer = Pubkey::new_unique();
+        let message = VersionedMessage::Legacy(Message::new(
+            &[transfer(&fee_payer, &Pubkey::new_unique(), 1)],
+            Some(&fee_payer),
+        ));
+        let mut transaction =
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+
+        assert_eq!(
+            validator.validate_transaction(&config, &mut transaction, &rpc_client).await,
+            Err(KoraError::InvalidTransaction("Transaction version is not allowed".to_string()))
+        );
+    }
 }
 
 // Fuzzes the fee-payer policy matrix: for each gated program role, asserts the validator
 // gates the fee payer exactly when the role's flag is off, and never gates a non-fee-payer.
 #[cfg(test)]
 mod fee_payer_policy_props;
+
+#[cfg(test)]
+mod fee_payer_outflow_props;

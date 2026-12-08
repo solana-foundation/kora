@@ -60,7 +60,7 @@ clean:
 check:
     cargo fmt --all -- --check
     cargo clippy -- -D warnings
-    cd sdks/ts && pnpm format:check && pnpm type-check
+    cd sdks/ts && pnpm format:check && pnpm lint && pnpm type-check
 
 # Format with auto-fix
 [group('fmt')]
@@ -117,6 +117,11 @@ fuzz-build:
 fuzz-list:
     cd fuzz && cargo fuzz list
 
+# Regenerate the committed fuzz seed corpus
+[group('fuzz')]
+fuzz-seeds:
+    cd fuzz && cargo run --example gen_seed_corpus
+
 # Build transfer hook test program
 [group('test')]
 build-transfer-hook:
@@ -140,13 +145,9 @@ run-docker:
 
 # Run metrics stack (Prometheus + Grafana)
 [group('run')]
-run-metrics: _update-metrics-config
+run-metrics:
     cd crates/lib/src/metrics && docker compose -f docker-compose.metrics.yml down
     cd crates/lib/src/metrics && docker compose -f docker-compose.metrics.yml up
-
-[private]
-_update-metrics-config:
-    cargo run -p kora-lib --bin update-config
 
 # ******************************************************************************
 # TypeScript SDK
@@ -167,23 +168,9 @@ build-ts-sdk:
 format-ts-sdk:
     cd sdks/ts && pnpm format
 
-# Generate TypeScript client from OpenAPI
-[group('sdk')]
-gen-ts-client: openapi
-    docker run --rm -v "{{justfile_directory()}}:/local" openapitools/openapi-generator-cli generate \
-        -i /local/crates/lib/src/rpc_server/openapi/spec/combined_api.json \
-        -g typescript-fetch \
-        -o /local/generated/typescript-client \
-        --additional-properties=supportsES6=true,npmName=kora-client,npmVersion=0.1.0
-
 # ******************************************************************************
 # Documentation & Coverage
 # ******************************************************************************
-
-# Generate OpenAPI documentation
-[group('docs')]
-openapi:
-    cargo run -p kora-cli --bin kora --features docs -- openapi -o openapi.json
 
 # Generate HTML coverage report
 [group('docs')]

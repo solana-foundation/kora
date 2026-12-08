@@ -1,11 +1,11 @@
 use http::HeaderValue;
 use serde::{Deserialize, Deserializer, Serialize};
 use solana_sdk::pubkey::Pubkey;
+use solana_transaction::versioned::TransactionVersion;
 use spl_token_2022_interface::extension::ExtensionType;
 use std::{env, fs, path::Path, str::FromStr};
 use toml;
 use url::Url;
-use utoipa::ToSchema;
 
 use crate::{
     bundle::JitoConfig,
@@ -109,12 +109,13 @@ pub struct Config {
     pub metrics: MetricsConfig,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MetricsConfig {
     pub enabled: bool,
     pub endpoint: String,
     pub port: u16,
+    /// Unused. Accepted so configs that still set it keep loading.
     pub scrape_interval: u64,
     pub fee_payer_balance: FeePayerBalanceMetricsConfig,
 }
@@ -131,7 +132,7 @@ impl Default for MetricsConfig {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FeePayerBalanceMetricsConfig {
     pub enabled: bool,
@@ -144,7 +145,7 @@ impl Default for FeePayerBalanceMetricsConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SplTokenConfig {
     All,
     #[serde(untagged)]
@@ -203,29 +204,6 @@ pub enum ProgramsConfig {
     Allowlist(Vec<String>),
 }
 
-impl utoipa::PartialSchema for ProgramsConfig {
-    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
-        string_or_string_array_schema()
-    }
-}
-
-impl utoipa::ToSchema for ProgramsConfig {}
-
-/// OpenAPI schema for enums that serialize as either the literal string `"All"` or a JSON array
-/// of strings. The auto-derived schema treats the untagged `Allowlist` variant as an object
-/// wrapper, which does not match the actual JSON form.
-fn string_or_string_array_schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
-    use utoipa::openapi::{schema::Type, ArrayBuilder, ObjectBuilder, OneOfBuilder};
-    OneOfBuilder::new()
-        .item(ObjectBuilder::new().schema_type(Type::String).enum_values(Some(vec!["All"])).build())
-        .item(
-            ArrayBuilder::new()
-                .items(ObjectBuilder::new().schema_type(Type::String).build())
-                .build(),
-        )
-        .into()
-}
-
 impl<'a> IntoIterator for &'a ProgramsConfig {
     type Item = &'a String;
     type IntoIter = std::slice::Iter<'a, String>;
@@ -239,9 +217,6 @@ impl<'a> IntoIterator for &'a ProgramsConfig {
 }
 
 impl Default for ProgramsConfig {
-    /// An empty allowlist. Used as the default for `sponsor_only_programs` so a config that
-    /// omits the field behaves exactly as before: no programs are permitted to run solely because
-    /// the fee payer does not participate in them.
     fn default() -> Self {
         ProgramsConfig::Allowlist(Vec::new())
     }
@@ -267,7 +242,7 @@ impl ProgramsConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ValidationConfig {
     pub max_allowed_lamports: u64,
@@ -277,19 +252,14 @@ pub struct ValidationConfig {
     pub max_priority_fee_lamports: Option<u64>,
     pub max_signatures: u64,
     pub allowed_programs: ProgramsConfig,
-    /// Programs that may appear in a sponsored transaction ONLY when the fee payer does not
-    /// participate in them (its pubkey is not among the instruction's accounts). This is the
-    /// "sponsor as pure fee payer" set: it lets Kora sponsor calls to arbitrary, unknown programs
-    /// (e.g. DeFi protocols) it has not vetted, while `allowed_programs` remains the stricter set
-    /// of programs the fee payer is allowed to participate in. A program a transaction routes
-    /// through with the fee payer only paying fees needs to be here (or in `allowed_programs`);
-    /// a program the fee payer is an account of must be in `allowed_programs`.
-    ///
-    /// Default: empty. `"All"` permits any program to run as long as the fee payer does not
-    /// participate. Has no effect when `allowed_programs = "All"` (the fee payer is then permitted
-    /// to participate everywhere, so nothing is gated).
+    /// Programs that may run in a sponsored transaction as long as no instruction for them,
+    /// top-level or CPI, includes the fee payer. Transfers made inside them never count as
+    /// payment. Default: empty. No effect when `allowed_programs = "All"`.
     #[serde(default)]
     pub sponsor_only_programs: ProgramsConfig,
+    /// Token mints the node supports. Token transfers, burns, approvals and account handoffs
+    /// out of the fee payer are only allowed for these mints; tokens the client owns are not
+    /// filtered.
     pub allowed_tokens: Vec<String>,
     pub allowed_spl_paid_tokens: SplTokenConfig,
     pub disallowed_accounts: Vec<String>,
@@ -305,12 +275,16 @@ pub struct ValidationConfig {
     /// WARNING: Enabling with dynamic pricing creates price arbitrage risk.
     #[serde(default)]
     pub allow_durable_transactions: bool,
+    /// Transaction message versions accepted: any of "legacy", 0, 1.
+    /// Default: all versions.
+    #[serde(default = "default_allowed_transaction_versions")]
+    pub allowed_transaction_versions: Vec<TransactionVersion>,
     /// Maximum allowed age of oracle price data in slots. 0 = disabled (default).
     /// When >0, prices with a block_id older than `current_slot - max_price_staleness_slots` are rejected.
     #[serde(default)]
     pub max_price_staleness_slots: u64,
     /// Programs where at least one must be called by the transaction (OR semantics).
-    /// Each required program must also be listed in `allowed_programs`.
+    /// Each required program must also be listed in `allowed_programs` or `sponsor_only_programs`.
     /// Default: empty (no restriction).
     #[serde(default)]
     pub require_one_of_programs: Vec<String>,
@@ -320,8 +294,12 @@ pub struct ValidationConfig {
     /// for operators who want to keep their mint addresses private.
     #[serde(default)]
     pub cross_cluster_check: bool,
-    #[serde(default = "default_cross_cluster_endpoints")]
+    #[serde(default = "default_cross_cluster_endpoints", skip_serializing)]
     pub cross_cluster_endpoints: Vec<String>,
+}
+
+pub(crate) fn default_allowed_transaction_versions() -> Vec<TransactionVersion> {
+    vec![TransactionVersion::LEGACY, TransactionVersion::Number(0), TransactionVersion::Number(1)]
 }
 
 fn default_cross_cluster_endpoints() -> Vec<String> {
@@ -342,7 +320,7 @@ impl ValidationConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct FeePayerPolicy {
     pub system: SystemInstructionPolicy,
@@ -353,54 +331,63 @@ pub struct FeePayerPolicy {
     pub loader_v4: LoaderV4InstructionPolicy,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct SystemInstructionPolicy {
     /// Allow fee payer to be the sender in System Transfer/TransferWithSeed instructions
     pub allow_transfer: bool,
-    /// Allow fee payer to be the authority in System Assign/AssignWithSeed instructions
+    /// Allow fee payer to be the authority in System Assign/AssignWithSeed instructions. The fee
+    /// payer account itself can never be reassigned to a program other than the System program.
     pub allow_assign: bool,
-    /// Allow fee payer to be the funder, the seeded base signer, or the account being created, in
-    /// System CreateAccount/CreateAccountWithSeed/CreateAccountAllowPrefund instructions
+    /// Allow fee payer to be the funder or the seeded base signer in System
+    /// CreateAccount/CreateAccountWithSeed/CreateAccountAllowPrefund instructions. The fee payer
+    /// can never be the account being created.
     pub allow_create_account: bool,
-    /// Allow fee payer to be the account in System Allocate/AllocateWithSeed instructions
+    /// Allow fee payer to be the account in System Allocate, or the seeded base signer in
+    /// AllocateWithSeed instructions
     pub allow_allocate: bool,
     /// Nested policy for nonce account operations
     pub nonce: NonceInstructionPolicy,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
 pub struct NonceInstructionPolicy {
     /// Allow fee payer to be set as the nonce authority in InitializeNonceAccount instructions
     pub allow_initialize: bool,
     /// Allow fee payer to be the nonce authority in AdvanceNonceAccount instructions
     pub allow_advance: bool,
-    /// Allow fee payer to be the nonce authority in WithdrawNonceAccount instructions
+    /// Allow fee payer to be the nonce authority or the nonce account in WithdrawNonceAccount
+    /// instructions
     pub allow_withdraw: bool,
     /// Allow fee payer to be the current nonce authority in AuthorizeNonceAccount instructions
     pub allow_authorize: bool,
     // Note: UpgradeNonceAccount not included - has no authority parameter, cannot validate fee payer involvement
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SplTokenInstructionPolicy {
     /// Allow fee payer to be the owner in SPL Token Transfer/TransferChecked instructions
     pub allow_transfer: bool,
-    /// Allow fee payer to be the owner in SPL Token Burn/BurnChecked instructions
+    /// Allow fee payer to be the owner in SPL Token Burn/BurnChecked instructions. Burned tokens are
+    /// priced and counted against `max_allowed_lamports`, so the mint needs a price.
     pub allow_burn: bool,
-    /// Allow fee payer to be the owner in SPL Token CloseAccount instructions
+    /// Allow fee payer to be the close authority in SPL Token CloseAccount instructions. A token
+    /// account the fee payer owns, or one missing before the transaction, is always rejected.
     pub allow_close_account: bool,
-    /// Allow fee payer to be the owner in SPL Token Approve/ApproveChecked instructions
+    /// Allow fee payer to be the owner in SPL Token Approve/ApproveChecked instructions. The approved
+    /// amount is priced and counted against `max_allowed_lamports`, so the mint needs a price.
     pub allow_approve: bool,
     /// Allow fee payer to be the owner in SPL Token Revoke instructions
     pub allow_revoke: bool,
-    /// Allow fee payer to be the current authority in SPL Token SetAuthority instructions
+    /// Allow fee payer to be the current or the new authority in SPL Token SetAuthority instructions
+    /// When the fee payer hands a token account's owner or close authority to someone else, the
+    /// account's lamports and token balance count against max_allowed_lamports.
     pub allow_set_authority: bool,
     /// Allow fee payer to be the mint authority in SPL Token MintTo/MintToChecked instructions
     pub allow_mint_to: bool,
-    /// Allow fee payer to be the mint authority in SPL Token InitializeMint/InitializeMint2 instructions
+    /// Allow fee payer to be the mint or freeze authority in SPL Token InitializeMint/InitializeMint2 instructions
     pub allow_initialize_mint: bool,
     /// Allow fee payer to be set as the owner in SPL Token InitializeAccount instructions
     pub allow_initialize_account: bool,
@@ -411,31 +398,34 @@ pub struct SplTokenInstructionPolicy {
     /// Allow fee payer to be the freeze authority in SPL Token ThawAccount instructions
     pub allow_thaw_account: bool,
     /// Allow fee payer to be the authority in SPL Token WithdrawExcessLamports instructions
-    #[serde(default)]
     pub allow_withdraw_excess_lamports: bool,
     /// Allow fee payer to be the authority in SPL Token UnwrapLamports instructions
-    #[serde(default)]
     pub allow_unwrap_lamports: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Token2022InstructionPolicy {
     /// Allow fee payer to be the owner in Token2022 Transfer/TransferChecked instructions
     pub allow_transfer: bool,
-    /// Allow fee payer to be the owner in Token2022 Burn/BurnChecked instructions
+    /// Allow fee payer to be the owner in Token2022 Burn/BurnChecked instructions. Burned tokens are
+    /// priced and counted against `max_allowed_lamports`, so the mint needs a price.
     pub allow_burn: bool,
-    /// Allow fee payer to be the owner in Token2022 CloseAccount instructions
+    /// Allow fee payer to be the close authority in Token2022 CloseAccount instructions. A token
+    /// account the fee payer owns, or one missing before the transaction, is always rejected.
     pub allow_close_account: bool,
-    /// Allow fee payer to be the owner in Token2022 Approve/ApproveChecked instructions
+    /// Allow fee payer to be the owner in Token2022 Approve/ApproveChecked instructions. The approved
+    /// amount is priced and counted against `max_allowed_lamports`, so the mint needs a price.
     pub allow_approve: bool,
     /// Allow fee payer to be the owner in Token2022 Revoke instructions
     pub allow_revoke: bool,
-    /// Allow fee payer to be the current authority in Token2022 SetAuthority instructions
+    /// Allow fee payer to be the current or the new authority in Token2022 SetAuthority instructions
+    /// When the fee payer hands a token account's owner or close authority to someone else, the
+    /// account's lamports and token balance count against max_allowed_lamports.
     pub allow_set_authority: bool,
     /// Allow fee payer to be the mint authority in Token2022 MintTo/MintToChecked instructions
     pub allow_mint_to: bool,
-    /// Allow fee payer to be the mint authority in Token2022 InitializeMint/InitializeMint2 instructions
+    /// Allow fee payer to be the mint or freeze authority in Token2022 InitializeMint/InitializeMint2 instructions
     pub allow_initialize_mint: bool,
     /// Allow fee payer to be set as the owner in Token2022 InitializeAccount instructions
     pub allow_initialize_account: bool,
@@ -447,6 +437,15 @@ pub struct Token2022InstructionPolicy {
     /// Allow fee payer to be used as the current authority for Token2022 extension update/admin
     /// instructions.
     pub allow_update_extension_authority: bool,
+    /// Allow fee payer to be the mint authority that signs Token2022 TokenMetadata Initialize,
+    /// TokenGroup InitializeGroup and TokenGroup InitializeMember instructions, or the group
+    /// update authority in InitializeMember. The caller chooses the resulting update authority
+    /// or group.
+    pub allow_initialize_interface_extension: bool,
+    /// Allow fee payer to be the withdraw-withheld authority in Token2022
+    /// WithdrawWithheldTokensFromMint/WithdrawWithheldTokensFromAccounts instructions. The
+    /// withdrawn fees go to a destination the caller chooses.
+    pub allow_withdraw_withheld_tokens: bool,
     /// Allow fee payer to be the freeze authority in Token2022 FreezeAccount instructions
     pub allow_freeze_account: bool,
     /// Allow fee payer to be the freeze authority in Token2022 ThawAccount instructions
@@ -457,9 +456,14 @@ pub struct Token2022InstructionPolicy {
     /// Allow fee payer to be the authority in Token2022 UnwrapLamports instructions
     #[serde(default)]
     pub allow_unwrap_lamports: bool,
+    /// Allow fee payer to be the payer, the owner, or a multisig signer in Token2022 Reallocate
+    /// instructions. As payer, the rent for the grown account is a System Transfer CPI from the
+    /// fee payer, so funding it also requires system.allow_transfer.
+    #[serde(default)]
+    pub allow_reallocate: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct AltInstructionPolicy {
     /// Allow fee payer to be authority/payer in ALT CreateLookupTable instructions
@@ -470,11 +474,12 @@ pub struct AltInstructionPolicy {
     pub allow_freeze: bool,
     /// Allow fee payer to be authority in ALT DeactivateLookupTable instructions
     pub allow_deactivate: bool,
-    /// Allow fee payer to be authority in ALT CloseLookupTable instructions
+    /// Allow fee payer to be authority in ALT CloseLookupTable instructions. The recipient must
+    /// always be the fee payer, regardless of this flag.
     pub allow_close: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct BpfLoaderUpgradeableInstructionPolicy {
     /// Allow fee payer to be the buffer authority in InitializeBuffer instructions
@@ -504,7 +509,7 @@ pub struct BpfLoaderUpgradeableInstructionPolicy {
     pub allow_migrate: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct LoaderV4InstructionPolicy {
     /// Allow fee payer to be the authority in Write instructions
@@ -525,7 +530,7 @@ pub struct LoaderV4InstructionPolicy {
     pub allow_finalize: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Token2022Config {
     pub blocked_mint_extensions: Vec<String>,
@@ -544,17 +549,21 @@ pub struct Token2022Config {
     parsed_blocked_account_extensions: Option<Vec<ExtensionType>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+/// Which signing flows accept a mutable TransferHook authority on mints listed in
+/// `allowed_tokens`. Transfers of any other mint with a mutable authority are rejected under
+/// every policy.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
 pub enum TransferHookPolicy {
     /// Reject mutable TransferHook authority on all signing flows.
     #[default]
     DenyAll,
-    /// Reject mutable TransferHook authority only on delayed-signing flows
-    /// (signTransaction/signBundle). Allow on immediate sign-and-send flows.
+    /// Reject mutable TransferHook authority on delayed-signing flows
+    /// (signTransaction/signBundle). On immediate sign-and-send flows, allow it only for
+    /// `allowed_tokens` mints.
     DenyMutableForDelayedSigning,
-    /// Allow mutable TransferHook authority on all flows.
+    /// Allow mutable TransferHook authority for `allowed_tokens` mints on all flows.
     AllowAll,
 }
 
@@ -627,7 +636,15 @@ impl Token2022Config {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+fn deserialize_removed_method<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    bool::deserialize(deserializer)?;
+    Ok(false)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EnabledMethods {
     pub liveness: bool,
@@ -636,6 +653,9 @@ pub struct EnabledMethods {
     pub get_payer_signer: bool,
     pub sign_transaction: bool,
     pub sign_and_send_transaction: bool,
+    /// The method was removed. The key is still accepted so configs that set it keep loading,
+    /// but it always reads as `false` so `getConfig` never advertises it.
+    #[serde(deserialize_with = "deserialize_removed_method")]
     pub transfer_transaction: bool,
     pub get_blockhash: bool,
     pub get_config: bool,
@@ -660,7 +680,6 @@ impl EnabledMethods {
             (self.get_payer_signer, "getPayerSigner"),
             (self.sign_transaction, "signTransaction"),
             (self.sign_and_send_transaction, "signAndSendTransaction"),
-            (self.transfer_transaction, "transferTransaction"),
             (self.get_blockhash, "getBlockhash"),
             (self.get_config, "getConfig"),
             (self.get_version, "getVersion"),
@@ -676,7 +695,7 @@ impl EnabledMethods {
 
 impl IntoIterator for &EnabledMethods {
     type Item = bool;
-    type IntoIter = std::array::IntoIter<bool, 13>;
+    type IntoIter = std::array::IntoIter<bool, 12>;
 
     fn into_iter(self) -> Self::IntoIter {
         [
@@ -686,7 +705,6 @@ impl IntoIterator for &EnabledMethods {
             self.get_payer_signer,
             self.sign_transaction,
             self.sign_and_send_transaction,
-            self.transfer_transaction,
             self.get_blockhash,
             self.get_config,
             self.get_version,
@@ -707,7 +725,7 @@ impl Default for EnabledMethods {
             get_payer_signer: true,
             sign_transaction: true,
             sign_and_send_transaction: true,
-            transfer_transaction: true,
+            transfer_transaction: false,
             get_blockhash: true,
             get_config: true,
             get_version: true,
@@ -719,7 +737,7 @@ impl Default for EnabledMethods {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CacheConfig {
     /// Redis URL for caching (e.g., "redis://localhost:6379")
@@ -755,24 +773,36 @@ impl CacheConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum TransactionPluginType {
     GasSwap,
     DeployAuthority,
+    CreateAccountOnlyVia,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct PluginsConfig {
     /// List of enabled transaction plugins, executed for sign/signAndSend flows
     pub enabled: Vec<TransactionPluginType>,
+    /// Settings for the `create_account_only_via` plugin
+    pub create_account_only_via: CreateAccountOnlyViaConfig,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct CreateAccountOnlyViaConfig {
+    /// Programs whose CPIs are the only place the fee payer may fund account creation
+    pub programs: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct KoraConfig {
     pub rate_limit: u64,
+    /// Optional global pre-auth rate limit that explicitly rejects requests with HTTP 429 when exceeded
+    pub global_rate_limit: Option<u64>,
     pub cors_allow_origins: Vec<String>,
     pub max_request_body_size: usize,
     pub enabled_methods: EnabledMethods,
@@ -800,6 +830,7 @@ impl Default for KoraConfig {
     fn default() -> Self {
         Self {
             rate_limit: 100,
+            global_rate_limit: None,
             cors_allow_origins: vec![CORS_WILDCARD.to_string()],
             max_request_body_size: DEFAULT_MAX_REQUEST_BODY_SIZE,
             enabled_methods: EnabledMethods::default(),
@@ -818,7 +849,7 @@ impl Default for KoraConfig {
 }
 
 /// Configuration for bundle support (wraps provider-specific configs)
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BundleConfig {
     /// Enable bundle support
@@ -828,7 +859,7 @@ pub struct BundleConfig {
 }
 
 /// Configuration for Lighthouse assertions to protect fee payer balance
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LighthouseConfig {
     /// Enable Lighthouse assertions for fee payer protection
@@ -869,7 +900,7 @@ where
     Ok((!keys.is_empty()).then_some(keys))
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AuthConfig {
     #[serde(alias = "api_key", deserialize_with = "deserialize_api_keys")]
@@ -1032,6 +1063,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_example_configs_ship_no_auth_secrets() {
+        let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+        let mut pending = vec![examples];
+        let mut checked = 0;
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    if path.file_name().is_some_and(|name| name != "node_modules") {
+                        pending.push(path);
+                    }
+                } else if path.file_name().is_some_and(|name| name == "kora.toml") {
+                    let config = Config::load_config(&path).unwrap();
+                    assert!(config.kora.auth.api_keys.is_none(), "{}", path.display());
+                    assert!(config.kora.auth.hmac_secret.is_none(), "{}", path.display());
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
     fn test_is_valid_cors_origin_table() {
         let cases = vec![
             (CORS_WILDCARD, true),
@@ -1105,6 +1159,21 @@ mod tests {
     }
 
     #[test]
+    fn test_removed_transfer_transaction_never_reads_as_enabled() {
+        let config = ConfigBuilder::new()
+            .with_enabled_methods(&[("transfer_transaction", true)])
+            .build_config()
+            .unwrap();
+
+        assert!(!config.kora.enabled_methods.transfer_transaction);
+        assert!(!config
+            .kora
+            .enabled_methods
+            .get_enabled_method_names()
+            .contains(&"transferTransaction".to_string()));
+    }
+
+    #[test]
     fn test_load_config_with_enabled_methods() {
         let config = ConfigBuilder::new()
             .with_programs(vec!["program1", "program2"])
@@ -1117,7 +1186,6 @@ mod tests {
                 ("get_supported_tokens", true),
                 ("sign_transaction", true),
                 ("sign_and_send_transaction", false),
-                ("transfer_transaction", true),
                 ("get_blockhash", true),
                 ("get_config", true),
                 ("get_payer_signer", true),
@@ -1132,7 +1200,6 @@ mod tests {
         assert!(config.kora.enabled_methods.get_supported_tokens);
         assert!(config.kora.enabled_methods.sign_transaction);
         assert!(!config.kora.enabled_methods.sign_and_send_transaction);
-        assert!(config.kora.enabled_methods.transfer_transaction);
         assert!(config.kora.enabled_methods.get_blockhash);
         assert!(config.kora.enabled_methods.get_config);
     }
@@ -1175,6 +1242,80 @@ mod tests {
         let config = crate::tests::toml_mock::create_invalid_config(toml_content)
             .expect("TOML with allowed_programs = \"All\" should parse");
         assert_eq!(config.validation.allowed_programs, ProgramsConfig::All);
+    }
+
+    fn validation_toml_with(extra: &str) -> String {
+        format!(
+            r#"
+            [validation]
+            max_allowed_lamports = 1
+            max_signatures = 1
+            allowed_programs = []
+            allowed_tokens = []
+            allowed_spl_paid_tokens = []
+            disallowed_accounts = []
+            price_source = "Mock"
+            {extra}
+
+            [kora]
+            rate_limit = 1
+            "#
+        )
+    }
+
+    #[test]
+    fn test_sponsor_only_programs_defaults_to_empty_and_parses_all() {
+        let config = crate::tests::toml_mock::create_invalid_config(&validation_toml_with(""))
+            .expect("TOML without sponsor_only_programs should parse");
+        assert_eq!(config.validation.sponsor_only_programs, ProgramsConfig::Allowlist(vec![]));
+
+        let config = crate::tests::toml_mock::create_invalid_config(&validation_toml_with(
+            r#"sponsor_only_programs = "All""#,
+        ))
+        .expect("TOML with sponsor_only_programs = \"All\" should parse");
+        assert_eq!(config.validation.sponsor_only_programs, ProgramsConfig::All);
+    }
+
+    #[test]
+    fn test_allowed_transaction_versions_defaults_to_all() {
+        let config = crate::tests::toml_mock::create_invalid_config(&validation_toml_with(""))
+            .expect("TOML without allowed_transaction_versions should parse");
+        assert_eq!(
+            config.validation.allowed_transaction_versions,
+            vec![
+                TransactionVersion::LEGACY,
+                TransactionVersion::Number(0),
+                TransactionVersion::Number(1)
+            ]
+        );
+    }
+
+    #[test]
+    fn test_allowed_transaction_versions_parses_mixed_array() {
+        let config = crate::tests::toml_mock::create_invalid_config(&validation_toml_with(
+            r#"allowed_transaction_versions = ["legacy", 1]"#,
+        ))
+        .expect("TOML with a mixed allowed_transaction_versions array should parse");
+        assert_eq!(
+            config.validation.allowed_transaction_versions,
+            vec![TransactionVersion::LEGACY, TransactionVersion::Number(1)]
+        );
+    }
+
+    #[test]
+    fn test_allowed_transaction_versions_rejects_non_version_values() {
+        for value in [r#"["0"]"#, r#"["v0"]"#, r#"["Legacy"]"#, "[256]", "[-1]"] {
+            let result = crate::tests::toml_mock::create_invalid_config(&validation_toml_with(
+                &format!("allowed_transaction_versions = {value}"),
+            ));
+            assert!(result.is_err(), "allowed_transaction_versions = {value} should not parse");
+        }
+    }
+
+    #[test]
+    fn test_transaction_version_json_serialization() {
+        let json = serde_json::to_string(&default_allowed_transaction_versions()).unwrap();
+        assert_eq!(json, r#"["legacy",0,1]"#);
     }
 
     #[test]
@@ -1423,6 +1564,67 @@ allow_create = true
     }
 
     #[test]
+    fn test_fee_payer_policy_token_2022_allow_reallocate_parsing() {
+        let config = ConfigBuilder::new().build_config().unwrap();
+        assert!(!config.validation.fee_payer_policy.token_2022.allow_reallocate);
+
+        let mut toml_content = ConfigBuilder::new().build_toml();
+        toml_content.push_str(
+            r#"
+[validation.fee_payer_policy.token_2022]
+allow_reallocate = true
+"#,
+        );
+
+        let config: Config = toml::from_str(&toml_content).expect(
+            "Config with [validation.fee_payer_policy.token_2022] allow_reallocate should parse",
+        );
+
+        assert!(config.validation.fee_payer_policy.token_2022.allow_reallocate);
+        assert!(!config.validation.fee_payer_policy.token_2022.allow_transfer);
+    }
+
+    #[test]
+    fn test_fee_payer_policy_spl_token_partial_table_uses_defaults() {
+        let mut toml_content = ConfigBuilder::new().build_toml();
+        toml_content.push_str(
+            r#"
+[validation.fee_payer_policy.spl_token]
+allow_transfer = true
+"#,
+        );
+
+        let config: Config = toml::from_str(&toml_content)
+            .expect("Config with partial [validation.fee_payer_policy.spl_token] should parse");
+
+        assert!(config.validation.fee_payer_policy.spl_token.allow_transfer);
+        assert!(!config.validation.fee_payer_policy.spl_token.allow_burn);
+        assert!(!config.validation.fee_payer_policy.spl_token.allow_close_account);
+        assert!(!config.validation.fee_payer_policy.spl_token.allow_withdraw_excess_lamports);
+        assert!(!config.validation.fee_payer_policy.spl_token.allow_unwrap_lamports);
+    }
+
+    #[test]
+    fn test_fee_payer_policy_nonce_partial_table_uses_defaults() {
+        let mut toml_content = ConfigBuilder::new().build_toml();
+        toml_content.push_str(
+            r#"
+[validation.fee_payer_policy.system.nonce]
+allow_advance = true
+"#,
+        );
+
+        let config: Config = toml::from_str(&toml_content)
+            .expect("Config with partial [validation.fee_payer_policy.system.nonce] should parse");
+
+        assert!(config.validation.fee_payer_policy.system.nonce.allow_advance);
+        assert!(!config.validation.fee_payer_policy.system.nonce.allow_initialize);
+        assert!(!config.validation.fee_payer_policy.system.nonce.allow_withdraw);
+        assert!(!config.validation.fee_payer_policy.system.nonce.allow_authorize);
+        assert!(!config.validation.fee_payer_policy.system.allow_assign);
+    }
+
+    #[test]
     fn test_cache_config_parsing() {
         let config = ConfigBuilder::new()
             .with_cache_config(Some("redis://localhost:6379"), true, 600, 120)
@@ -1485,7 +1687,7 @@ allow_create = true
         let config = ConfigBuilder::new()
             .with_signing_config(15, 5)
             .with_cache_config(Some("http://localhost:6379"), true, 60, 3600)
-            .with_enabled_methods(&[("transfer_transaction", true), ("sign_transaction", false)])
+            .with_enabled_methods(&[("get_blockhash", true), ("sign_transaction", false)])
             .build_config()
             .unwrap();
 
@@ -1495,7 +1697,7 @@ allow_create = true
         assert_eq!(config.kora.cache.url, Some("http://localhost:6379".to_string()));
         assert!(config.kora.cache.enabled);
 
-        assert!(config.kora.enabled_methods.transfer_transaction);
+        assert!(config.kora.enabled_methods.get_blockhash);
         assert!(!config.kora.enabled_methods.sign_transaction);
     }
 

@@ -1,6 +1,11 @@
 [kora]
 rate_limit = 100
 
+# Optional: Global pre-auth rate limit that explicitly rejects requests with HTTP 429
+# when the limit is exceeded. Capacity and refill rate are both set to this value.
+# Separate from the legacy rate_limit and disabled by default.
+# global_rate_limit = 1000
+
 # Allowed CORS origins. Defaults to ["*"] (allow all).
 # Set to specific origins for production deployments.
 # cors_allow_origins = ["https://your-app.com", "https://admin.your-app.com"]
@@ -49,7 +54,6 @@ estimate_transaction_fee = true
 get_supported_tokens = true
 sign_transaction = true
 sign_and_send_transaction = true
-transfer_transaction = true
 get_blockhash = true
 get_config = true
 get_payer_signer = true
@@ -63,6 +67,8 @@ max_allowed_lamports = 1000000
 max_signatures = 10
 price_source = "Mock"
 allow_durable_transactions = false
+# Transaction versions to accept (default: all).
+# allowed_transaction_versions = ["legacy", 0, 1]
 cross_cluster_check = false
 cross_cluster_endpoints = [
     "https://api.mainnet-beta.solana.com",
@@ -78,6 +84,7 @@ allowed_programs = [
     "ComputeBudget111111111111111111111111111111",   # Compute Budget Program
     # "L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95", # Lighthouse Program (uncomment when lighthouse enabled)
 ]
+# Programs that may run only if no instruction for them includes the fee payer (or "All").
 sponsor_only_programs = []
 allowed_tokens = [
     "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", # USDC
@@ -85,7 +92,7 @@ allowed_tokens = [
 allowed_spl_paid_tokens = []
 #allowed_spl_paid_tokens = "All"  # Allow any token to be used for payment,
 disallowed_accounts = []
-# require_one_of_programs = []  # At least one of these programs must be called. Each must also appear in allowed_programs.
+# require_one_of_programs = []  # At least one of these programs must be called. Each must also appear in allowed_programs or sponsor_only_programs.
 
 # Fee payer policy controls what actions the fee payer can perform
 #
@@ -137,6 +144,7 @@ allow_freeze_account = true     # Allow fee payer to freeze Token2022 accounts
 allow_thaw_account = true       # Allow fee payer to thaw Token2022 accounts
 allow_withdraw_excess_lamports = true # Allow fee payer to be authority in Token2022 WithdrawExcessLamports
 allow_unwrap_lamports = true    # Allow fee payer to be authority in Token2022 UnwrapLamports
+allow_reallocate = true         # Allow fee payer to fund or authorize Token2022 Reallocate (funding the grow also needs system.allow_transfer)
 
 [validation.fee_payer_policy.alt]
 allow_create = false            # Allow fee payer to be authority/payer in ALT CreateLookupTable
@@ -150,7 +158,7 @@ type = "margin" # free / margin / fixed
 margin = 0.1  # 10% margin (0.1 = 10%, 1.0 = 100%)
 
 [validation.token_2022]
-transfer_hook_policy = "deny_mutable_for_delayed_signing"
+transfer_hook_policy = "deny_mutable_for_delayed_signing" # deny_all / deny_mutable_for_delayed_signing / allow_all; leniency applies only to allowed_tokens mints
 # allow_token_metadata_instructions = true  # Sponsor token-metadata interface instructions (default: false)
 # allow_token_group_instructions = true     # Sponsor token-group interface instructions (default: false)
 blocked_mint_extensions = [
@@ -182,7 +190,6 @@ blocked_account_extensions = [
 enabled = true
 endpoint = "/metrics"
 port = 8080  # Same port as main server, or separate port like 9090
-scrape_interval = 60
 
 [metrics.fee_payer_balance]
 enabled = true
@@ -196,8 +203,11 @@ rules = []
 
 [kora.plugins]
 # Enabled transaction plugins for sign/signAndSend flows.
-# Available values: "gas_swap"
+# Available values: "gas_swap", "create_account_only_via"
 enabled = []
+
+# [kora.plugins.create_account_only_via]
+# programs = []  # Programs whose CPIs are the only place the fee payer may fund account creation (System or ATA). Each must also appear in allowed_programs.
 
 [kora.bundle]
 enabled = false

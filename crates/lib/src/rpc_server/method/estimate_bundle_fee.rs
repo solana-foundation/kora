@@ -1,5 +1,5 @@
 use crate::{
-    bundle::{BundleError, BundleProcessingMode, BundleProcessor, JitoError},
+    bundle::{BundleError, BundleProcessor, JitoError},
     error::KoraError,
     fee::fee::FeeConfigUtil,
     rpc_server::middleware_utils::default_sig_verify,
@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use solana_client::nonblocking::rpc_client::RpcClient;
 use solana_keychain::SolanaSigner;
 use std::sync::Arc;
-use utoipa::ToSchema;
 
 #[cfg(not(test))]
 use crate::state::get_config;
@@ -18,7 +17,7 @@ use crate::state::get_config;
 #[cfg(test)]
 use crate::tests::config_mock::mock_state::get_config;
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EstimateBundleFeeRequest {
     /// Array of base64-encoded transactions
     pub transactions: Vec<String>,
@@ -35,7 +34,7 @@ pub struct EstimateBundleFeeRequest {
     pub sign_only_indices: Option<Vec<usize>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EstimateBundleFeeResponse {
     pub fee_in_lamports: u64,
     pub fee_in_token: Option<u64>,
@@ -80,7 +79,6 @@ pub async fn estimate_bundle_fee(
         rpc_client,
         sig_verify,
         None,
-        BundleProcessingMode::SkipUsage,
     )
     .await?;
 
@@ -120,7 +118,7 @@ pub async fn estimate_bundle_fee(
 mod tests {
     use super::*;
     use crate::{
-        config::TransactionPluginType,
+        config::{SplTokenConfig, TransactionPluginType},
         fee::price::{PriceConfig, PriceModel},
         oracle::PriceSource,
         tests::{
@@ -137,6 +135,7 @@ mod tests {
     use solana_message::{Message, VersionedMessage};
     use solana_sdk::{account::Account, pubkey::Pubkey, signature::Signer};
     use solana_system_interface::instruction::transfer;
+    use solana_transaction::versioned::TransactionVersion;
     use spl_associated_token_account_interface::{
         address::get_associated_token_address_with_program_id,
         instruction::create_associated_token_account_idempotent,
@@ -412,7 +411,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_estimate_bundle_fee_cross_leg_ata_payment() {
+        let mint = Pubkey::new_unique();
         let _m = ConfigMockBuilder::new()
+            .with_allowed_spl_paid_tokens(SplTokenConfig::Allowlist(vec![mint.to_string()]))
             .with_bundle_enabled(true)
             .with_cache_enabled(true)
             .with_price_model(PriceModel::Margin { margin: 0.1 })
@@ -426,7 +427,6 @@ mod tests {
             .build_and_setup();
 
         let fee_payer = setup_or_get_test_signer();
-        let mint = Pubkey::new_unique();
         let sender = solana_sdk::signature::Keypair::new();
         let token2022_id = spl_token_2022_interface::id();
 
@@ -438,6 +438,7 @@ mod tests {
         let mint_account =
             create_mock_token2022_mint_with_extensions(6, vec![ExtensionType::TransferFeeConfig]);
         let sender_ata_account = create_mock_token_account(&sender.pubkey(), &mint);
+        let sender_ata_account_clone = sender_ata_account.clone();
 
         let mint_account_clone = mint_account.clone();
         let cache_ctx = MockCacheUtil::get_account_context();
@@ -447,21 +448,28 @@ mod tests {
             } else if *addr == mint {
                 Ok(mint_account_clone.clone())
             } else if *addr == sender_ata {
-                Ok(sender_ata_account.clone())
+                Ok(sender_ata_account_clone.clone())
             } else {
                 Ok(Account::default())
             }
         });
 
-        let rpc_client = Arc::new(
-            RpcMockBuilder::new()
-                .with_fee_estimate(5000)
-                .with_blockhash()
-                .with_simulation()
-                .with_epoch_info_mock()
-                .with_account_info(&mint_account)
-                .build(),
-        );
+        let rpc_client = RpcMockBuilder::new()
+            .with_fee_estimate(5000)
+            .with_blockhash()
+            .with_simulation()
+            .with_epoch_info_mock()
+            .build_with_sequential_account_responses(vec![
+                Some(&mint_account),
+                Some(&sender_ata_account),
+                None,
+                Some(&sender_ata_account),
+                None,
+                Some(&mint_account),
+                Some(&sender_ata_account),
+                Some(&mint_account),
+                Some(&mint_account),
+            ]);
 
         let ata_create_ix = create_associated_token_account_idempotent(
             &sender.pubkey(),
@@ -502,5 +510,31 @@ mod tests {
 
         // 16505 = base_fee(5000) + margin(10% of base_fee) + ATA rent + token-2022 transfer fee surcharge
         assert_eq!(result.fee_in_lamports, 16505);
+    }
+
+    #[tokio::test]
+    async fn test_estimate_bundle_fee_rejects_disallowed_transaction_version() {
+        let _m = ConfigMockBuilder::new()
+            .with_bundle_enabled(true)
+            .with_allowed_transaction_versions(vec![TransactionVersion::Number(0)])
+            .build_and_setup();
+        let _ = setup_or_get_test_signer();
+
+        let rpc_client = Arc::new(RpcMockBuilder::new().with_simulation().build());
+
+        let request = EstimateBundleFeeRequest {
+            transactions: vec![create_mock_encoded_transaction()],
+            fee_token: None,
+            signer_key: None,
+            sig_verify: false,
+            sign_only_indices: None,
+        };
+
+        let result = estimate_bundle_fee(&rpc_client, request).await;
+
+        assert_eq!(
+            result.unwrap_err(),
+            KoraError::InvalidTransaction("Transaction version is not allowed".to_string())
+        );
     }
 }

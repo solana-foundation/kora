@@ -1,14 +1,12 @@
 use crate::{
     rpc_server::middleware_utils::default_sig_verify,
     transaction::{TransactionUtil, VersionedTransactionOps, VersionedTransactionResolved},
-    usage_limit::UsageTracker,
     KoraError,
 };
 use serde::{Deserialize, Serialize};
 use solana_client::nonblocking::rpc_client::RpcClient;
 use solana_keychain::SolanaSigner;
 use std::sync::Arc;
-use utoipa::ToSchema;
 
 #[cfg(not(test))]
 use crate::state::{get_config, select_request_signer_with_signer_key};
@@ -24,7 +22,7 @@ use crate::tests::config_mock::mock_state::get_config;
 /// the configured fee payer policies, and if successful, signs it using Kora's
 /// configured signer policy
 /// but not broadcasted to the network.
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Deserialize)]
 pub struct SignTransactionRequest {
     /// Base64-encoded Solana transaction
     pub transaction: String,
@@ -40,7 +38,7 @@ pub struct SignTransactionRequest {
 }
 
 /// Response payload containing the signed transaction.
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SignTransactionResponse {
     /// Base64-encoded transaction signed by the Kora fee payer
     pub signed_transaction: String,
@@ -61,7 +59,6 @@ pub async fn sign_transaction(
     let config = &get_config()?;
 
     let signer = select_request_signer_with_signer_key(request.signer_key.as_deref())?;
-    let fee_payer = signer.pubkey();
 
     let sig_verify = request.sig_verify || config.kora.force_sig_verify;
     let mut resolved_transaction = VersionedTransactionResolved::from_transaction(
@@ -73,17 +70,9 @@ pub async fn sign_transaction(
     )
     .await?;
 
-    UsageTracker::check_transaction_usage_limit(
-        config,
-        &mut resolved_transaction,
-        request.user_id.as_deref(),
-        &fee_payer,
-        rpc_client,
-    )
-    .await?;
-
-    let (signed_transaction, _, lighthouse_assertion_added) =
-        resolved_transaction.sign_transaction(config, &signer, rpc_client, false).await?;
+    let (signed_transaction, _, lighthouse_assertion_added) = resolved_transaction
+        .sign_transaction(config, &signer, rpc_client, false, request.user_id.as_deref())
+        .await?;
 
     let encoded = TransactionUtil::encode_versioned_transaction(&signed_transaction)?;
 
@@ -113,6 +102,7 @@ mod tests {
     use solana_compute_budget_interface::ComputeBudgetInstruction;
     use solana_message::{Message, VersionedMessage};
     use solana_sdk::pubkey::Pubkey;
+    use solana_transaction::versioned::TransactionVersion;
     use std::str::FromStr;
 
     fn create_compute_budget_only_encoded_transaction() -> String {
@@ -198,5 +188,30 @@ mod tests {
         let pool = get_signer_pool().unwrap();
         assert!(!pool.probe_in_flight(&target_pubkey).unwrap());
         assert!(pool.get_signer_by_pubkey(&target_pubkey.to_string()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_sign_transaction_rejects_disallowed_transaction_version() {
+        let _m = ConfigMockBuilder::new()
+            .with_allowed_transaction_versions(vec![TransactionVersion::Number(0)])
+            .build_and_setup();
+        let _ = setup_or_get_test_signer();
+        let _ = setup_or_get_test_usage_limiter().await;
+
+        let rpc_client = Arc::new(RpcMockBuilder::new().with_simulation().build());
+
+        let request = SignTransactionRequest {
+            transaction: create_mock_encoded_transaction(),
+            signer_key: None,
+            sig_verify: false,
+            user_id: None,
+        };
+
+        let result = sign_transaction(&rpc_client, request).await;
+
+        assert_eq!(
+            result.unwrap_err(),
+            KoraError::InvalidTransaction("Transaction version is not allowed".to_string())
+        );
     }
 }

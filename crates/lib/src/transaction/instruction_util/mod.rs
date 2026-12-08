@@ -63,18 +63,6 @@ impl IxUtils {
         account_keys.iter().enumerate().map(|(idx, key)| (*key, idx as u8)).collect()
     }
 
-    pub fn get_account_key_if_present(ix: &Instruction, index: usize) -> Option<Pubkey> {
-        if ix.accounts.is_empty() {
-            return None;
-        }
-
-        if index >= ix.accounts.len() {
-            return None;
-        }
-
-        Some(ix.accounts[index].pubkey)
-    }
-
     pub fn get_account_key_required(
         account_keys: &[Pubkey],
         index: usize,
@@ -82,6 +70,14 @@ impl IxUtils {
         account_keys.get(index).copied().ok_or_else(|| {
             KoraError::SerializationError(format!("Account key at index {} not found", index))
         })
+    }
+
+    pub(crate) fn fee_payer_signs(
+        fee_payer: &Pubkey,
+        authority: &Pubkey,
+        multisig_signers: &[Pubkey],
+    ) -> bool {
+        authority == fee_payer || multisig_signers.contains(fee_payer)
     }
 
     fn extract_multisig_signers(instruction: &Instruction, skip: usize) -> Vec<Pubkey> {

@@ -94,15 +94,15 @@ window_seconds = 3600                    # 100 transactions per hour
 # Instruction-level limit (specific program + instruction)
 [[kora.usage_limit.rules]]
 type = "instruction"
-program = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
-instruction = "Transfer"
+program = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+instruction = "CreateIdempotent"
 max = 10
-window_seconds = 3600                    # 10 token transfers per hour
+window_seconds = 3600                    # 10 Kora-funded ATA creations per hour
 ```
 
 **Rule types**:
 - `transaction`: Limits total transactions per user within the time window
-- `instruction`: Limits specific program instruction usage per user within the time window
+- `instruction`: Limits specific program instruction usage per user within the time window. Only instructions Kora funds are countable: System `CreateAccount`/`CreateAccountWithSeed`, ATA `Create`/`CreateIdempotent`, and Loader-v4 and BPF Loader Upgradeable instructions where Kora is the authority or payer. Any other program/instruction pair is rejected at startup.
 
 Requires `user_id` parameter in signing requests when enabled with `free` pricing.
 
@@ -123,15 +123,12 @@ sign_transaction = true
 sign_and_send_transaction = true
 sign_bundle = true
 sign_and_send_bundle = true
-transfer_transaction = true        # Deprecated in v2.2.0
 get_blockhash = true
 get_config = true
 get_payer_signer = true
 ```
 
 All default to `true`. If section is included, ALL methods must be explicitly set.
-
-`transfer_transaction` is deprecated — use `@solana-program/token` instructions + `signTransaction`/`signAndSendTransaction` instead.
 
 ---
 
@@ -183,6 +180,7 @@ max_allowed_lamports = 1000000     # Max transaction value in lamports
 max_signatures = 10                # Max signatures per transaction
 price_source = "Mock"              # "Mock" or "Jupiter" (requires JUPITER_API_KEY)
 allow_durable_transactions = false # Allow durable nonce transactions (security risk!)
+# allowed_transaction_versions = ["legacy", 0, 1] # Accepted transaction versions (default: all)
 
 # Program allowlist (by public key)
 allowed_programs = [
@@ -194,12 +192,19 @@ allowed_programs = [
     "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",  # Memo Program
 ]
 
+# Programs that may run only while no instruction for them, top-level or CPI, includes the
+# fee payer. Transfers inside them never count as payment. Ignored when allowed_programs = "All".
+sponsor_only_programs = []         # or "All"
+
 # Token allowlists (by mint address)
 allowed_tokens = ["<usdc-mint>"]
 allowed_spl_paid_tokens = ["<usdc-mint>"]
 
 # Blocked accounts
 disallowed_accounts = []
+
+# Programs a transaction must call (at least one)
+# require_one_of_programs = []
 ```
 
 **`price_source`**:
@@ -207,6 +212,8 @@ disallowed_accounts = []
 - `"Jupiter"`: Live Jupiter API prices (production). Requires `JUPITER_API_KEY` env var.
 
 **`allow_durable_transactions`**: Allows nonce-based transactions. Security risk: transactions can be replayed after nonce advance.
+
+**`allowed_transaction_versions`**: Transaction message versions the node accepts, `"legacy"` (a string), `0` and `1` (integers). Defaults to all three. Transactions of any other version fail transaction validation on the signing, sending and bundle methods. Bundle transactions left out of `sign_only_indices` are not validated, so their version is not checked either. An empty list, or a number other than 0 or 1, fails config validation.
 
 ---
 
@@ -243,7 +250,7 @@ Sections, each named after the program it gates:
 [validation.fee_payer_policy.system]                  # transfer, assign, create_account, allocate
 [validation.fee_payer_policy.system.nonce]            # initialize, advance, authorize, withdraw
 [validation.fee_payer_policy.spl_token]
-[validation.fee_payer_policy.token_2022]              # spl_token's flags plus extension-authority ones
+[validation.fee_payer_policy.token_2022]              # spl_token's flags plus extension-authority and reallocate
 [validation.fee_payer_policy.alt]                     # create, extend, freeze, deactivate, close
 [validation.fee_payer_policy.bpf_loader_upgradeable]
 [validation.fee_payer_policy.loader_v4]
@@ -258,9 +265,51 @@ A couple of guards are deliberately *not* flag-gated and always apply: BPF Loade
 `Close` with a foreign recipient, and Loader v4 `SetProgramLength` with a recipient other than the
 fee payer.
 
+Some gated instructions fund rent through a System Transfer CPI from the fee payer, and simulation surfaces that CPI to the `system` section too. Token-2022 `Reallocate` with the fee payer as `payer` and ALT `ExtendLookupTable` both need `system.allow_transfer = true` on top of their own flag, and the rent counts toward `max_allowed_lamports`.
+
 **Security note**: defaulting to `false` means the policy is safe when under-specified, and each
 `true` is an explicit acceptance of that drain vector. Under `fixed`/`free` pricing the node does
 not price its own SOL outflow, so transfer flags in particular must stay `false`.
+
+### Sponsoring rent for one program
+
+`allow_create_account = true` lets any request make the fee payer fund any account creation.
+`require_one_of_programs` keeps the fee payer from paying fees for transactions that never call
+your program; the `create_account_only_via` plugin keeps it from funding accounts your program
+did not ask for. A relay for one program needs both:
+
+```toml
+[validation]
+allowed_programs = ["<MY_PROGRAM_ID>", "11111111111111111111111111111111", "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"]
+require_one_of_programs = ["<MY_PROGRAM_ID>"]
+
+[validation.fee_payer_policy.system]
+allow_create_account = true
+
+[kora.plugins]
+enabled = ["create_account_only_via"]
+
+[kora.plugins.create_account_only_via]
+programs = ["<MY_PROGRAM_ID>"]
+```
+
+With the plugin enabled, a System `CreateAccount`, `CreateAccountWithSeed` or `CreateAccountAllowPrefund`
+and an Associated Token Account `Create` or `CreateIdempotent` whose payer is the fee payer is
+accepted only when simulation shows that a listed program made the CPI directly. A top-level one is
+rejected, and so is one whose direct caller simulation does not show. The System call that the
+Associated Token Account program makes for a create is judged by the program that called the Associated
+Token Account program. Creations funded by someone else are not affected.
+
+Do not list a program that calls arbitrary programs, such as a forwarder, a router or an "execute"
+instruction. Such a program can make a creation directly on behalf of any caller, and the plugin
+accepts it because the listed program made the call.
+The plugin runs on the signing methods. Each listed program must also be in `allowed_programs`;
+`kora config validate` fails when one is not, when the list is empty, or when the list is set
+without enabling the plugin, and warns while `allow_create_account = false` or `allow_transfer = true`. The listed programs decide which
+accounts the fee payer funds, bounded per request by `max_allowed_lamports`.
+
+The guarantee needs `allow_transfer = false`. With transfers allowed, a top-level fee payer
+`Transfer` followed by `Allocate` and `Assign` creates an account the plugin does not see.
 
 ---
 
@@ -308,7 +357,6 @@ No charge. Does NOT include fee payer outflow. Must secure fee payer policy.
 enabled = true
 endpoint = "/metrics"   # HTTP path for metrics endpoint
 port = 9090
-scrape_interval = 15
 
 [metrics.fee_payer_balance]
 enabled = true
@@ -319,6 +367,7 @@ Exposes Prometheus `/metrics` endpoint with:
 - `kora_http_requests_total{method, status}` - Request count
 - `kora_http_request_duration_seconds` - Response time percentiles
 - `signer_balance_lamports{signer_name, signer_pubkey}` - SOL balance per signer
+- `signer_balance_fetch_errors_total{signer_name, signer_pubkey}` - Failed balance fetches. On failure `signer_balance_lamports` keeps its last value instead of dropping to 0, so alert on this counter for "balance unknown"
 
 Use with Prometheus + Grafana. Run `just run-metrics` for local setup.
 
@@ -357,8 +406,8 @@ window_seconds = 3600
 
 [[kora.usage_limit.rules]]
 type = "instruction"
-program = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
-instruction = "Transfer"
+program = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+instruction = "CreateIdempotent"
 max = 50
 window_seconds = 3600
 

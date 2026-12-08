@@ -22,7 +22,6 @@ estimate_bundle_fee = true
 get_supported_tokens = true
 sign_transaction = true
 sign_and_send_transaction = true
-transfer_transaction = true
 get_blockhash = true
 get_config = true
 get_payer_signer = true
@@ -43,6 +42,7 @@ allowed_programs = [
     "AddressLookupTab1e1111111111111111111111111",  # Address Lookup Table Program
     "Bcdikjss8HWzKEuj6gEQoFq9TCnGnk6v3kUnRU1gb6hA", # Custom Transfer Hook Program Example
     "L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95",  # Lighthouse Program
+    "ComputeBudget111111111111111111111111111111",  # Compute Budget Program
 ]
 allowed_tokens = [
     "9BgeTKqmFsPVnfYscfM6NvsgmZxei7XfdciShQ6D3bxJ", # Test USDC mint for local testing
@@ -117,12 +117,15 @@ allow_freeze_account = true
 allow_thaw_account = true
 allow_withdraw_excess_lamports = true
 allow_unwrap_lamports = true
+allow_reallocate = true
 
 [kora.usage_limit]
-enabled = false
-cache_url = "redis://redis:6379"
+enabled = true
 fallback_if_unavailable = false
-rules = []
+
+[[kora.usage_limit.rules]]
+type = "transaction"
+max = 1000000
 
 [kora.bundle]
 enabled = true

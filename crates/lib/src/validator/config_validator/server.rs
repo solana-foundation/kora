@@ -1,6 +1,6 @@
 use super::ConfigValidator;
 use crate::{
-    config::{classify_cors_origins, Config, CorsOriginsClassification},
+    config::{classify_cors_origins, Config, CorsOriginsClassification, TransactionPluginType},
     constant::{MAX_RECAPTCHA_SCORE, MIN_RECAPTCHA_SCORE},
     plugin::TransactionPluginRunner,
     validator::cache_validator::CacheValidator,
@@ -19,6 +19,11 @@ impl ConfigValidator {
     ) {
         if config.kora.rate_limit == 0 {
             warnings.push("Rate limit is set to 0 - this will block all requests".to_string());
+        }
+
+        if config.kora.global_rate_limit == Some(0) {
+            warnings
+                .push("Global rate limit is set to 0 - this will block all requests".to_string());
         }
 
         if config.metrics.enabled
@@ -90,6 +95,16 @@ impl ConfigValidator {
             }
         }
 
+        if !config.kora.plugins.create_account_only_via.programs.is_empty()
+            && !config.kora.plugins.enabled.contains(&TransactionPluginType::CreateAccountOnlyVia)
+        {
+            errors.push(
+                "[kora.plugins.create_account_only_via] programs is set but create_account_only_via \
+                 is not in [kora.plugins] enabled, so the rule is not enforced"
+                    .to_string(),
+            );
+        }
+
         let (plugin_errors, plugin_warnings) = TransactionPluginRunner::validate_config(config);
         errors.extend(plugin_errors);
         warnings.extend(plugin_warnings);
@@ -115,6 +130,15 @@ impl ConfigValidator {
                 Consider enabling api_keys or hmac_secret in [kora.auth]."
                     .to_string(),
             );
+
+            if config.kora.usage_limit.enabled && !config.validation.is_payment_required() {
+                warnings.push(
+                    "⚠️  SECURITY: usage_limit is enabled with free pricing and no authentication. \
+                    Quotas are keyed by the caller-supplied user_id, so any caller can pick a fresh \
+                    user_id to get a new quota. Configure api_keys or hmac_secret in [kora.auth]."
+                        .to_string(),
+                );
+            }
         }
 
         // The running server resolves auth env-first, so a stale KORA_* environment variable
@@ -135,6 +159,9 @@ impl ConfigValidator {
                      [[kora.usage_limit.rules]] or set enabled = false"
                         .to_string(),
                 );
+            }
+            if let Err(e) = usage_config.build_rules() {
+                errors.push(e.to_string());
             }
 
             let (usage_errors, usage_warnings) = CacheValidator::validate(usage_config).await;

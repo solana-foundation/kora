@@ -68,7 +68,7 @@ Deploy Kora + the x402 facilitator with a single command.
    ```sh
    cp .env.example .env
    ```
-   Fill in `KORA_PRIVATE_KEY` (the Kora fee-payer signing key) and optionally `SOLANA_RPC_URL`.
+   Fill in `KORA_PRIVATE_KEY` (the Kora fee-payer signing key), `KORA_API_KEY` (any random secret, e.g. `openssl rand -hex 32`) and optionally `SOLANA_RPC_URL`.
 
 2. Start both services:
    ```sh
@@ -110,4 +110,6 @@ Facilitators are a crucial component in the x402 ecosystem. They act as speciali
 - **Verify Payments**: Validate that client's payment payloads are correctly formed and sufficient
 - **Abstract Complexity**: Remove the need for servers to directly interact with blockchain infrastructure (signing and paying network fees)
 - **Settle Transactions**: Submit validated transactions to Solana (or other networks)
+
+In this demo the facilitator runs the `exact` scheme from `@x402/svm`, which checks the payment against `paymentRequirements` (amount, asset, recipient, instruction layout), and uses Kora as the fee payer signer. Kora's signing policy protects the fee payer; it does not check that the payment matches what the resource server asked for, so a facilitator must not treat a successful Kora signature as a valid payment.
 

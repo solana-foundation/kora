@@ -46,10 +46,12 @@ impl ConfigValidator {
             errors.push(format!("Token2022 extension validation failed: {e}"));
         }
 
-        let has_token_program =
-            config.validation.allowed_programs.contains(&SPL_TOKEN_PROGRAM_ID.to_string());
-        let has_token22_program =
-            config.validation.allowed_programs.contains(&TOKEN_2022_PROGRAM_ID.to_string());
+        let runnable = |program: String| {
+            config.validation.allowed_programs.contains(&program)
+                || config.validation.sponsor_only_programs.contains(&program)
+        };
+        let has_token_program = runnable(SPL_TOKEN_PROGRAM_ID.to_string());
+        let has_token22_program = runnable(TOKEN_2022_PROGRAM_ID.to_string());
 
         if has_token22_program
             && !config
@@ -71,7 +73,7 @@ impl ConfigValidator {
 
         if fees_enabled {
             if !has_token_program && !has_token22_program {
-                errors.push("When fees are enabled, at least one token program (SPL Token or Token2022) must be in allowed_programs".to_string());
+                errors.push("When fees are enabled, at least one token program (SPL Token or Token2022) must be in allowed_programs or sponsor_only_programs".to_string());
             }
 
             if !config.validation.allowed_spl_paid_tokens.has_tokens() {
@@ -175,8 +177,10 @@ pub(super) fn validate_token2022_extensions(
         TransferHookPolicy::AllowAll => {
             warnings.push(
                 "⚠️  SECURITY: transfer_hook_policy is 'allow_all'. \
-                Mutable transfer-hook authorities are permitted on ALL signing flows. \
-                Risk: A malicious hook authority can swap the hook program to drain your fee payer. \
+                Mutable transfer-hook authorities on allowed_tokens mints are permitted on ALL \
+                signing flows. \
+                Risk: A malicious hook authority of an allowed token can swap the hook program to \
+                drain your fee payer. \
                 Consider setting transfer_hook_policy = \"deny_all\"."
                     .to_string(),
             );
@@ -184,7 +188,8 @@ pub(super) fn validate_token2022_extensions(
         TransferHookPolicy::DenyMutableForDelayedSigning => {
             warnings.push(
                 "⚠️  SECURITY: transfer_hook_policy is 'deny_mutable_for_delayed_signing'. \
-                Mutable transfer-hook authorities are permitted on signAndSendTransaction / signAndSendBundle. \
+                Mutable transfer-hook authorities on allowed_tokens mints are permitted on \
+                signAndSendTransaction / signAndSendBundle. \
                 Risk: A hook authority can swap the hook program between signing and execution. \
                 Consider setting transfer_hook_policy = \"deny_all\" for maximum protection."
                     .to_string(),

@@ -11,7 +11,6 @@
 //! ```rust,ignore
 //! // For MintExtension:
 //! MintExtension::from_string("transfer_fee_config") -> Some(ExtensionType::TransferFeeConfig)
-//! MintExtension::to_string_name(ExtensionType::TransferFeeConfig) -> Some("transfer_fee_config")  
 //! MintExtension::all_string_names() -> &["confidential_transfer_mint", "transfer_fee_config", ...]
 //! MintExtension::EXTENSIONS -> &[ExtensionType::ConfidentialTransferMint, ExtensionType::TransferFeeConfig, ...]
 //! ```
@@ -51,6 +50,7 @@ use spl_token_2022_interface::{
         non_transferable::{NonTransferable, NonTransferableAccount},
         pausable::{PausableAccount, PausableConfig},
         permanent_delegate::PermanentDelegate,
+        permissioned_burn::PermissionedBurnConfig,
         scaled_ui_amount::ScaledUiAmountConfig,
         transfer_fee::TransferFeeConfig,
         transfer_hook::{TransferHook, TransferHookAccount},
@@ -80,13 +80,6 @@ macro_rules! define_extensions {
                 }
             }
 
-            pub fn to_string_name(ext_type: ExtensionType) -> Option<&'static str> {
-                match ext_type {
-                    $($ext_type => Some($str_name),)*
-                    _ => None,
-                }
-            }
-
             pub fn all_string_names() -> &'static [&'static str] {
                 &[$($str_name,)*]
             }
@@ -108,6 +101,7 @@ define_extensions!(MintExtension, [
     GroupMemberPointer(GroupMemberPointer) => ExtensionType::GroupMemberPointer, "group_member_pointer",
     ScaledUiAmountConfig(ScaledUiAmountConfig) => ExtensionType::ScaledUiAmount, "scaled_ui_amount",
     PausableConfig(PausableConfig) => ExtensionType::Pausable, "pausable",
+    PermissionedBurnConfig(PermissionedBurnConfig) => ExtensionType::PermissionedBurn, "permissioned_burn",
     // Unit payload: the metadata content is never consumed, and borsh-parsing it
     // (several String allocations) would run on every unpack_mint of a
     // metadata-carrying mint. Presence is all the blocked-extension check needs.
@@ -234,6 +228,10 @@ pub fn try_parse_mint_extension(
             .get_extension::<PausableConfig>()
             .ok()
             .map(|ext| ParsedExtension::Mint(MintExtension::PausableConfig(*ext))),
+        ExtensionType::PermissionedBurn => mint
+            .get_extension::<PermissionedBurnConfig>()
+            .ok()
+            .map(|ext| ParsedExtension::Mint(MintExtension::PermissionedBurnConfig(*ext))),
         ExtensionType::TokenMetadata => mint
             .get_extension_bytes::<TokenMetadata>()
             .ok()
@@ -317,49 +315,6 @@ mod tests {
     }
 
     #[test]
-    fn test_mint_extension_to_string_name() {
-        // Test valid mint extension types
-        assert_eq!(
-            MintExtension::to_string_name(ExtensionType::ConfidentialTransferMint),
-            Some("confidential_transfer_mint")
-        );
-        assert_eq!(
-            MintExtension::to_string_name(ExtensionType::TransferFeeConfig),
-            Some("transfer_fee_config")
-        );
-        assert_eq!(
-            MintExtension::to_string_name(ExtensionType::MintCloseAuthority),
-            Some("mint_close_authority")
-        );
-        assert_eq!(
-            MintExtension::to_string_name(ExtensionType::InterestBearingConfig),
-            Some("interest_bearing_config")
-        );
-        assert_eq!(
-            MintExtension::to_string_name(ExtensionType::NonTransferable),
-            Some("non_transferable")
-        );
-        assert_eq!(
-            MintExtension::to_string_name(ExtensionType::PermanentDelegate),
-            Some("permanent_delegate")
-        );
-        assert_eq!(
-            MintExtension::to_string_name(ExtensionType::TransferHook),
-            Some("transfer_hook")
-        );
-        assert_eq!(MintExtension::to_string_name(ExtensionType::Pausable), Some("pausable"));
-        assert_eq!(
-            MintExtension::to_string_name(ExtensionType::ConfidentialMintBurn),
-            Some("confidential_mint_burn")
-        );
-
-        // Test invalid extension types (account extensions)
-        assert_eq!(MintExtension::to_string_name(ExtensionType::MemoTransfer), None);
-        assert_eq!(MintExtension::to_string_name(ExtensionType::CpiGuard), None);
-        assert_eq!(MintExtension::to_string_name(ExtensionType::ImmutableOwner), None);
-    }
-
-    #[test]
     fn test_mint_extension_all_string_names() {
         let names = MintExtension::all_string_names();
 
@@ -378,6 +333,7 @@ mod tests {
             "group_member_pointer",
             "scaled_ui_amount",
             "pausable",
+            "permissioned_burn",
             "token_metadata",
             "token_group",
             "token_group_member",
@@ -415,6 +371,7 @@ mod tests {
             ExtensionType::GroupMemberPointer,
             ExtensionType::ScaledUiAmount,
             ExtensionType::Pausable,
+            ExtensionType::PermissionedBurn,
             ExtensionType::TokenMetadata,
             ExtensionType::TokenGroup,
             ExtensionType::TokenGroupMember,
@@ -473,45 +430,6 @@ mod tests {
         assert_eq!(AccountExtension::from_string("transfer_fee_config"), None); // This is a mint extension
         assert_eq!(AccountExtension::from_string(""), None);
         assert_eq!(AccountExtension::from_string("MEMO_TRANSFER"), None); // Case sensitive
-    }
-
-    #[test]
-    fn test_account_extension_to_string_name() {
-        // Test valid account extension types
-        assert_eq!(
-            AccountExtension::to_string_name(ExtensionType::ConfidentialTransferAccount),
-            Some("confidential_transfer_account")
-        );
-        assert_eq!(
-            AccountExtension::to_string_name(ExtensionType::NonTransferableAccount),
-            Some("non_transferable_account")
-        );
-        assert_eq!(
-            AccountExtension::to_string_name(ExtensionType::TransferHookAccount),
-            Some("transfer_hook_account")
-        );
-        assert_eq!(
-            AccountExtension::to_string_name(ExtensionType::PausableAccount),
-            Some("pausable_account")
-        );
-        assert_eq!(
-            AccountExtension::to_string_name(ExtensionType::MemoTransfer),
-            Some("memo_transfer")
-        );
-        assert_eq!(AccountExtension::to_string_name(ExtensionType::CpiGuard), Some("cpi_guard"));
-        assert_eq!(
-            AccountExtension::to_string_name(ExtensionType::ImmutableOwner),
-            Some("immutable_owner")
-        );
-        assert_eq!(
-            AccountExtension::to_string_name(ExtensionType::DefaultAccountState),
-            Some("default_account_state")
-        );
-
-        // Test invalid extension types (mint extensions)
-        assert_eq!(AccountExtension::to_string_name(ExtensionType::TransferFeeConfig), None);
-        assert_eq!(AccountExtension::to_string_name(ExtensionType::MintCloseAuthority), None);
-        assert_eq!(AccountExtension::to_string_name(ExtensionType::NonTransferable), None);
     }
 
     #[test]
@@ -677,6 +595,7 @@ mod tests {
             ExtensionType::ScaledUiAmount,
             ExtensionType::Pausable,
             ExtensionType::ConfidentialMintBurn,
+            ExtensionType::PermissionedBurn,
             ExtensionType::TokenMetadata,
             ExtensionType::TokenGroup,
             ExtensionType::TokenGroupMember,

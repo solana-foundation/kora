@@ -23,8 +23,8 @@ tests are in `tests.rs`.
 
 Fee-payer-policy drain-safety property tests are the exception to that inline pattern: they are
 split one file per gated program under
-`validator/transaction_validator/fee_payer_policy_props/`. Token-2022 is the only program still
-uncovered. Run them with `cargo test -p kora-lib --lib fee_payer_policy_props`.
+`validator/transaction_validator/fee_payer_policy_props/`. Run them with
+`cargo test -p kora-lib --lib fee_payer_policy_props`.
 
 ## Gotchas
 
@@ -39,15 +39,42 @@ afterwards: `signTransaction` and `signBundle`.
 `validator/config_validator/transactions.rs` warns when lighthouse is enabled alongside those
 methods. It is a warning, not an error; the node still starts unprotected.
 
-### Two drain guards are not flag-gated
+### Some drain guards are not flag-gated
 
-Do not go looking for a `fee_payer_policy` flag for these. They are `deny_fee_payer!` calls with no
-`unless` clause:
+Do not go looking for a `fee_payer_policy` flag for these. They are rejected regardless of policy:
 
 - BPF Loader Upgradeable `Close` (`transaction_validator/bpf_loader_upgradeable.rs`): a fee-payer
-  authority paired with a foreign recipient is always rejected.
+  authority paired with a foreign recipient is always rejected, and so is closing the fee payer
+  itself to a foreign recipient, with or without an authority.
+- System `CreateAccount*` (`transaction_validator/system.rs`): the fee payer can never be the
+  account being created. `CreateAccountAllowPrefund` with zero lamports would otherwise retype it.
+- System `Assign` (`transaction_validator/system.rs`): the fee payer account can never be reassigned
+  to an owner other than the System program, so it cannot be retyped and closed by another program.
+- System `InitializeNonceAccount` (`transaction_validator/system.rs`): the fee payer account can
+  never be the nonce account. Initialization needs no signature, so after an `Allocate` a caller
+  could otherwise put the fee payer's whole balance under a nonce authority of their choice.
+- BPF Loader Upgradeable `Upgrade` (`transaction_validator/bpf_loader_upgradeable.rs`): when the fee
+  payer is the upgrade authority, the spill must also be the fee payer.
+- ALT `CloseLookupTable` (`transaction_validator/alt.rs`): when the fee payer is the authority, the
+  recipient must also be the fee payer.
 - Loader v4 `SetProgramLength` (`transaction_validator/loader_v4.rs`): when the fee payer is the
   authority, the recipient must also be the fee payer.
+- SPL Token and Token-2022 `CloseAccount` (`validate_fee_payer_token_account_closes` in
+  `transaction_validator.rs`): the fee payer never closes a token account it owns, or one missing
+  before the transaction, even with `allow_close_account`. A wrapped SOL account closes with its
+  balance, so the caller would get back a payment made into it earlier in the transaction or
+  bundle.
+- Stake and Vote (`validate_stake_vote_fee_payer_usage` in `transaction_validator.rs`): any
+  instruction for either program that references the fee payer in any account position is rejected.
+  Simulation returns inner Stake and Vote instructions without accounts, so a CPI into either
+  program is also rejected when its top-level instruction references the fee payer.
+
+### Payments count only into destinations that cannot be swapped out
+
+Payments are priced from the destination's mint and owner before the transaction. Anyone who can
+close the destination, including through a fee payer close or SetAuthority collected earlier, can
+recreate it with another mint before the payment lands. `is_stable_payment_destination`
+(`token/token/payment.rs`) decides which destinations count.
 
 ### Fee payer policy must fail closed
 
@@ -61,11 +88,6 @@ must land as a denial rather than an accidental allowance. Preserve both when ad
 V0 transaction without resolving first silently skips the lookup-table accounts and under-charges.
 Call `VersionedTransactionResolved::resolve_addresses(rpc_client).await` first; it caches. Resolution
 costs an RPC call, which is why it is explicit at the call site instead of happening implicitly.
-
-### Private key parsing tries the filesystem first
-
-`KeypairUtil::from_private_key_string` order is: `fs::read_to_string` → `[..]` u8 array → base58
-fallback. A key string that happens to match an existing path is read as a file.
 
 ### Middleware order is load-bearing
 

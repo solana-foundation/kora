@@ -2,6 +2,11 @@
 [kora]
 rate_limit = 100
 
+# Optional: Global pre-auth rate limit that explicitly rejects requests with HTTP 429
+# when the limit is exceeded. Capacity and refill rate are both set to this value.
+# Separate from the legacy rate_limit and disabled by default.
+# global_rate_limit = 1000
+
 # Allowed CORS origins. Defaults to ["*"] (allow all).
 # Set to specific origins for production deployments.
 # cors_allow_origins = ["https://your-app.com", "https://admin.your-app.com"]
@@ -22,7 +27,6 @@ estimate_bundle_fee = false
 get_supported_tokens = false
 sign_transaction = true
 sign_and_send_transaction = true
-transfer_transaction = false
 get_blockhash = false
 get_config = false
 get_payer_signer = true
@@ -76,6 +80,7 @@ allow_write = true
 allow_deploy_with_max_data_len = true
 allow_upgrade = true
 allow_extend_program = true
+allow_extend_program_checked = true
 allow_set_authority = true
 allow_set_authority_checked = true
 allow_close = true

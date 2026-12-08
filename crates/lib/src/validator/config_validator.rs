@@ -1,11 +1,9 @@
-use std::{path::Path, str::FromStr};
+use std::path::Path;
 
 use crate::{
-    signer::SignerPoolConfig, state::get_config, token::token::TokenUtil,
-    validator::signer_validator::SignerValidator, KoraError,
+    signer::SignerPoolConfig, state::get_config, validator::signer_validator::SignerValidator,
 };
 use solana_client::nonblocking::rpc_client::RpcClient;
-use solana_sdk::pubkey::Pubkey;
 
 mod fee_payer_policy;
 mod onchain;
@@ -16,28 +14,6 @@ mod transactions;
 pub struct ConfigValidator {}
 
 impl ConfigValidator {
-    pub async fn validate(_rpc_client: &RpcClient) -> Result<(), KoraError> {
-        let config = &get_config()?;
-
-        if config.validation.is_payment_required() && config.validation.allowed_tokens.is_empty() {
-            return Err(KoraError::InternalServerError("No tokens enabled".to_string()));
-        }
-
-        if !config.validation.allowed_tokens.is_empty() {
-            TokenUtil::check_valid_tokens(&config.validation.allowed_tokens)?;
-        }
-
-        if let Some(payment_address) = &config.kora.payment_address {
-            if let Err(e) = Pubkey::from_str(payment_address) {
-                return Err(KoraError::InternalServerError(format!(
-                    "Invalid payment address: {e}"
-                )));
-            }
-        }
-
-        Ok(())
-    }
-
     pub async fn validate_with_result(
         rpc_client: &RpcClient,
         skip_rpc_validation: bool,
@@ -127,13 +103,16 @@ impl ConfigValidator {
 
 #[cfg(test)]
 mod tests {
+    use solana_transaction::versioned::TransactionVersion;
+
     use crate::{
         config::{
-            AuthConfig, BundleConfig, CacheConfig, Config, EnabledMethods, FeePayerPolicy,
-            KoraConfig, LighthouseConfig, MetricsConfig, NonceInstructionPolicy, PluginsConfig,
-            ProgramsConfig, SplTokenConfig, SplTokenInstructionPolicy, SystemInstructionPolicy,
-            Token2022Config, Token2022InstructionPolicy, TransactionPluginType, TransferHookPolicy,
-            UsageLimitConfig, ValidationConfig, CORS_WILDCARD,
+            default_allowed_transaction_versions, AuthConfig, BundleConfig, CacheConfig, Config,
+            EnabledMethods, FeePayerPolicy, KoraConfig, LighthouseConfig, MetricsConfig,
+            NonceInstructionPolicy, PluginsConfig, ProgramsConfig, SplTokenConfig,
+            SplTokenInstructionPolicy, SystemInstructionPolicy, Token2022Config,
+            Token2022InstructionPolicy, TransactionPluginType, TransferHookPolicy,
+            UsageLimitConfig, UsageLimitRuleConfig, ValidationConfig, CORS_WILDCARD,
         },
         constant::{
             BPF_LOADER_UPGRADEABLE_PROGRAM_ID, DEFAULT_MAX_REQUEST_BODY_SIZE, LIGHTHOUSE_PROGRAM_ID,
@@ -153,52 +132,12 @@ mod tests {
     };
     use serial_test::serial;
     use solana_commitment_config::CommitmentConfig;
+    use solana_sdk::pubkey::Pubkey;
     use solana_system_interface::program::ID as SYSTEM_PROGRAM_ID;
     use spl_token_2022_interface::{extension::ExtensionType, ID as TOKEN_2022_PROGRAM_ID};
     use spl_token_interface::ID as SPL_TOKEN_PROGRAM_ID;
 
     use super::{tokens::validate_token2022_extensions, *};
-
-    #[tokio::test]
-    #[serial]
-    async fn test_validate_config() {
-        let mut config = Config {
-            validation: ValidationConfig {
-                max_allowed_lamports: 1000000000,
-                max_priority_fee_lamports: None,
-                max_signatures: 10,
-                allowed_programs: ProgramsConfig::Allowlist(vec!["program1".to_string()]),
-                sponsor_only_programs: ProgramsConfig::default(),
-                allowed_tokens: vec!["token1".to_string()],
-                allowed_spl_paid_tokens: SplTokenConfig::Allowlist(vec!["token3".to_string()]),
-                disallowed_accounts: vec!["account1".to_string()],
-                price_source: PriceSource::Jupiter,
-                fee_payer_policy: FeePayerPolicy::default(),
-                price: PriceConfig::default(),
-                token_2022: Token2022Config::default(),
-                allow_durable_transactions: false,
-                max_price_staleness_slots: 0,
-                require_one_of_programs: vec![],
-                cross_cluster_check: false,
-                cross_cluster_endpoints: vec![],
-            },
-            kora: KoraConfig::default(),
-            metrics: MetricsConfig::default(),
-        };
-
-        let _ = update_config(config.clone());
-
-        config.validation.allowed_tokens = vec![];
-        let _ = update_config(config);
-
-        let rpc_client = RpcClient::new_with_commitment(
-            "http://localhost:8899".to_string(),
-            CommitmentConfig::confirmed(),
-        );
-        let result = ConfigValidator::validate(&rpc_client).await;
-        assert!(result.is_err());
-        assert!(matches!(result.unwrap_err(), KoraError::InternalServerError(_)));
-    }
 
     #[tokio::test]
     #[serial]
@@ -224,6 +163,7 @@ mod tests {
                 price: PriceConfig::default(),
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -268,6 +208,7 @@ mod tests {
             price: PriceConfig::default(),
             token_2022: Token2022Config::default(),
             allow_durable_transactions: false,
+            allowed_transaction_versions: default_allowed_transaction_versions(),
             max_price_staleness_slots: 0,
             require_one_of_programs: vec![],
             cross_cluster_check: false,
@@ -339,9 +280,47 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    fn usage_limited_config(model: PriceModel, api_keys: Option<Vec<String>>) -> Config {
+        Config {
+            validation: ValidationConfig {
+                price: PriceConfig { model },
+                ..validation_config_with_auth()
+            },
+            kora: KoraConfig {
+                auth: AuthConfig { api_keys, ..Default::default() },
+                usage_limit: UsageLimitConfig { enabled: true, ..UsageLimitConfig::default() },
+                ..KoraConfig::default()
+            },
+            metrics: MetricsConfig::default(),
+        }
+    }
+
+    fn has_free_usage_limit_warning(config: &Config) -> bool {
+        let mut warnings = Vec::new();
+        ConfigValidator::check_auth(config, &mut warnings);
+        warnings.iter().any(|w| w.contains("usage_limit is enabled with free pricing"))
+    }
+
+    #[test]
     #[serial]
-    async fn test_validate_rejects_usage_limit_enabled_without_rules() {
+    fn test_check_auth_warns_on_usage_limit_with_free_pricing_and_no_auth() {
+        std::env::remove_var(AuthConfig::API_KEY_ENV);
+        assert!(has_free_usage_limit_warning(&usage_limited_config(PriceModel::Free, None)));
+        assert!(!has_free_usage_limit_warning(&usage_limited_config(
+            PriceModel::Free,
+            Some(vec!["key".to_string()]),
+        )));
+        assert!(!has_free_usage_limit_warning(&usage_limited_config(
+            PriceModel::Fixed {
+                amount: 1000,
+                token: "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU".to_string(),
+                strict: false
+            },
+            None,
+        )));
+    }
+
+    async fn usage_limit_validation_errors(rules: Vec<UsageLimitRuleConfig>) -> Vec<String> {
         std::env::set_var("JUPITER_API_KEY", "test-api-key");
         let config = Config {
             validation: ValidationConfig {
@@ -363,6 +342,7 @@ mod tests {
                 price: PriceConfig::default(),
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -373,7 +353,7 @@ mod tests {
                     enabled: true,
                     cache_url: None,
                     fallback_if_unavailable: true,
-                    rules: vec![],
+                    rules,
                 },
                 ..KoraConfig::default()
             },
@@ -387,8 +367,27 @@ mod tests {
             CommitmentConfig::confirmed(),
         );
         let result = ConfigValidator::validate_with_result(&rpc_client, true).await;
-        let errors = result.expect_err("enabled usage_limit with no rules must fail validation");
+        result.expect_err("enabled usage_limit must fail validation")
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_validate_rejects_usage_limit_enabled_without_rules() {
+        let errors = usage_limit_validation_errors(vec![]).await;
         assert!(errors.iter().any(|e| e.contains("no rules are configured")));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_validate_rejects_uncountable_usage_limit_rule() {
+        let errors = usage_limit_validation_errors(vec![UsageLimitRuleConfig::Instruction {
+            program: SPL_TOKEN_PROGRAM_ID.to_string(),
+            instruction: "Transfer".to_string(),
+            max: 10,
+            window_seconds: None,
+        }])
+        .await;
+        assert!(errors.iter().any(|e| e.contains("can never be counted")), "{errors:?}");
     }
 
     #[tokio::test]
@@ -415,6 +414,7 @@ mod tests {
                 price: PriceConfig::default(),
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -469,6 +469,7 @@ mod tests {
                 price: PriceConfig::default(),
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -520,6 +521,7 @@ mod tests {
                     token_2022
                 },
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -542,6 +544,49 @@ mod tests {
         assert!(warnings.iter().any(|w| w.contains("No authentication configured")));
     }
 
+    #[test]
+    fn test_every_fee_payer_policy_flag_has_a_warning() {
+        fn enable_all(
+            value: &mut serde_json::Value,
+            path: &mut Vec<String>,
+            flags: &mut Vec<String>,
+        ) {
+            match value {
+                serde_json::Value::Bool(flag) => {
+                    *flag = true;
+                    let (field, section) = path.split_last().unwrap();
+                    flags.push(format!(
+                        "[validation.fee_payer_policy.{}] {field}=false",
+                        section.join(".")
+                    ));
+                }
+                serde_json::Value::Object(fields) => {
+                    for (name, child) in fields.iter_mut() {
+                        path.push(name.clone());
+                        enable_all(child, path, flags);
+                        path.pop();
+                    }
+                }
+                other => panic!("unexpected fee payer policy value: {other}"),
+            }
+        }
+
+        let mut value = serde_json::to_value(FeePayerPolicy::default()).unwrap();
+        let mut flags = Vec::new();
+        enable_all(&mut value, &mut Vec::new(), &mut flags);
+        let policy: FeePayerPolicy = serde_json::from_value(value).unwrap();
+
+        let mut warnings = Vec::new();
+        ConfigValidator::validate_fee_payer_policy(&policy, &mut warnings);
+
+        let missing: Vec<&String> = flags
+            .iter()
+            .filter(|flag| !warnings.iter().any(|w| w.contains(flag.as_str())))
+            .collect();
+        assert!(missing.is_empty(), "fee payer policy flags without a warning: {missing:?}");
+        assert_eq!(warnings.len(), flags.len());
+    }
+
     #[tokio::test]
     #[serial]
     async fn test_validate_with_result_warnings() {
@@ -560,6 +605,7 @@ mod tests {
                 price: PriceConfig { model: PriceModel::Free },
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -567,6 +613,7 @@ mod tests {
             },
             kora: KoraConfig {
                 rate_limit: 0,
+                global_rate_limit: Some(0),
                 cors_allow_origins: vec![],
                 max_request_body_size: DEFAULT_MAX_REQUEST_BODY_SIZE,
                 enabled_methods: EnabledMethods {
@@ -610,6 +657,7 @@ mod tests {
 
         assert!(!warnings.is_empty());
         assert!(warnings.iter().any(|w| w.contains("Rate limit is set to 0")));
+        assert!(warnings.iter().any(|w| w.contains("Global rate limit is set to 0")));
         assert!(warnings.iter().any(|w| w
             .contains("cors_allow_origins is empty - all cross-origin requests will be blocked")));
         assert!(warnings.iter().any(|w| w.contains("All rpc methods are disabled")));
@@ -757,6 +805,48 @@ mod tests {
             .any(|e| e.contains("GasSwap plugin cannot be used with Free pricing")));
     }
 
+    #[test]
+    fn test_check_transaction_settings_empty_allowed_transaction_versions_errors() {
+        let mut config = ConfigMockBuilder::new().build();
+        config.validation.allowed_transaction_versions = vec![];
+        let mut errors = Vec::new();
+        let mut warnings = Vec::new();
+
+        ConfigValidator::check_transaction_settings(&config, &mut errors, &mut warnings);
+
+        assert!(errors.iter().any(|e| e.contains("allowed_transaction_versions is empty")));
+    }
+
+    #[test]
+    fn test_check_transaction_settings_unsupported_transaction_version_errors() {
+        let mut config = ConfigMockBuilder::new().build();
+        config.validation.allowed_transaction_versions =
+            vec![TransactionVersion::LEGACY, TransactionVersion::Number(2)];
+        let mut errors = Vec::new();
+        let mut warnings = Vec::new();
+
+        ConfigValidator::check_transaction_settings(&config, &mut errors, &mut warnings);
+
+        assert!(errors
+            .iter()
+            .any(|e| e.contains("allowed_transaction_versions contains unsupported version 2")));
+    }
+
+    #[test]
+    fn test_check_transaction_settings_single_allowed_transaction_version_ok() {
+        let mut config = ConfigMockBuilder::new().build();
+        config.validation.allowed_transaction_versions = vec![TransactionVersion::Number(1)];
+        let mut errors = Vec::new();
+        let mut warnings = Vec::new();
+
+        ConfigValidator::check_transaction_settings(&config, &mut errors, &mut warnings);
+
+        assert!(
+            !errors.iter().any(|e| e.contains("allowed_transaction_versions")),
+            "a single allowed version is a valid policy: {errors:?}"
+        );
+    }
+
     #[tokio::test]
     #[serial]
     async fn test_validate_with_result_empty_allowed_tokens_ok_when_free() {
@@ -778,6 +868,7 @@ mod tests {
                 price: PriceConfig { model: PriceModel::Free },
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -821,6 +912,7 @@ mod tests {
                 price: PriceConfig { model: PriceModel::Margin { margin: 0.1 } },
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -863,6 +955,7 @@ mod tests {
                 price: PriceConfig { model: PriceModel::Free },
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -928,11 +1021,51 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn test_validate_with_result_create_account_only_via_programs_without_plugin() {
+        let mut config = ConfigMockBuilder::new().build();
+        config.kora.cache.enabled = false;
+        config.kora.plugins.create_account_only_via.programs = vec![SYSTEM_PROGRAM_ID.to_string()];
+
+        let _ = update_config(config);
+
+        let rpc_client = RpcMockBuilder::new().build();
+        let errors = ConfigValidator::validate_with_result(&rpc_client, true).await.unwrap_err();
+
+        assert!(errors.iter().any(|e| e.contains(
+            "[kora.plugins.create_account_only_via] programs is set but create_account_only_via \
+             is not in [kora.plugins] enabled"
+        )));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_validate_with_result_create_account_only_via_programs_checked_like_require_one_of(
+    ) {
+        let mut config = ConfigMockBuilder::new().build();
+        config.kora.cache.enabled = false;
+        let not_allowed = Pubkey::new_unique().to_string();
+        config.kora.plugins.create_account_only_via.programs =
+            vec!["not-a-pubkey".to_string(), not_allowed.clone()];
+
+        let _ = update_config(config);
+
+        let rpc_client = RpcMockBuilder::new().build();
+        let errors = ConfigValidator::validate_with_result(&rpc_client, true).await.unwrap_err();
+
+        assert!(errors.iter().any(|e| e
+            == "Invalid base58 pubkey format in [kora.plugins.create_account_only_via] programs: 'not-a-pubkey'"));
+        assert!(errors.iter().any(|e| *e
+            == format!(
+                "Program {not_allowed} in [kora.plugins.create_account_only_via] programs must also be in allowed_programs"
+            )));
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_validate_with_result_require_one_of_programs_allows_sponsor_only_program() {
         let mut config = ConfigMockBuilder::new().build();
         config.kora.cache.enabled = false;
-        // A program that runs only via sponsor_only_programs may still be required.
-        let sponsor_only_program = solana_sdk::pubkey::Pubkey::new_unique().to_string();
+        let sponsor_only_program = Pubkey::new_unique().to_string();
         config.validation.sponsor_only_programs =
             ProgramsConfig::Allowlist(vec![sponsor_only_program.clone()]);
         config.validation.require_one_of_programs = vec![sponsor_only_program];
@@ -951,9 +1084,6 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_validate_with_result_empty_allowed_programs_with_sponsor_only_is_usable() {
-        // Empty allowed_programs + sponsor_only_programs is a usable fee-only setup: programs run
-        // while the fee payer does not participate. The warning must not claim all transactions are
-        // blocked. Free pricing avoids the unrelated "token program required for fees" error.
         let config = ConfigMockBuilder::new()
             .with_allowed_programs(vec![])
             .with_sponsor_only_programs(ProgramsConfig::All)
@@ -975,6 +1105,66 @@ mod tests {
             warnings.iter().any(|w| w.contains("allowed_programs is empty")),
             "expected the fee-only-sponsorship warning, got: {warnings:?}"
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_validate_with_result_warns_on_sponsor_only_all_and_overlap() {
+        let config = ConfigMockBuilder::new()
+            .with_allowed_programs(vec![
+                SYSTEM_PROGRAM_ID.to_string(),
+                SPL_TOKEN_PROGRAM_ID.to_string(),
+            ])
+            .with_sponsor_only_programs(ProgramsConfig::All)
+            .with_cache_enabled(false)
+            .build();
+        let _ = update_config(config);
+        let rpc_client = RpcMockBuilder::new().build();
+        let warnings = ConfigValidator::validate_with_result(&rpc_client, true).await.unwrap();
+        assert!(warnings.iter().any(|w| w.contains("sponsor_only_programs is set to \"All\"")));
+
+        let config = ConfigMockBuilder::new()
+            .with_allowed_programs(vec![
+                SYSTEM_PROGRAM_ID.to_string(),
+                SPL_TOKEN_PROGRAM_ID.to_string(),
+            ])
+            .with_sponsor_only_programs(ProgramsConfig::Allowlist(vec![
+                SYSTEM_PROGRAM_ID.to_string()
+            ]))
+            .with_cache_enabled(false)
+            .build();
+        let _ = update_config(config);
+        let warnings = ConfigValidator::validate_with_result(&rpc_client, true).await.unwrap();
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("in both allowed_programs and sponsor_only_programs")));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_validate_with_result_paid_pricing_accepts_sponsor_only_token_program() {
+        let token_program_error = "at least one token program (SPL Token or Token2022) must be in";
+        let rpc_client = RpcMockBuilder::new().build();
+
+        for sponsor_only in [vec![SPL_TOKEN_PROGRAM_ID.to_string()], vec![]] {
+            let config = ConfigMockBuilder::new()
+                .with_allowed_programs(vec![SYSTEM_PROGRAM_ID.to_string()])
+                .with_sponsor_only_programs(ProgramsConfig::Allowlist(sponsor_only.clone()))
+                .with_price_model(PriceModel::Margin { margin: 0.1 })
+                .with_cache_enabled(false)
+                .build();
+            let _ = update_config(config);
+
+            let errors = ConfigValidator::validate_with_result(&rpc_client, true)
+                .await
+                .err()
+                .unwrap_or_default();
+            assert_eq!(
+                errors.iter().any(|e| e.contains(token_program_error)),
+                sponsor_only.is_empty(),
+                "sponsor_only_programs = {sponsor_only:?}, errors: {errors:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1031,6 +1221,7 @@ mod tests {
                 price: PriceConfig { model: PriceModel::Margin { margin: -0.1 } },
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -1082,6 +1273,7 @@ mod tests {
                 },
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -1130,6 +1322,7 @@ mod tests {
                 },
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -1187,6 +1380,7 @@ mod tests {
                 },
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -1229,6 +1423,7 @@ mod tests {
                 price: PriceConfig { model: PriceModel::Margin { margin: 0.1 } },
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -1276,6 +1471,7 @@ mod tests {
                 price: PriceConfig { model: PriceModel::Margin { margin: 0.1 } },
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -1320,6 +1516,7 @@ mod tests {
                 price: PriceConfig { model: PriceModel::Free },
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -1357,6 +1554,7 @@ mod tests {
                 price: PriceConfig { model: PriceModel::Free },
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -1383,6 +1581,7 @@ mod tests {
                 price: PriceConfig { model: PriceModel::Free },
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -1445,6 +1644,7 @@ mod tests {
                 price: PriceConfig { model: PriceModel::Free },
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -1482,6 +1682,7 @@ mod tests {
                 price: PriceConfig { model: PriceModel::Free },
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -1520,6 +1721,7 @@ mod tests {
                 price: PriceConfig { model: PriceModel::Free },
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -1563,6 +1765,7 @@ mod tests {
                     config
                 },
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -1604,6 +1807,7 @@ mod tests {
                     config
                 },
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -1649,6 +1853,7 @@ mod tests {
                     config
                 },
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -1806,10 +2011,13 @@ mod tests {
                         allow_initialize_multisig: true,
                         allow_initialize_extension_authority: true,
                         allow_update_extension_authority: true,
+                        allow_initialize_interface_extension: true,
+                        allow_withdraw_withheld_tokens: true,
                         allow_freeze_account: true,
                         allow_thaw_account: true,
                         allow_withdraw_excess_lamports: true,
                         allow_unwrap_lamports: true,
+                        allow_reallocate: true,
                     },
                     alt: crate::config::AltInstructionPolicy {
                         allow_create: true,
@@ -1843,6 +2051,7 @@ mod tests {
                 price: PriceConfig { model: PriceModel::Free },
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -1966,6 +2175,9 @@ mod tests {
         assert!(warnings
             .iter()
             .any(|w| w.contains("Token2022 ThawAccount") && w.contains("allow_thaw_account")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("Token2022 Reallocate") && w.contains("allow_reallocate")));
 
         assert!(warnings
             .iter()
@@ -2111,6 +2323,30 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn test_check_token_mint_extensions_amount_multipliers() {
+        let _m = ConfigMockBuilder::new().with_cache_enabled(false).build_and_setup();
+
+        for extension in [ExtensionType::ScaledUiAmount, ExtensionType::InterestBearingConfig] {
+            let mint = create_mock_token2022_mint_with_extensions(6, vec![extension]);
+            let mint_pubkey = Pubkey::new_unique();
+            let rpc_client = create_mock_rpc_client_with_account(&mint);
+            let mut warnings = Vec::new();
+
+            ConfigValidator::check_token_mint_extensions(
+                &rpc_client,
+                &[mint_pubkey.to_string()],
+                &mut warnings,
+            )
+            .await;
+
+            assert_eq!(warnings.len(), 1, "{extension:?}");
+            assert!(warnings[0].contains("ScaledUiAmount or InterestBearingConfig"));
+            assert!(warnings[0].contains(&mint_pubkey.to_string()));
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_check_token_mint_extensions_no_risky_extensions() {
         let _m = ConfigMockBuilder::new().with_cache_enabled(false).build_and_setup();
 
@@ -2155,6 +2391,7 @@ mod tests {
                 price: PriceConfig::default(),
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: true,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -2199,6 +2436,7 @@ mod tests {
                 price: PriceConfig::default(),
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -2243,6 +2481,7 @@ mod tests {
                 price: PriceConfig::default(),
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -2286,6 +2525,7 @@ mod tests {
                 price: PriceConfig::default(),
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -2338,6 +2578,7 @@ mod tests {
                 price: PriceConfig::default(),
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -2390,6 +2631,7 @@ mod tests {
                 price: PriceConfig::default(),
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
@@ -2602,6 +2844,7 @@ mod tests {
                 price: PriceConfig::default(),
                 token_2022: Token2022Config::default(),
                 allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,

@@ -1,5 +1,5 @@
 use crate::{
-    bundle::{BundleError, BundleProcessingMode, BundleProcessor, JitoError},
+    bundle::{BundleError, BundleProcessor, JitoError},
     config::Config,
     plugin::PluginExecutionContext,
     rpc_server::middleware_utils::default_sig_verify,
@@ -12,7 +12,6 @@ use solana_client::nonblocking::rpc_client::RpcClient;
 use solana_keychain::SolanaSigner;
 use solana_sdk::pubkey::Pubkey;
 use std::sync::Arc;
-use utoipa::ToSchema;
 
 #[cfg(not(test))]
 use crate::state::{get_config, select_request_signer_with_signer_key};
@@ -22,7 +21,7 @@ use crate::state::select_request_signer_with_signer_key;
 #[cfg(test)]
 use crate::tests::config_mock::mock_state::get_config;
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Deserialize)]
 pub struct SignBundleRequest {
     /// Array of base64-encoded transactions
     pub transactions: Vec<String>,
@@ -40,7 +39,7 @@ pub struct SignBundleRequest {
     pub sign_only_indices: Option<Vec<usize>>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SignBundleResponse {
     /// Array of base64-encoded signed transactions
     pub signed_transactions: Vec<String>,
@@ -91,7 +90,6 @@ pub(super) async fn sign_bundle_transactions(
         rpc_client,
         sig_verify,
         Some(plugin_context),
-        BundleProcessingMode::CheckUsage(user_id.as_deref()),
     )
     .await?;
 
@@ -116,8 +114,9 @@ pub(super) async fn sign_bundle_transactions(
     }
 
     let will_send = matches!(plugin_context, PluginExecutionContext::SignAndSendBundle);
-    let signed_resolved =
-        processor.sign_all(&signer, &fee_payer, rpc_client, config, will_send).await?;
+    let signed_resolved = processor
+        .sign_all(&signer, &fee_payer, rpc_client, config, will_send, user_id.as_deref())
+        .await?;
 
     let encoded_signed: Vec<String> = signed_resolved
         .iter()
@@ -156,6 +155,7 @@ mod tests {
             config_mock::{
                 mock_state::setup_config_mock, ConfigMockBuilder, ValidationConfigBuilder,
             },
+            transaction_mock::create_mock_encoded_transaction,
         },
         transaction::TransactionUtil,
     };
@@ -164,6 +164,7 @@ mod tests {
     use solana_message::{Message, VersionedMessage};
     use solana_sdk::pubkey::Pubkey;
     use solana_system_interface::instruction::transfer;
+    use solana_transaction::versioned::TransactionVersion;
 
     #[tokio::test]
     async fn test_sign_bundle_empty_bundle() {
@@ -307,6 +308,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_sign_bundle_caps_fee_including_lighthouse_assertion() {
+        let mut validation = ValidationConfigBuilder::new()
+            .with_allowed_programs(vec![
+                "11111111111111111111111111111111".to_string(),
+                solana_compute_budget_interface::id().to_string(),
+            ])
+            .build();
+        validation.max_allowed_lamports = 7_000;
+        validation.price = PriceConfig { model: PriceModel::Free };
+        let mut config = ConfigMockBuilder::new()
+            .with_bundle_enabled(true)
+            .with_usage_limit_enabled(false)
+            .with_validation(validation)
+            .build();
+        config.kora.lighthouse.enabled = true;
+        let _m = setup_config_mock(config);
+        let signer_pubkey = setup_or_get_test_signer();
+        let _ = setup_or_get_test_usage_limiter().await;
+
+        let rpc_client = Arc::new(
+            RpcMockBuilder::new()
+                .with_fee_estimate(5000)
+                .with_blockhash()
+                .with_simulation()
+                .build(),
+        );
+
+        let message = VersionedMessage::Legacy(Message::new(
+            &[
+                solana_compute_budget_interface::ComputeBudgetInstruction::set_compute_unit_price(
+                    25_000,
+                ),
+                transfer(&Pubkey::new_unique(), &Pubkey::new_unique(), 1_000),
+            ],
+            Some(&signer_pubkey),
+        ));
+        let transaction = TransactionUtil::new_unsigned_versioned_transaction(message);
+        let encoded_tx = TransactionUtil::encode_versioned_transaction(&transaction).unwrap();
+
+        let request = SignBundleRequest {
+            transactions: vec![encoded_tx],
+            signer_key: Some(signer_pubkey.to_string()),
+            sig_verify: true,
+            user_id: None,
+            sign_only_indices: None,
+        };
+
+        let err = sign_bundle(&rpc_client, request).await.unwrap_err().to_string();
+        assert!(err.contains("Fee 10000 exceeds maximum allowed 7000"), "Unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn test_sign_bundle_rejects_aggregate_outflow_above_limit() {
+        let mut validation = ValidationConfigBuilder::new()
+            .with_allowed_programs(vec!["11111111111111111111111111111111".to_string()])
+            .build();
+        validation.max_allowed_lamports = 1_000_000;
+        validation.price = PriceConfig { model: PriceModel::Free };
+        validation.fee_payer_policy.system.allow_transfer = true;
+        let _m = ConfigMockBuilder::new()
+            .with_bundle_enabled(true)
+            .with_usage_limit_enabled(false)
+            .with_validation(validation)
+            .build_and_setup();
+        let signer_pubkey = setup_or_get_test_signer();
+        let _ = setup_or_get_test_usage_limiter().await;
+
+        let rpc_client = Arc::new(
+            RpcMockBuilder::new()
+                .with_fee_estimate(5000)
+                .with_blockhash()
+                .with_simulation()
+                .build(),
+        );
+
+        let transactions: Vec<String> = (0..2)
+            .map(|_| {
+                let ix = transfer(&signer_pubkey, &Pubkey::new_unique(), 600_000);
+                let message = VersionedMessage::Legacy(Message::new(&[ix], Some(&signer_pubkey)));
+                let transaction = TransactionUtil::new_unsigned_versioned_transaction(message);
+                TransactionUtil::encode_versioned_transaction(&transaction).unwrap()
+            })
+            .collect();
+
+        let request = SignBundleRequest {
+            transactions,
+            signer_key: Some(signer_pubkey.to_string()),
+            sig_verify: true,
+            user_id: None,
+            sign_only_indices: None,
+        };
+
+        let err = sign_bundle(&rpc_client, request).await.unwrap_err().to_string();
+        assert!(err.contains("Total bundle transfer amount 1200000"), "Unexpected error: {err}");
+    }
+
+    #[tokio::test]
     async fn test_sign_bundle_single_transaction() {
         let mut validation = ValidationConfigBuilder::new()
             .with_allowed_programs(vec!["11111111111111111111111111111111".to_string()])
@@ -401,7 +499,7 @@ mod tests {
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(
-                r#"{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":123},"value":{"summary":"succeeded","transactionResults":[{"err":null,"logs":["Program 11111111111111111111111111111111 invoke [1]"]},{"err":null,"logs":["Program 11111111111111111111111111111111 invoke [1]"],"preExecutionAccounts":[{"lamports":2500000,"owner":"11111111111111111111111111111111","data":["","base64"],"executable":false,"rentEpoch":0}],"postExecutionAccounts":[{"lamports":1000000,"owner":"11111111111111111111111111111111","data":["","base64"],"executable":false,"rentEpoch":0}]},{"err":null,"logs":["Program 11111111111111111111111111111111 invoke [1]"]}]}}}"#,
+                r#"{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":123},"value":{"summary":"succeeded","transactionResults":[{"err":null,"logs":["Program 11111111111111111111111111111111 invoke [1]"],"preExecutionAccounts":[{"lamports":1000000000,"owner":"11111111111111111111111111111111","data":["","base64"],"executable":false,"rentEpoch":0}],"postExecutionAccounts":[{"lamports":1000000000,"owner":"11111111111111111111111111111111","data":["","base64"],"executable":false,"rentEpoch":0}]},{"err":null,"logs":["Program 11111111111111111111111111111111 invoke [1]"],"preExecutionAccounts":[{"lamports":2500000,"owner":"11111111111111111111111111111111","data":["","base64"],"executable":false,"rentEpoch":0}],"postExecutionAccounts":[{"lamports":1000000,"owner":"11111111111111111111111111111111","data":["","base64"],"executable":false,"rentEpoch":0}]},{"err":null,"logs":["Program 11111111111111111111111111111111 invoke [1]"],"preExecutionAccounts":[{"lamports":1000000000,"owner":"11111111111111111111111111111111","data":["","base64"],"executable":false,"rentEpoch":0}],"postExecutionAccounts":[{"lamports":1000000000,"owner":"11111111111111111111111111111111","data":["","base64"],"executable":false,"rentEpoch":0}]}]}}}"#,
             )
             .create();
 
@@ -518,5 +616,129 @@ mod tests {
         let err = result.unwrap_err().to_string();
         assert!(err.contains("Total transfer amount"), "Unexpected error: {err}");
         assert!(err.contains("exceeds maximum allowed"), "Unexpected error: {err}");
+    }
+
+    async fn process_strict_bundle_without_payment(tx_count: usize) -> BundleProcessor {
+        let mint = Pubkey::new_unique();
+        let mut config = ConfigMockBuilder::new().with_cache_enabled(false).build();
+        config.validation.price = PriceConfig {
+            model: PriceModel::Fixed { amount: 1000, token: mint.to_string(), strict: true },
+        };
+
+        let fee_payer = Pubkey::new_unique();
+        let encoded_txs: Vec<String> = (0..tx_count)
+            .map(|_| {
+                let ix = transfer(&Pubkey::new_unique(), &Pubkey::new_unique(), 1);
+                let message = VersionedMessage::Legacy(Message::new(&[ix], Some(&fee_payer)));
+                TransactionUtil::encode_versioned_transaction(
+                    &TransactionUtil::new_unsigned_versioned_transaction(message),
+                )
+                .unwrap()
+            })
+            .collect();
+
+        let mint_account =
+            crate::tests::account_mock::MintAccountMockBuilder::new().with_decimals(6).build();
+        let rpc_client = RpcMockBuilder::new()
+            .with_simulation()
+            .build_with_sequential_accounts(vec![&mint_account; tx_count]);
+
+        BundleProcessor::process_bundle(
+            &encoded_txs,
+            fee_payer,
+            &Pubkey::new_unique(),
+            &config,
+            &rpc_client,
+            false,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_process_bundle_waives_missing_payment_penalty_once_under_strict_fixed_price() {
+        let single = process_strict_bundle_without_payment(1).await;
+        let triple = process_strict_bundle_without_payment(3).await;
+
+        assert_eq!(
+            single.total_cost_lamports,
+            crate::constant::ESTIMATED_LAMPORTS_FOR_PAYMENT_INSTRUCTION
+        );
+        assert!(single.total_required_lamports > 0);
+        assert_eq!(
+            triple.total_cost_lamports,
+            3 * single.total_cost_lamports
+                - 2 * crate::constant::ESTIMATED_LAMPORTS_FOR_PAYMENT_INSTRUCTION
+        );
+        assert_eq!(triple.total_required_lamports, 3 * single.total_required_lamports);
+    }
+
+    #[tokio::test]
+    async fn test_sign_bundle_rejects_cost_above_strict_fixed_price() {
+        let mint = Pubkey::new_unique();
+        let mut config = ConfigMockBuilder::new()
+            .with_bundle_enabled(true)
+            .with_usage_limit_enabled(false)
+            .with_cache_enabled(false)
+            .build();
+        config.validation.price = PriceConfig {
+            model: PriceModel::Fixed { amount: 0, token: mint.to_string(), strict: true },
+        };
+        let _m = setup_config_mock(config);
+        let _ = setup_or_get_test_usage_limiter().await;
+
+        let signer_pubkey = setup_or_get_test_signer();
+        let rpc_client = Arc::new(
+            RpcMockBuilder::new()
+                .with_fee_estimate(5000)
+                .with_blockhash()
+                .with_simulation()
+                .with_mint_account(6)
+                .build(),
+        );
+
+        let ix = transfer(&Pubkey::new_unique(), &Pubkey::new_unique(), 1);
+        let message = VersionedMessage::Legacy(Message::new(&[ix], Some(&signer_pubkey)));
+        let transaction = TransactionUtil::new_unsigned_versioned_transaction(message);
+        let encoded = TransactionUtil::encode_versioned_transaction(&transaction).unwrap();
+
+        let request = SignBundleRequest {
+            transactions: vec![encoded],
+            signer_key: Some(signer_pubkey.to_string()),
+            sig_verify: true,
+            user_id: None,
+            sign_only_indices: None,
+        };
+
+        let err = sign_bundle(&rpc_client, request).await.unwrap_err().to_string();
+        assert!(err.contains("Strict pricing violation"), "Unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn test_sign_bundle_rejects_disallowed_transaction_version() {
+        let _m = ConfigMockBuilder::new()
+            .with_bundle_enabled(true)
+            .with_allowed_transaction_versions(vec![TransactionVersion::Number(0)])
+            .build_and_setup();
+        let _ = setup_or_get_test_signer();
+        let _ = setup_or_get_test_usage_limiter().await;
+
+        let rpc_client = Arc::new(RpcMockBuilder::new().with_simulation().build());
+
+        let request = SignBundleRequest {
+            transactions: vec![create_mock_encoded_transaction()],
+            signer_key: None,
+            sig_verify: false,
+            user_id: None,
+            sign_only_indices: None,
+        };
+
+        let result = sign_bundle(&rpc_client, request).await;
+
+        assert_eq!(
+            result.unwrap_err(),
+            KoraError::InvalidTransaction("Transaction version is not allowed".to_string())
+        );
     }
 }

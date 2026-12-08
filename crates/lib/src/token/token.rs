@@ -19,11 +19,7 @@ mod transfer_hook;
 #[cfg(test)]
 use {crate::tests::config_mock::mock_state::get_config, rust_decimal_macros::dec};
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum TokenType {
-    Spl,
-    Token2022,
-}
+pub struct TokenType;
 
 impl TokenType {
     pub fn get_token_program_from_owner(
@@ -35,13 +31,6 @@ impl TokenType {
             Ok(Box::new(Token2022Program::new()))
         } else {
             Err(KoraError::TokenOperationError(format!("Invalid token program owner: {owner}")))
-        }
-    }
-
-    pub fn get_token_program(&self) -> Box<dyn TokenInterface> {
-        match self {
-            TokenType::Spl => Box::new(TokenProgram::new()),
-            TokenType::Token2022 => Box::new(Token2022Program::new()),
         }
     }
 }
@@ -215,20 +204,6 @@ mod tests_token {
         if let Err(error) = result {
             assert!(matches!(error, KoraError::TokenOperationError(_)));
         }
-    }
-
-    #[test]
-    fn test_token_type_get_token_program_spl() {
-        let token_type = TokenType::Spl;
-        let result = token_type.get_token_program();
-        assert_eq!(result.program_id(), spl_token_interface::id());
-    }
-
-    #[test]
-    fn test_token_type_get_token_program_token2022() {
-        let token_type = TokenType::Token2022;
-        let result = token_type.get_token_program();
-        assert_eq!(result.program_id(), spl_token_2022_interface::id());
     }
 
     #[test]
@@ -567,6 +542,36 @@ mod tests_token {
     }
 
     #[tokio::test]
+    async fn test_calculate_spl_transfers_value_in_lamports_counts_fee_payer_as_multisig_signer() {
+        let _lock = ConfigMockBuilder::new().with_cache_enabled(false).build_and_setup();
+        let config = get_config().unwrap();
+
+        let fee_payer = Pubkey::new_unique();
+        let mint = Pubkey::from_str(USDC_DEVNET_MINT).unwrap();
+        let spl_transfers = vec![ParsedSPLInstructionData::SplTokenTransfer {
+            amount: 100_000_000,
+            owner: Pubkey::new_unique(),
+            multisig_signers: vec![fee_payer],
+            mint: Some(mint),
+            source_address: Pubkey::new_unique(),
+            destination_address: Pubkey::new_unique(),
+            is_2022: false,
+        }];
+        let rpc_client = RpcMockBuilder::new().with_mint_account(6).build();
+
+        let spl_outflow_value = TokenUtil::calculate_spl_transfers_value_in_lamports(
+            &spl_transfers,
+            &fee_payer,
+            &rpc_client,
+            &config,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(spl_outflow_value, 750_000_000);
+    }
+
+    #[tokio::test]
     async fn test_calculate_spl_transfers_value_in_lamports_token2022_outflow_remains_gross() {
         let _lock = ConfigMockBuilder::new().with_cache_enabled(false).build_and_setup();
         let config = get_config().unwrap();
@@ -769,6 +774,171 @@ mod tests_token {
         assert!(result.is_ok());
     }
 
+    async fn validate_fee_payer_transfer_against_blocked_transfer_fee_mint(
+        blocked_mint_extensions: Vec<String>,
+        fee_payer_is_owner: bool,
+        with_fee: bool,
+    ) -> Result<(), KoraError> {
+        validate_fee_payer_token_use_against_blocked_transfer_fee_mint(
+            blocked_mint_extensions,
+            fee_payer_is_owner,
+            false,
+            |source, mint, owner, multisig_signers| {
+                let program_id = spl_token_2022_interface::id();
+                let destination = Pubkey::new_unique();
+                if with_fee {
+                    spl_token_2022_interface::extension::transfer_fee::instruction::transfer_checked_with_fee(
+                        &program_id, source, mint, &destination, owner, multisig_signers, 1_000, 6,
+                        0,
+                    )
+                } else {
+                    spl_token_2022_interface::instruction::transfer_checked(
+                        &program_id, source, mint, &destination, owner, multisig_signers, 1_000, 6,
+                    )
+                }
+                .unwrap()
+            },
+        )
+        .await
+    }
+
+    async fn validate_fee_payer_token_use_against_blocked_transfer_fee_mint(
+        blocked_mint_extensions: Vec<String>,
+        fee_payer_is_owner: bool,
+        fee_payer_is_multisig_signer: bool,
+        build_instruction: impl Fn(&Pubkey, &Pubkey, &Pubkey, &[&Pubkey]) -> Instruction,
+    ) -> Result<(), KoraError> {
+        let _lock = ConfigMockBuilder::new()
+            .with_cache_enabled(false)
+            .with_blocked_token2022_mint_extensions(blocked_mint_extensions)
+            .build_and_setup();
+
+        let fee_payer = Pubkey::new_unique();
+        let owner = if fee_payer_is_owner { fee_payer } else { Pubkey::new_unique() };
+        let mint = Pubkey::new_unique();
+        let multisig_signers = if fee_payer_is_multisig_signer { vec![&fee_payer] } else { vec![] };
+        let instruction =
+            build_instruction(&Pubkey::new_unique(), &mint, &owner, &multisig_signers);
+        let message = VersionedMessage::Legacy(Message::new(&[instruction], Some(&fee_payer)));
+        let mut transaction_resolved =
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+
+        let mint_account = MintAccountMockBuilder::new()
+            .with_decimals(6)
+            .with_extension(ExtensionType::TransferFeeConfig)
+            .build_token2022();
+        let rpc_client = RpcMockBuilder::new().build_with_sequential_accounts(vec![&mint_account]);
+
+        let config = get_config().unwrap();
+        TokenUtil::validate_fee_payer_token2022_transfer_mints(
+            &config,
+            &mut transaction_resolved,
+            &rpc_client,
+            &fee_payer,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn test_fee_payer_token2022_transfer_rejects_blocked_mint_extension() {
+        for with_fee in [false, true] {
+            let result = validate_fee_payer_transfer_against_blocked_transfer_fee_mint(
+                vec!["transfer_fee_config".to_string()],
+                true,
+                with_fee,
+            )
+            .await;
+            assert!(
+                matches!(result, Err(KoraError::ValidationError(ref msg)) if msg.contains("Blocked mint extension")),
+                "with_fee={with_fee}: expected blocked mint rejection, got {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fee_payer_token2022_burn_and_approve_reject_blocked_mint_extension() {
+        let program_id = spl_token_2022_interface::id();
+        let burn =
+            |source: &Pubkey, mint: &Pubkey, owner: &Pubkey, multisig_signers: &[&Pubkey]| {
+                spl_token_2022_interface::instruction::burn_checked(
+                    &program_id,
+                    source,
+                    mint,
+                    owner,
+                    multisig_signers,
+                    1_000,
+                    6,
+                )
+                .unwrap()
+            };
+        let approve =
+            |source: &Pubkey, mint: &Pubkey, owner: &Pubkey, multisig_signers: &[&Pubkey]| {
+                spl_token_2022_interface::instruction::approve_checked(
+                    &program_id,
+                    source,
+                    mint,
+                    &Pubkey::new_unique(),
+                    owner,
+                    multisig_signers,
+                    1_000,
+                    6,
+                )
+                .unwrap()
+            };
+        let blocked = || vec!["transfer_fee_config".to_string()];
+
+        for (name, fee_payer_is_owner, fee_payer_is_multisig_signer, rejected) in [
+            ("fee payer owner", true, false, true),
+            ("foreign owner", false, false, false),
+            ("fee payer multisig signer", false, true, true),
+        ] {
+            let results = [
+                validate_fee_payer_token_use_against_blocked_transfer_fee_mint(
+                    blocked(),
+                    fee_payer_is_owner,
+                    fee_payer_is_multisig_signer,
+                    burn,
+                )
+                .await,
+                validate_fee_payer_token_use_against_blocked_transfer_fee_mint(
+                    blocked(),
+                    fee_payer_is_owner,
+                    fee_payer_is_multisig_signer,
+                    approve,
+                )
+                .await,
+            ];
+            for result in results {
+                assert_eq!(
+                    matches!(&result, Err(KoraError::ValidationError(msg)) if msg.contains("Blocked mint extension")),
+                    rejected,
+                    "{name}: {result:?}"
+                );
+                assert_eq!(result.is_ok(), !rejected, "{name}: {result:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fee_payer_token2022_transfer_allows_unblocked_or_foreign_owner() {
+        for with_fee in [false, true] {
+            assert!(validate_fee_payer_transfer_against_blocked_transfer_fee_mint(
+                vec![],
+                true,
+                with_fee
+            )
+            .await
+            .is_ok());
+            assert!(validate_fee_payer_transfer_against_blocked_transfer_fee_mint(
+                vec!["transfer_fee_config".to_string()],
+                false,
+                with_fee
+            )
+            .await
+            .is_ok());
+        }
+    }
+
     #[tokio::test]
     async fn test_validate_token2022_partial_for_ata_creation_allows_mutable_transfer_hook_authority(
     ) {
@@ -799,6 +969,40 @@ mod tests_token {
         .await;
 
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_validate_token2022_partial_for_ata_creation_rejects_blocked_permissioned_burn_mint(
+    ) {
+        let _lock = ConfigMockBuilder::new()
+            .with_cache_enabled(false)
+            .with_blocked_token2022_mint_extensions(vec!["permissioned_burn".to_string()])
+            .build_and_setup();
+
+        let source_address = Pubkey::new_unique();
+        let mint_address = Pubkey::new_unique();
+
+        let mint_account = MintAccountMockBuilder::new()
+            .with_decimals(6)
+            .with_extension(spl_token_2022_interface::extension::ExtensionType::PermissionedBurn)
+            .build_token2022();
+        let source_account =
+            TokenAccountMockBuilder::new().with_mint(&mint_address).build_token2022();
+
+        let rpc_client = RpcMockBuilder::new()
+            .build_with_sequential_accounts(vec![&mint_account, &source_account]);
+
+        let config = get_config().unwrap();
+        let result = TokenUtil::validate_token2022_partial_for_ata_creation(
+            &config,
+            &rpc_client,
+            &source_address,
+            &mint_address,
+        )
+        .await;
+
+        let error_msg = result.unwrap_err().to_string();
+        assert!(error_msg.contains("Blocked mint extension found on mint account"));
     }
 
     #[tokio::test]
@@ -887,6 +1091,7 @@ mod tests_token {
             &config,
             &mut transaction_resolved,
             &rpc_client,
+            &expected_destination_owner,
             &expected_destination_owner,
             None,
         )
@@ -1339,6 +1544,7 @@ mod tests_token {
             &mut transaction_resolved,
             &rpc_client,
             &expected_destination_owner,
+            &expected_destination_owner,
             None,
         )
         .await;
@@ -1347,5 +1553,442 @@ mod tests_token {
         let totals = result.unwrap();
         assert_eq!(totals.inflow, 3_000_000_000);
         assert_eq!(totals.outflow, 0);
+    }
+
+    #[tokio::test]
+    async fn test_calculate_payment_lamport_totals_rejects_permissioned_burn_from_payment_account()
+    {
+        let _lock = ConfigMockBuilder::new().with_cache_enabled(false).build_and_setup();
+
+        let kora_owner = Pubkey::new_unique();
+        let mint = Pubkey::from_str(USDC_DEVNET_MINT).unwrap();
+        let permissioned_burn = |source: &Pubkey| {
+            spl_token_2022_interface::extension::permissioned_burn::instruction::burn_checked(
+                &spl_token_2022_interface::id(),
+                source,
+                &mint,
+                &Pubkey::new_unique(),
+                &Pubkey::new_unique(),
+                &[],
+                1_000_000,
+                6,
+            )
+            .unwrap()
+        };
+
+        for (source_owner, rejected) in [(kora_owner, true), (Pubkey::new_unique(), false)] {
+            let source_address = Pubkey::new_unique();
+            let source_account = TokenAccountMockBuilder::new()
+                .with_mint(&mint)
+                .with_owner(&source_owner)
+                .build_token2022();
+            let message = VersionedMessage::Legacy(Message::new(
+                &[permissioned_burn(&source_address)],
+                Some(&kora_owner),
+            ));
+            let mut transaction_resolved =
+                TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+            let rpc_client =
+                RpcMockBuilder::new().build_with_sequential_accounts(vec![&source_account]);
+
+            let mut config = get_config().unwrap();
+            config.kora.cache.enabled = false;
+            let result = TokenUtil::calculate_payment_lamport_totals(
+                &config,
+                &mut transaction_resolved,
+                &rpc_client,
+                &kora_owner,
+                &kora_owner,
+                None,
+            )
+            .await;
+
+            assert_eq!(
+                matches!(&result, Err(KoraError::InvalidTransaction(message)) if message.contains("Permissioned burn")),
+                rejected,
+                "{result:?}"
+            );
+            assert_eq!(result.is_ok(), !rejected, "{result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_calculate_payment_lamport_totals_counts_burn_from_payment_account_as_outflow() {
+        let _lock = ConfigMockBuilder::new().with_cache_enabled(false).build_and_setup();
+
+        let expected_destination_owner = Pubkey::new_unique();
+        let source_address = Pubkey::new_unique();
+        let destination_address = Pubkey::new_unique();
+        let burner = Pubkey::new_unique();
+        let mint = Pubkey::from_str(USDC_DEVNET_MINT).unwrap();
+
+        let source_account = TokenAccountMockBuilder::new()
+            .with_mint(&mint)
+            .with_owner(&Pubkey::new_unique())
+            .build();
+        let destination_account = TokenAccountMockBuilder::new()
+            .with_mint(&mint)
+            .with_owner(&expected_destination_owner)
+            .build();
+        let mint_account = MintAccountMockBuilder::new().with_decimals(6).build();
+
+        let payment = spl_token_interface::instruction::transfer_checked(
+            &spl_token_interface::id(),
+            &source_address,
+            &mint,
+            &destination_address,
+            &Pubkey::new_unique(),
+            &[],
+            1_000_000,
+            6,
+        )
+        .unwrap();
+        let burn = spl_token_interface::instruction::burn_checked(
+            &spl_token_interface::id(),
+            &destination_address,
+            &mint,
+            &burner,
+            &[],
+            1_000_000,
+            6,
+        )
+        .unwrap();
+
+        let message = VersionedMessage::Legacy(Message::new(
+            &[payment, burn],
+            Some(&expected_destination_owner),
+        ));
+        let mut transaction_resolved =
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+
+        let rpc_client = RpcMockBuilder::new().build_with_sequential_accounts(vec![
+            &source_account,
+            &destination_account,
+            &destination_account,
+            &mint_account,
+        ]);
+
+        let mut mock_oracle = crate::oracle::MockPriceOracle::new();
+        mock_oracle.expect_get_prices().times(1).returning(|_, mint_addresses| {
+            let mut result = HashMap::new();
+            for mint in mint_addresses {
+                result.insert(
+                    mint.clone(),
+                    TokenPrice {
+                        price: Decimal::from(1),
+                        confidence: 1.0,
+                        source: PriceSource::Mock,
+                        block_id: None,
+                    },
+                );
+            }
+            Ok(result)
+        });
+
+        let shared_mock_oracle = Arc::new(mock_oracle);
+        TEST_ORACLE.with(|o| {
+            *o.borrow_mut() = Some(shared_mock_oracle.clone());
+        });
+
+        struct OracleGuard;
+        impl Drop for OracleGuard {
+            fn drop(&mut self) {
+                TEST_ORACLE.with(|o| {
+                    *o.borrow_mut() = None;
+                });
+            }
+        }
+        let _guard = OracleGuard;
+
+        let mut config = get_config().unwrap();
+        config.kora.cache.enabled = false;
+        let totals = TokenUtil::calculate_payment_lamport_totals(
+            &config,
+            &mut transaction_resolved,
+            &rpc_client,
+            &expected_destination_owner,
+            &expected_destination_owner,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(totals.inflow, 1_000_000_000);
+        assert_eq!(totals.outflow, totals.inflow);
+    }
+
+    #[tokio::test]
+    async fn test_calculate_payment_lamport_totals_rejects_unchecked_transfer_mint_mismatch() {
+        let _lock = ConfigMockBuilder::new().with_cache_enabled(false).build_and_setup();
+
+        let expected_destination_owner = Pubkey::new_unique();
+        let source_address = Pubkey::new_unique();
+        let destination_address = Pubkey::new_unique();
+        let allowed_mint = Pubkey::from_str(USDC_DEVNET_MINT).unwrap();
+        let worthless_mint = Pubkey::new_unique();
+
+        let source_account = TokenAccountMockBuilder::new()
+            .with_mint(&allowed_mint)
+            .with_owner(&Pubkey::new_unique())
+            .build();
+        let destination_account = TokenAccountMockBuilder::new()
+            .with_mint(&worthless_mint)
+            .with_owner(&expected_destination_owner)
+            .build();
+
+        let payment = spl_token_interface::instruction::transfer(
+            &spl_token_interface::id(),
+            &source_address,
+            &destination_address,
+            &Pubkey::new_unique(),
+            &[],
+            1_000_000,
+        )
+        .unwrap();
+
+        let message =
+            VersionedMessage::Legacy(Message::new(&[payment], Some(&expected_destination_owner)));
+        let mut transaction_resolved =
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+
+        let rpc_client = RpcMockBuilder::new()
+            .build_with_sequential_accounts(vec![&source_account, &destination_account]);
+
+        let mut config = get_config().unwrap();
+        config.kora.cache.enabled = false;
+        let err = TokenUtil::calculate_payment_lamport_totals(
+            &config,
+            &mut transaction_resolved,
+            &rpc_client,
+            &expected_destination_owner,
+            &expected_destination_owner,
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(err.to_string().contains("does not match destination mint"), "{err}");
+    }
+
+    #[derive(Clone, Copy)]
+    enum FeePayerCan {
+        Nothing,
+        Close,
+        SetAuthority,
+    }
+
+    async fn payment_counted(
+        payment_address: Pubkey,
+        fee_payer: Pubkey,
+        destination_address: Pubkey,
+        close_authority: Option<Pubkey>,
+        is_2022: bool,
+        fee_payer_can: FeePayerCan,
+    ) -> bool {
+        let mint = Pubkey::from_str(USDC_DEVNET_MINT).unwrap();
+        let source_address = Pubkey::new_unique();
+        let source_account =
+            TokenAccountMockBuilder::new().with_mint(&mint).with_owner(&Pubkey::new_unique());
+        let destination_account = TokenAccountMockBuilder::new()
+            .with_mint(&mint)
+            .with_owner(&payment_address)
+            .with_close_authority(close_authority);
+        let (source_account, destination_account) = if is_2022 {
+            (source_account.build_token2022(), destination_account.build_token2022())
+        } else {
+            (source_account.build(), destination_account.build())
+        };
+
+        let authority = Pubkey::new_unique();
+        #[allow(deprecated)]
+        let payment = if is_2022 {
+            spl_token_2022_interface::instruction::transfer(
+                &spl_token_2022_interface::id(),
+                &source_address,
+                &destination_address,
+                &authority,
+                &[],
+                1_000_000,
+            )
+        } else {
+            spl_token_interface::instruction::transfer(
+                &spl_token_interface::id(),
+                &source_address,
+                &destination_address,
+                &authority,
+                &[],
+                1_000_000,
+            )
+        }
+        .unwrap();
+        let message = VersionedMessage::Legacy(Message::new(&[payment], Some(&fee_payer)));
+        let mut transaction_resolved =
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+        let rpc_client = RpcMockBuilder::new()
+            .build_with_sequential_accounts(vec![&source_account, &destination_account]);
+
+        let mut config = get_config().unwrap();
+        config.kora.cache.enabled = false;
+        let policy = &mut config.validation.fee_payer_policy;
+        let (allow_close_account, allow_set_authority) = if is_2022 {
+            (&mut policy.token_2022.allow_close_account, &mut policy.token_2022.allow_set_authority)
+        } else {
+            (&mut policy.spl_token.allow_close_account, &mut policy.spl_token.allow_set_authority)
+        };
+        match fee_payer_can {
+            FeePayerCan::Nothing => {}
+            FeePayerCan::Close => *allow_close_account = true,
+            FeePayerCan::SetAuthority => *allow_set_authority = true,
+        }
+        TokenUtil::find_kora_token_transfers(
+            &config,
+            &mut transaction_resolved,
+            &rpc_client,
+            &payment_address,
+            &fee_payer,
+            None,
+        )
+        .await
+        .unwrap()
+        .iter()
+        .any(|transfer| transfer.is_inflow)
+    }
+
+    async fn cpi_payment_counted(caller_allowed: bool) -> bool {
+        let payment_address = Pubkey::new_unique();
+        let fee_payer = Pubkey::new_unique();
+        let caller = Pubkey::new_unique();
+        let mint = Pubkey::from_str(USDC_DEVNET_MINT).unwrap();
+        let source_address = Pubkey::new_unique();
+        let destination_address = Pubkey::new_unique();
+        let source_account = TokenAccountMockBuilder::new()
+            .with_mint(&mint)
+            .with_owner(&Pubkey::new_unique())
+            .build();
+        let destination_account =
+            TokenAccountMockBuilder::new().with_mint(&mint).with_owner(&payment_address).build();
+
+        let call = Instruction::new_with_bytes(caller, &[], vec![]);
+        let message = VersionedMessage::Legacy(Message::new(&[call], Some(&fee_payer)));
+        let mut transaction_resolved =
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+        #[allow(deprecated)]
+        let payment = spl_token_interface::instruction::transfer(
+            &spl_token_interface::id(),
+            &source_address,
+            &destination_address,
+            &Pubkey::new_unique(),
+            &[],
+            1_000_000,
+        )
+        .unwrap();
+        transaction_resolved.push_inner_instruction(0, Some(0), payment).unwrap();
+
+        let rpc_client = RpcMockBuilder::new()
+            .build_with_sequential_accounts(vec![&source_account, &destination_account]);
+        let mut config = get_config().unwrap();
+        config.kora.cache.enabled = false;
+        if caller_allowed {
+            let crate::config::ProgramsConfig::Allowlist(programs) =
+                &mut config.validation.allowed_programs
+            else {
+                panic!("mock config uses an allowlist");
+            };
+            programs.push(caller.to_string());
+        }
+
+        TokenUtil::find_kora_token_transfers(
+            &config,
+            &mut transaction_resolved,
+            &rpc_client,
+            &payment_address,
+            &fee_payer,
+            None,
+        )
+        .await
+        .unwrap()
+        .iter()
+        .any(|transfer| transfer.is_inflow)
+    }
+
+    #[tokio::test]
+    async fn test_cpi_payment_counts_only_inside_allowed_programs() {
+        let _lock = ConfigMockBuilder::new().with_cache_enabled(false).build_and_setup();
+
+        assert!(cpi_payment_counted(true).await);
+        assert!(!cpi_payment_counted(false).await);
+    }
+
+    #[tokio::test]
+    async fn test_payment_destination_closable_only_by_separate_payment_address_counts() {
+        let _lock = ConfigMockBuilder::new().with_cache_enabled(false).build_and_setup();
+        let payment_address = Pubkey::new_unique();
+        let fee_payer = Pubkey::new_unique();
+
+        for (close_authority, counted) in [
+            (None, true),
+            (Some(payment_address), true),
+            (Some(fee_payer), false),
+            (Some(Pubkey::new_unique()), false),
+        ] {
+            assert_eq!(
+                payment_counted(
+                    payment_address,
+                    fee_payer,
+                    Pubkey::new_unique(),
+                    close_authority,
+                    false,
+                    FeePayerCan::Nothing,
+                )
+                .await,
+                counted,
+                "close authority {close_authority:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_payment_destination_owned_by_fee_payer_must_be_ata_when_fee_payer_can_close() {
+        let _lock = ConfigMockBuilder::new().with_cache_enabled(false).build_and_setup();
+        let fee_payer = Pubkey::new_unique();
+        let mint = Pubkey::from_str(USDC_DEVNET_MINT).unwrap();
+        let ata = get_associated_token_address_with_program_id(
+            &fee_payer,
+            &mint,
+            &spl_token_interface::id(),
+        );
+        let ata_2022 = get_associated_token_address_with_program_id(
+            &fee_payer,
+            &mint,
+            &spl_token_2022_interface::id(),
+        );
+        let non_ata = Pubkey::new_unique();
+
+        for (destination, close_authority, is_2022, fee_payer_can, counted) in [
+            (non_ata, None, false, FeePayerCan::Nothing, true),
+            (non_ata, None, false, FeePayerCan::Close, false),
+            (non_ata, None, false, FeePayerCan::SetAuthority, false),
+            (ata, None, false, FeePayerCan::Close, true),
+            (ata, None, false, FeePayerCan::SetAuthority, true),
+            (non_ata, None, true, FeePayerCan::Close, false),
+            (ata_2022, None, true, FeePayerCan::Close, true),
+            (non_ata, Some(fee_payer), false, FeePayerCan::Nothing, false),
+            (ata, Some(fee_payer), false, FeePayerCan::Nothing, false),
+        ] {
+            assert_eq!(
+                payment_counted(
+                    fee_payer,
+                    fee_payer,
+                    destination,
+                    close_authority,
+                    is_2022,
+                    fee_payer_can
+                )
+                .await,
+                counted,
+                "ata {}, close authority {close_authority:?}, token-2022 {is_2022}",
+                destination == ata || destination == ata_2022
+            );
+        }
     }
 }

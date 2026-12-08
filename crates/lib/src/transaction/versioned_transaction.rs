@@ -9,15 +9,12 @@ use solana_keychain::{Signer, SolanaSigner};
 use solana_message::{
     compiled_instruction::CompiledInstruction, v0::MessageAddressTableLookup, VersionedMessage,
 };
-use solana_sdk::{
-    instruction::Instruction, pubkey::Pubkey, signature::Signature,
-    transaction::VersionedTransaction,
-};
+use solana_sdk::{instruction::Instruction, pubkey::Pubkey, transaction::VersionedTransaction};
 use std::{
     collections::{HashMap, HashSet},
     ops::Deref,
+    sync::OnceLock,
 };
-use utoipa::ToSchema;
 
 use solana_transaction_status_client_types::UiTransactionEncoding;
 
@@ -37,6 +34,7 @@ use crate::{
         ParsedSPLInstructionType, ParsedSystemInstructionData, ParsedSystemInstructionType,
         Token2022SecurityInstruction, Token2022SecurityParser, TransactionUtil,
     },
+    usage_limit::UsageTracker,
     validator::transaction_validator::TransactionValidator,
     CacheUtil,
 };
@@ -46,6 +44,51 @@ use super::retry_util::{set_signature_at, sign_with_signer_pool};
 
 type AltCache<'a> = Option<&'a mut HashMap<Pubkey, Vec<Pubkey>>>;
 
+fn get_or_try_init<T>(
+    cell: &OnceLock<T>,
+    init: impl FnOnce() -> Result<T, KoraError>,
+) -> Result<&T, KoraError> {
+    if let Some(value) = cell.get() {
+        return Ok(value);
+    }
+    let value = init()?;
+    Ok(cell.get_or_init(|| value))
+}
+
+/// Where an entry of `VersionedTransactionResolved::all_instructions` comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstructionOrigin {
+    /// Listed in the message itself.
+    TopLevel,
+    /// A CPI under top-level `parent_index`, made by `caller_index` (`None` if unknown).
+    Inner { parent_index: usize, caller_index: Option<usize> },
+}
+
+/// The open calls of one top-level instruction, as `(stack height, all_instructions index)`.
+struct CallStack(Vec<(u32, usize)>);
+
+impl CallStack {
+    fn new(top_level_index: usize) -> Self {
+        Self(vec![(1, top_level_index)])
+    }
+
+    /// Records the next inner instruction and returns its direct caller, if known.
+    fn enter(&mut self, stack_height: Option<u32>, index: usize) -> Option<usize> {
+        // Heights are unreliable from here, so later instructions get no caller.
+        let Some(height) = stack_height.filter(|height| *height >= 2) else {
+            self.0.clear();
+            return None;
+        };
+        while self.0.last().is_some_and(|(open, _)| *open >= height) {
+            self.0.pop();
+        }
+        let caller =
+            self.0.last().filter(|(open, _)| *open == height - 1).map(|(_, caller)| *caller);
+        self.0.push((height, index));
+        caller
+    }
+}
+
 /// A fully resolved transaction with lookup tables and inner instructions resolved
 pub struct VersionedTransactionResolved {
     pub transaction: VersionedTransaction,
@@ -54,33 +97,38 @@ pub struct VersionedTransactionResolved {
     pub all_account_keys: Vec<Pubkey>,
 
     // Includes all instructions, including inner instructions
-    pub all_instructions: Vec<Instruction>,
+    all_instructions: Vec<Instruction>,
 
-    // Parsed instructions by type (None if not parsed yet)
+    // One entry per `all_instructions` entry; only `new` and `push_inner_instruction` write either
+    instruction_origins: Vec<InstructionOrigin>,
+
+    // Parsed instructions by type
     parsed_system_instructions:
-        Option<HashMap<ParsedSystemInstructionType, Vec<ParsedSystemInstructionData>>>,
+        OnceLock<HashMap<ParsedSystemInstructionType, Vec<ParsedSystemInstructionData>>>,
 
-    // Parsed SPL instructions by type (None if not parsed yet)
+    // Parsed SPL instructions by type
     parsed_spl_instructions:
-        Option<HashMap<ParsedSPLInstructionType, Vec<ParsedSPLInstructionData>>>,
+        OnceLock<HashMap<ParsedSPLInstructionType, Vec<ParsedSPLInstructionData>>>,
 
-    // Parsed ALT instructions by type (None if not parsed yet)
+    // Parsed ALT instructions by type
     parsed_alt_instructions:
-        Option<HashMap<ParsedALTInstructionType, Vec<ParsedALTInstructionData>>>,
+        OnceLock<HashMap<ParsedALTInstructionType, Vec<ParsedALTInstructionData>>>,
 
-    // Parsed Loader-v4 instructions by type (None if not parsed yet)
+    // Parsed Loader-v4 instructions by type
     parsed_loader_v4_instructions:
-        Option<HashMap<ParsedLoaderV4InstructionType, Vec<ParsedLoaderV4InstructionData>>>,
+        OnceLock<HashMap<ParsedLoaderV4InstructionType, Vec<ParsedLoaderV4InstructionData>>>,
 
-    // Parsed BPF Loader Upgradeable (loader-v3) instructions by type (None if not parsed yet)
-    parsed_bpf_loader_upgradeable_instructions: Option<
+    // Parsed BPF Loader Upgradeable (loader-v3) instructions by type
+    parsed_bpf_loader_upgradeable_instructions: OnceLock<
         HashMap<
             ParsedBpfLoaderUpgradeableInstructionType,
             Vec<ParsedBpfLoaderUpgradeableInstructionData>,
         >,
     >,
 
-    parsed_token2022_security_instructions: Option<Vec<Token2022SecurityInstruction>>,
+    parsed_token2022_security_instructions: OnceLock<Vec<Token2022SecurityInstruction>>,
+
+    fee_payer_outflow: Option<(Pubkey, (i128, u64))>,
 }
 
 impl Deref for VersionedTransactionResolved {
@@ -95,7 +143,7 @@ impl Deref for VersionedTransactionResolved {
 /// responding, ordered by increasing assurance: `Signed` < `Sent` < `Confirmed`.
 ///
 /// All modes share the immediate sign-and-send validation flow (`will_send = true`)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RespondAfter {
     /// Wait for on-chain confirmation at `confirmed` commitment (default).
@@ -123,6 +171,7 @@ pub trait VersionedTransactionOps {
         signer: &std::sync::Arc<Signer>,
         rpc_client: &RpcClient,
         will_send: bool,
+        user_id: Option<&str>,
     ) -> Result<(VersionedTransaction, String, bool), KoraError>;
     async fn sign_and_send_transaction(
         &mut self,
@@ -130,10 +179,28 @@ pub trait VersionedTransactionOps {
         signer: &std::sync::Arc<Signer>,
         rpc_client: &std::sync::Arc<RpcClient>,
         respond_after: RespondAfter,
+        user_id: Option<&str>,
     ) -> Result<(String, String), KoraError>;
 }
 
 impl VersionedTransactionResolved {
+    pub(crate) fn require_verified_signatures_except(
+        &self,
+        fee_payer: &Pubkey,
+    ) -> Result<(), KoraError> {
+        let verified_signers = self.verified_signers();
+        if self
+            .signer_pubkeys()
+            .iter()
+            .any(|key| key != fee_payer && !verified_signers.contains(key))
+        {
+            return Err(KoraError::InvalidTransaction(
+                "Transaction is missing or has invalid required signatures".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn from_transaction(
         transaction: &VersionedTransaction,
         config: &Config,
@@ -168,8 +235,7 @@ impl VersionedTransactionResolved {
             IxUtils::uncompile_instructions(transaction.message.instructions(), &all_account_keys)?;
 
         let mut resolved = Self::new(transaction.clone(), all_account_keys, outer_instructions);
-        let inner_instructions = resolved.fetch_inner_instructions(rpc_client, sig_verify).await?;
-        resolved.all_instructions.extend(inner_instructions);
+        resolved.fetch_inner_instructions(rpc_client, sig_verify).await?;
 
         Ok(resolved)
     }
@@ -184,7 +250,7 @@ impl VersionedTransactionResolved {
         Ok(Self::new(transaction.clone(), all_account_keys, all_instructions))
     }
 
-    fn new(
+    pub(crate) fn new(
         transaction: VersionedTransaction,
         all_account_keys: Vec<Pubkey>,
         all_instructions: Vec<Instruction>,
@@ -192,21 +258,63 @@ impl VersionedTransactionResolved {
         Self {
             transaction,
             all_account_keys,
+            instruction_origins: vec![InstructionOrigin::TopLevel; all_instructions.len()],
             all_instructions,
-            parsed_system_instructions: None,
-            parsed_spl_instructions: None,
-            parsed_alt_instructions: None,
-            parsed_loader_v4_instructions: None,
-            parsed_bpf_loader_upgradeable_instructions: None,
-            parsed_token2022_security_instructions: None,
+            parsed_system_instructions: OnceLock::new(),
+            parsed_spl_instructions: OnceLock::new(),
+            parsed_alt_instructions: OnceLock::new(),
+            parsed_loader_v4_instructions: OnceLock::new(),
+            parsed_bpf_loader_upgradeable_instructions: OnceLock::new(),
+            parsed_token2022_security_instructions: OnceLock::new(),
+            fee_payer_outflow: None,
         }
     }
 
+    pub(crate) fn cached_fee_payer_outflow(&self, fee_payer: &Pubkey) -> Option<(i128, u64)> {
+        self.fee_payer_outflow
+            .filter(|(cached_fee_payer, _)| cached_fee_payer == fee_payer)
+            .map(|(_, outflow)| outflow)
+    }
+
+    pub(crate) fn cache_fee_payer_outflow(&mut self, fee_payer: Pubkey, outflow: (i128, u64)) {
+        self.fee_payer_outflow = Some((fee_payer, outflow));
+    }
+
+    /// Returns the top-level instructions followed by the CPIs simulation surfaced.
+    pub fn all_instructions(&self) -> &[Instruction] {
+        &self.all_instructions
+    }
+
+    /// Returns each entry of `all_instructions` with its origin.
+    pub(crate) fn instructions_with_origins(
+        &self,
+    ) -> impl Iterator<Item = (&Instruction, &InstructionOrigin)> {
+        self.all_instructions.iter().zip(&self.instruction_origins)
+    }
+
+    /// Appends a CPI surfaced by simulation under the top-level instruction at `parent_index`.
+    pub fn push_inner_instruction(
+        &mut self,
+        parent_index: usize,
+        caller_index: Option<usize>,
+        instruction: Instruction,
+    ) -> Result<(), KoraError> {
+        if self.instruction_origins.get(parent_index) != Some(&InstructionOrigin::TopLevel) {
+            return Err(KoraError::InvalidTransaction(format!(
+                "Inner instruction refers to top-level instruction {parent_index}, which does not exist"
+            )));
+        }
+        self.all_instructions.push(instruction);
+        self.instruction_origins.push(InstructionOrigin::Inner { parent_index, caller_index });
+        Ok(())
+    }
+
+    /// Simulates the transaction and appends every CPI it surfaces to `all_instructions`.
     async fn fetch_inner_instructions(
         &mut self,
         rpc_client: &RpcClient,
         sig_verify: bool,
-    ) -> Result<Vec<Instruction>, KoraError> {
+    ) -> Result<(), KoraError> {
         let simulation_result = rpc_client
             .simulate_transaction_with_config(
                 &self.transaction,
@@ -234,81 +342,80 @@ impl VersionedTransactionResolved {
             )));
         }
 
-        if let Some(inner_instructions) = simulation_result.value.inner_instructions {
-            let mut compiled_inner_instructions: Vec<CompiledInstruction> = vec![];
-            // Clone so we can extend with CPI-only PDA accounts discovered
-            // during inner instruction reconstruction.
-            let mut extended_account_keys = self.all_account_keys.clone();
-            let mut account_keys_hashmap =
-                IxUtils::build_account_keys_hashmap(&extended_account_keys);
+        let Some(inner_instructions) = simulation_result.value.inner_instructions else {
+            return Ok(());
+        };
 
-            for ix in &inner_instructions {
-                for inner_ix in &ix.instructions {
-                    let compiled = IxUtils::reconstruct_instruction_from_ui_with_account_key_cache(
-                        inner_ix,
-                        &mut extended_account_keys,
-                        &mut account_keys_hashmap,
-                    )?;
-                    compiled_inner_instructions.push(compiled);
-                }
+        let mut compiled_inner_instructions: Vec<CompiledInstruction> = vec![];
+        let mut inner_origins: Vec<(usize, Option<usize>)> = vec![];
+        // Clone so we can extend with CPI-only PDA accounts discovered
+        // during inner instruction reconstruction.
+        let mut extended_account_keys = self.all_account_keys.clone();
+        let mut account_keys_hashmap = IxUtils::build_account_keys_hashmap(&extended_account_keys);
+        let first_inner_index = self.all_instructions.len();
+
+        for ix in &inner_instructions {
+            let parent_index = ix.index as usize;
+            let mut call_stack = CallStack::new(parent_index);
+            for inner_ix in &ix.instructions {
+                let compiled = IxUtils::reconstruct_instruction_from_ui_with_account_key_cache(
+                    inner_ix,
+                    &mut extended_account_keys,
+                    &mut account_keys_hashmap,
+                )?;
+                let index = first_inner_index + compiled_inner_instructions.len();
+                let caller_index = call_stack.enter(IxUtils::stack_height(inner_ix), index);
+                compiled_inner_instructions.push(compiled);
+                inner_origins.push((parent_index, caller_index));
             }
-
-            self.all_account_keys = extended_account_keys;
-            return IxUtils::uncompile_instructions(
-                &compiled_inner_instructions,
-                &self.all_account_keys,
-            );
         }
 
-        Ok(vec![])
+        self.all_account_keys = extended_account_keys;
+        let instructions =
+            IxUtils::uncompile_instructions(&compiled_inner_instructions, &self.all_account_keys)?;
+        for ((parent_index, caller_index), instruction) in
+            inner_origins.into_iter().zip(instructions)
+        {
+            self.push_inner_instruction(parent_index, caller_index, instruction)?;
+        }
+
+        Ok(())
     }
 
     pub fn get_or_parse_system_instructions(
-        &mut self,
+        &self,
     ) -> Result<&HashMap<ParsedSystemInstructionType, Vec<ParsedSystemInstructionData>>, KoraError>
     {
-        let parsed = match self.parsed_system_instructions.take() {
-            Some(parsed) => parsed,
-            None => IxUtils::parse_system_instructions(self)?,
-        };
-        Ok(self.parsed_system_instructions.insert(parsed))
+        get_or_try_init(&self.parsed_system_instructions, || {
+            IxUtils::parse_system_instructions(self)
+        })
     }
 
     pub fn get_or_parse_spl_instructions(
-        &mut self,
+        &self,
     ) -> Result<&HashMap<ParsedSPLInstructionType, Vec<ParsedSPLInstructionData>>, KoraError> {
-        let parsed = match self.parsed_spl_instructions.take() {
-            Some(parsed) => parsed,
-            None => IxUtils::parse_token_instructions(self)?,
-        };
-        Ok(self.parsed_spl_instructions.insert(parsed))
+        get_or_try_init(&self.parsed_spl_instructions, || IxUtils::parse_token_instructions(self))
     }
 
     pub fn get_or_parse_alt_instructions(
-        &mut self,
+        &self,
     ) -> Result<&HashMap<ParsedALTInstructionType, Vec<ParsedALTInstructionData>>, KoraError> {
-        let parsed = match self.parsed_alt_instructions.take() {
-            Some(parsed) => parsed,
-            None => IxUtils::parse_alt_instructions(self)?,
-        };
-        Ok(self.parsed_alt_instructions.insert(parsed))
+        get_or_try_init(&self.parsed_alt_instructions, || IxUtils::parse_alt_instructions(self))
     }
 
     pub fn get_or_parse_loader_v4_instructions(
-        &mut self,
+        &self,
     ) -> Result<
         &HashMap<ParsedLoaderV4InstructionType, Vec<ParsedLoaderV4InstructionData>>,
         KoraError,
     > {
-        let parsed = match self.parsed_loader_v4_instructions.take() {
-            Some(parsed) => parsed,
-            None => IxUtils::parse_loader_v4_instructions(self)?,
-        };
-        Ok(self.parsed_loader_v4_instructions.insert(parsed))
+        get_or_try_init(&self.parsed_loader_v4_instructions, || {
+            IxUtils::parse_loader_v4_instructions(self)
+        })
     }
 
     pub fn get_or_parse_bpf_loader_upgradeable_instructions(
-        &mut self,
+        &self,
     ) -> Result<
         &HashMap<
             ParsedBpfLoaderUpgradeableInstructionType,
@@ -316,21 +423,17 @@ impl VersionedTransactionResolved {
         >,
         KoraError,
     > {
-        let parsed = match self.parsed_bpf_loader_upgradeable_instructions.take() {
-            Some(parsed) => parsed,
-            None => IxUtils::parse_bpf_loader_upgradeable_instructions(self)?,
-        };
-        Ok(self.parsed_bpf_loader_upgradeable_instructions.insert(parsed))
+        get_or_try_init(&self.parsed_bpf_loader_upgradeable_instructions, || {
+            IxUtils::parse_bpf_loader_upgradeable_instructions(self)
+        })
     }
 
     pub fn get_or_parse_token2022_security_instructions(
-        &mut self,
+        &self,
     ) -> Result<&Vec<Token2022SecurityInstruction>, KoraError> {
-        let parsed = match self.parsed_token2022_security_instructions.take() {
-            Some(parsed) => parsed,
-            None => Token2022SecurityParser::parse(&self.all_instructions)?,
-        };
-        Ok(self.parsed_token2022_security_instructions.insert(parsed))
+        get_or_try_init(&self.parsed_token2022_security_instructions, || {
+            Token2022SecurityParser::parse(&self.all_instructions)
+        })
     }
 }
 
@@ -373,11 +476,16 @@ impl VersionedTransactionOps for VersionedTransactionResolved {
         selected_signer: &std::sync::Arc<Signer>,
         rpc_client: &RpcClient,
         will_send: bool,
+        user_id: Option<&str>,
     ) -> Result<(VersionedTransaction, String, bool), KoraError> {
         let fee_payer = selected_signer.pubkey();
         let validator = TransactionValidator::new(config, fee_payer)?;
 
         validator.validate_transaction(config, self, rpc_client).await?;
+
+        if will_send {
+            self.require_verified_signatures_except(&fee_payer)?;
+        }
 
         let plugin_context = if will_send {
             PluginExecutionContext::SignAndSendTransaction
@@ -398,6 +506,7 @@ impl VersionedTransactionOps for VersionedTransactionResolved {
             self,
             transfer_hook_validation_flow,
         )?;
+        let appends_lighthouse_assertion = config.kora.lighthouse.enabled && !will_send;
         let fee_calculation = FeeConfigUtil::estimate_kora_fee(
             self,
             &fee_payer,
@@ -406,6 +515,7 @@ impl VersionedTransactionOps for VersionedTransactionResolved {
             config,
             transfer_hook_validation_flow,
             None,
+            appends_lighthouse_assertion,
         )
         .await?;
 
@@ -425,6 +535,7 @@ impl VersionedTransactionOps for VersionedTransactionResolved {
                 required_lamports,
                 rpc_client,
                 &payment_destination,
+                &fee_payer,
             )
             .await?;
         }
@@ -438,18 +549,35 @@ impl VersionedTransactionOps for VersionedTransactionResolved {
             transaction.message.set_recent_blockhash(blockhash.0);
         }
 
-        let estimated_fee = TransactionFeeUtil::get_estimate_fee_resolved(rpc_client, self).await?;
+        let estimated_fee = TransactionFeeUtil::get_estimate_fee_resolved(rpc_client, self)
+            .await?
+            .checked_add(TransactionFeeUtil::get_lighthouse_assertion_fee(
+                self,
+                &fee_payer,
+                appends_lighthouse_assertion,
+            )?)
+            .ok_or_else(|| KoraError::ValidationError("Estimated fee overflow".to_string()))?;
         validator.validate_lamport_fee(estimated_fee)?;
 
+        let permitted_lamport_outflow = if appends_lighthouse_assertion {
+            FeeConfigUtil::calculate_fee_payer_lamport_outflow(&fee_payer, self, rpc_client, config)
+                .await?
+        } else {
+            0
+        };
         let lighthouse_assertion_added = LighthouseUtil::add_fee_payer_assertion(
             &mut transaction,
             rpc_client,
             &fee_payer,
             estimated_fee,
+            permitted_lamport_outflow,
             &config.kora.lighthouse,
             will_send,
         )
         .await?;
+
+        UsageTracker::check_transaction_usage_limit(config, self, user_id, &fee_payer, rpc_client)
+            .await?;
 
         let signature = sign_with_signer_pool(
             config,
@@ -475,31 +603,17 @@ impl VersionedTransactionOps for VersionedTransactionResolved {
         signer: &std::sync::Arc<Signer>,
         rpc_client: &std::sync::Arc<RpcClient>,
         respond_after: RespondAfter,
+        user_id: Option<&str>,
     ) -> Result<(String, String), KoraError> {
         // Payment validation is handled in sign_transaction
         let (transaction, encoded, _lighthouse_assertion_added) =
-            self.sign_transaction(config, signer, rpc_client, true).await?;
+            self.sign_transaction(config, signer, rpc_client, true, user_id).await?;
 
         // Validation already simulated the transaction, so the fast modes skip
         // preflight: a second simulation only delays landing and can fail
         // transiently even though the transaction is valid.
-        //
-        // That simulation ran before Kora signed and used the caller's sig_verify
-        // (default false), so it does not cover signature validity — only the
-        // explicit guard below does.
         let skip_preflight_config =
             RpcSendTransactionConfig { skip_preflight: true, ..Default::default() };
-
-        // Skipping preflight also skips the RPC node's signature verification, so a
-        // transaction with an unfilled co-signer slot (possible when validation ran
-        // with sig_verify off) would be accepted by the RPC but dropped silently by
-        // validators. Reject it here so the caller gets an error instead of a
-        // signature for a transaction that can never land.
-        if transaction.signatures.iter().any(|s| *s == Signature::default()) {
-            return Err(KoraError::InvalidTransaction(
-                "Transaction is missing required signatures".to_string(),
-            ));
-        }
 
         match respond_after {
             RespondAfter::Confirmed => {
@@ -839,6 +953,42 @@ mod tests {
     }
 
     #[test]
+    fn test_require_verified_signatures_rejects_forged_or_missing_co_signer() {
+        let fee_payer = Keypair::new();
+        let co_signer = Keypair::new();
+        let instruction = Instruction::new_with_bytes(
+            Pubkey::new_unique(),
+            &[1, 2, 3],
+            vec![AccountMeta::new_readonly(co_signer.pubkey(), true)],
+        );
+        let message =
+            VersionedMessage::Legacy(Message::new(&[instruction], Some(&fee_payer.pubkey())));
+        let resolve = |co_signature: solana_sdk::signature::Signature| {
+            let mut transaction =
+                TransactionUtil::new_unsigned_versioned_transaction(message.clone());
+            transaction.signatures[1] = co_signature;
+            VersionedTransactionResolved::from_kora_built_transaction(&transaction).unwrap()
+        };
+
+        let unsigned = TransactionUtil::new_unsigned_versioned_transaction(message.clone());
+        let valid = resolve(co_signer.sign_message(&unsigned.message.serialize()));
+        assert!(valid.require_verified_signatures_except(&fee_payer.pubkey()).is_ok());
+
+        for co_signature in [
+            solana_sdk::signature::Signature::from([0xA5; 64]),
+            solana_sdk::signature::Signature::default(),
+        ] {
+            let err = resolve(co_signature)
+                .require_verified_signatures_except(&fee_payer.pubkey())
+                .expect_err("unverifiable co-signer slot must be rejected");
+            assert!(
+                err.to_string().contains("missing or has invalid required signatures"),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn test_verified_signers_excludes_unsigned_signer_slots() {
         let fee_payer = Keypair::new();
         let other_signer = Keypair::new();
@@ -945,9 +1095,9 @@ mod tests {
         assert_eq!(resolved_instruction.data, instruction.data);
         assert_eq!(resolved_instruction.accounts.len(), instruction.accounts.len());
 
-        assert!(resolved.parsed_system_instructions.is_none());
-        assert!(resolved.parsed_spl_instructions.is_none());
-        assert!(resolved.parsed_alt_instructions.is_none());
+        assert!(resolved.parsed_system_instructions.get().is_none());
+        assert!(resolved.parsed_spl_instructions.get().is_none());
+        assert!(resolved.parsed_alt_instructions.get().is_none());
     }
 
     #[test]
@@ -1278,11 +1428,142 @@ mod tests {
 
         let mut resolved =
             VersionedTransactionResolved::from_kora_built_transaction(&transaction).unwrap();
-        let inner_instructions =
-            resolved.fetch_inner_instructions(&rpc_client, true).await.unwrap();
+        resolved.fetch_inner_instructions(&rpc_client, true).await.unwrap();
 
-        assert_eq!(inner_instructions.len(), 1);
-        assert_eq!(inner_instructions[0].data, vec![10, 20, 30]);
+        assert_eq!(resolved.all_instructions.len(), 2);
+        assert_eq!(resolved.all_instructions[1].data, vec![10, 20, 30]);
+        assert_eq!(
+            resolved.instruction_origins,
+            vec![
+                InstructionOrigin::TopLevel,
+                InstructionOrigin::Inner { parent_index: 0, caller_index: None }
+            ]
+        );
+    }
+
+    /// Returns the caller recorded for each simulated inner instruction, given its stack height.
+    async fn inner_callers(stack_heights: &[Option<u32>]) -> Vec<Option<usize>> {
+        let config = setup_test_config();
+        let _m = setup_config_mock(config);
+
+        let keypair = Keypair::new();
+        let instruction = Instruction::new_with_bytes(
+            Pubkey::new_unique(),
+            &[1],
+            vec![AccountMeta::new(keypair.pubkey(), true)],
+        );
+        let message =
+            VersionedMessage::Legacy(Message::new(&[instruction], Some(&keypair.pubkey())));
+        let transaction = VersionedTransaction::try_new(message, &[&keypair]).unwrap();
+
+        let data = bs58::encode(&[1]).into_string();
+        let instructions: Vec<_> = stack_heights
+            .iter()
+            .map(|height| {
+                json!({ "programIdIndex": 1, "accounts": [0], "data": data, "stackHeight": height })
+            })
+            .collect();
+        let mut mocks = HashMap::new();
+        mocks.insert(
+            RpcRequest::SimulateTransaction,
+            json!({
+                "context": { "slot": 1 },
+                "value": {
+                    "err": null,
+                    "logs": [],
+                    "accounts": null,
+                    "unitsConsumed": 1000,
+                    "innerInstructions": [{ "index": 0, "instructions": instructions }]
+                }
+            }),
+        );
+        let rpc_client = RpcMockBuilder::new().with_custom_mocks(mocks).build();
+
+        let mut resolved =
+            VersionedTransactionResolved::from_kora_built_transaction(&transaction).unwrap();
+        resolved.fetch_inner_instructions(&rpc_client, true).await.unwrap();
+
+        resolved.instruction_origins[1..]
+            .iter()
+            .map(|origin| match origin {
+                InstructionOrigin::Inner { parent_index: 0, caller_index } => *caller_index,
+                other => panic!("unexpected origin {other:?}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_fetch_inner_instructions_records_direct_callers() {
+        // top(0) -> A(1) -> create(2), then top(0) -> B(3) -> create(4)
+        assert_eq!(
+            inner_callers(&[Some(2), Some(3), Some(2), Some(3)]).await,
+            vec![Some(0), Some(1), Some(0), Some(3)]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fetch_inner_instructions_height_gap_has_no_caller() {
+        assert_eq!(inner_callers(&[Some(2), Some(4)]).await, vec![Some(0), None]);
+    }
+
+    #[tokio::test]
+    async fn test_fetch_inner_instructions_missing_height_drops_later_callers() {
+        assert_eq!(
+            inner_callers(&[Some(2), None, Some(3), Some(2)]).await,
+            vec![Some(0), None, None, None]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fetch_inner_instructions_rejects_parent_index_out_of_range() {
+        let config = setup_test_config();
+        let _m = setup_config_mock(config);
+
+        let keypair = Keypair::new();
+        let instruction = Instruction::new_with_bytes(
+            Pubkey::new_unique(),
+            &[1, 2, 3],
+            vec![AccountMeta::new(keypair.pubkey(), true)],
+        );
+        let message =
+            VersionedMessage::Legacy(Message::new(&[instruction], Some(&keypair.pubkey())));
+        let transaction = VersionedTransaction::try_new(message, &[&keypair]).unwrap();
+
+        let mut mocks = HashMap::new();
+        mocks.insert(
+            RpcRequest::SimulateTransaction,
+            json!({
+                "context": { "slot": 1 },
+                "value": {
+                    "err": null,
+                    "logs": [],
+                    "accounts": null,
+                    "unitsConsumed": 1000,
+                    "innerInstructions": [
+                        {
+                            "index": 1,
+                            "instructions": [
+                                {
+                                    "programIdIndex": 1,
+                                    "accounts": [0],
+                                    "data": bs58::encode(&[10, 20, 30]).into_string()
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }),
+        );
+        let rpc_client = RpcMockBuilder::new().with_custom_mocks(mocks).build();
+
+        let mut resolved =
+            VersionedTransactionResolved::from_kora_built_transaction(&transaction).unwrap();
+        let err = resolved.fetch_inner_instructions(&rpc_client, true).await.unwrap_err();
+        assert!(
+            err.to_string().contains("top-level instruction 1, which does not exist"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(resolved.all_instructions.len(), 1);
     }
 
     #[tokio::test]
@@ -1299,7 +1580,7 @@ mod tests {
             VersionedMessage::Legacy(Message::new(&[instruction], Some(&keypair.pubkey())));
         let transaction = VersionedTransaction::try_new(message, &[&keypair]).unwrap();
 
-        let mut resolved =
+        let resolved =
             VersionedTransactionResolved::from_kora_built_transaction(&transaction).unwrap();
 
         let parsed1_len = {

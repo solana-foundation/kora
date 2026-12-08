@@ -1,6 +1,11 @@
 [kora]
 rate_limit = 100
 
+# Optional: Global pre-auth rate limit that explicitly rejects requests with HTTP 429
+# when the limit is exceeded. Capacity and refill rate are both set to this value.
+# Separate from the legacy rate_limit and disabled by default.
+# global_rate_limit = 1000
+
 # Allowed CORS origins. Defaults to ["*"] (allow all).
 # Set to specific origins for production deployments.
 # cors_allow_origins = ["https://your-app.com", "https://admin.your-app.com"]
@@ -10,8 +15,8 @@ cors_allow_origins = ["*"]
 
 [kora.auth]
 # Optional: API key for simple header-based authentication (use x-api-key header)
-# api_key = "kora_facilitator_api_key_example"  # Deprecated: use api_keys array instead
-api_keys = ["kora_facilitator_api_key_example"]  # Supports multiple API keys
+# api_key = "..."  # Deprecated: use api_keys array instead
+# api_keys = ["..."]  # Supports multiple API keys; this demo reads KORA_API_KEY from .env
 
 # Optional: HMAC secret for request signature authentication (use x-hmac-signature and x-timestamp headers)
 # hmac_secret = "your-hmac-secret"
@@ -39,7 +44,6 @@ estimate_transaction_fee = false
 get_supported_tokens = false
 sign_transaction = true
 sign_and_send_transaction = true
-transfer_transaction = false
 get_blockhash = true
 get_config = true
 get_payer_signer = true
@@ -111,6 +115,7 @@ allow_freeze_account = false
 allow_thaw_account = false
 allow_withdraw_excess_lamports = false
 allow_unwrap_lamports = false
+allow_reallocate = false
 
 [validation.fee_payer_policy.alt]
 allow_create = false

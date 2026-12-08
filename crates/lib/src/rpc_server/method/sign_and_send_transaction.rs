@@ -3,14 +3,12 @@ use crate::{
     transaction::{
         RespondAfter, TransactionUtil, VersionedTransactionOps, VersionedTransactionResolved,
     },
-    usage_limit::UsageTracker,
     KoraError,
 };
 use serde::{Deserialize, Serialize};
 use solana_client::nonblocking::rpc_client::RpcClient;
 use solana_keychain::SolanaSigner;
 use std::sync::Arc;
-use utoipa::ToSchema;
 
 #[cfg(not(test))]
 use crate::state::{get_config, select_request_signer_with_signer_key};
@@ -20,7 +18,7 @@ use crate::state::select_request_signer_with_signer_key;
 #[cfg(test)]
 use crate::tests::config_mock::mock_state::get_config;
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Deserialize)]
 pub struct SignAndSendTransactionRequest {
     pub transaction: String,
     /// Optional signer signer_key to ensure consistency across related RPC calls
@@ -40,7 +38,7 @@ pub struct SignAndSendTransactionRequest {
     pub respond_after: RespondAfter,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SignAndSendTransactionResponse {
     pub signed_transaction: String,
     /// Public key of the signer used (for client consistency)
@@ -58,7 +56,6 @@ pub async fn sign_and_send_transaction(
     let config = &get_config()?;
 
     let signer = select_request_signer_with_signer_key(request.signer_key.as_deref())?;
-    let fee_payer = signer.pubkey();
 
     let sig_verify = request.sig_verify || config.kora.force_sig_verify;
     let mut resolved_transaction = VersionedTransactionResolved::from_transaction(
@@ -70,17 +67,14 @@ pub async fn sign_and_send_transaction(
     )
     .await?;
 
-    UsageTracker::check_transaction_usage_limit(
-        config,
-        &mut resolved_transaction,
-        request.user_id.as_deref(),
-        &fee_payer,
-        rpc_client,
-    )
-    .await?;
-
     let (signature, signed_transaction) = resolved_transaction
-        .sign_and_send_transaction(config, &signer, rpc_client, request.respond_after)
+        .sign_and_send_transaction(
+            config,
+            &signer,
+            rpc_client,
+            request.respond_after,
+            request.user_id.as_deref(),
+        )
         .await?;
 
     Ok(SignAndSendTransactionResponse {
@@ -98,6 +92,7 @@ mod tests {
         config_mock::ConfigMockBuilder,
         transaction_mock::create_mock_encoded_transaction,
     };
+    use solana_transaction::versioned::TransactionVersion;
 
     #[tokio::test]
     async fn test_sign_and_send_transaction_decode_error() {
@@ -209,5 +204,31 @@ mod tests {
             r#"{"transaction": "abc", "respond_after": "finalized"}"#,
         );
         assert!(result.is_err(), "Unknown respond_after milestone should be rejected");
+    }
+
+    #[tokio::test]
+    async fn test_sign_and_send_transaction_rejects_disallowed_transaction_version() {
+        let _m = ConfigMockBuilder::new()
+            .with_allowed_transaction_versions(vec![TransactionVersion::Number(0)])
+            .build_and_setup();
+        let _ = setup_or_get_test_signer();
+        let _ = setup_or_get_test_usage_limiter().await;
+
+        let rpc_client = Arc::new(RpcMockBuilder::new().with_simulation().build());
+
+        let request = SignAndSendTransactionRequest {
+            transaction: create_mock_encoded_transaction(),
+            signer_key: None,
+            sig_verify: false,
+            user_id: None,
+            respond_after: RespondAfter::default(),
+        };
+
+        let result = sign_and_send_transaction(&rpc_client, request).await;
+
+        assert_eq!(
+            result.unwrap_err(),
+            KoraError::InvalidTransaction("Transaction version is not allowed".to_string())
+        );
     }
 }

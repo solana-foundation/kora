@@ -1,6 +1,6 @@
 [package]
 name = "kora-lib"
-version = "2.2.0-beta.8"
+version = "3.0.0"
 edition = "2021"
 license = "MIT"
 description = "Core library for Kora gasless relayer"
@@ -11,10 +11,6 @@ workspace = true
 
 [lib]
 path = "src/mod.rs"
-
-[[bin]]
-name = "update-config"
-path = "src/metrics/bin/update-config.rs"
 
 [dependencies]
 url = { workspace = true }
@@ -51,7 +47,7 @@ spl-token-2022-interface = { workspace = true }
 spl-token-metadata-interface = { workspace = true }
 spl-token-group-interface = { workspace = true }
 spl-associated-token-account-interface = { workspace = true }
-solana-keychain = { version = "2.0.0", default-features = false, features = [
+solana-keychain = { version = "=2.1.0-beta.2", default-features = false, features = [
     "all",
     "sdk-v4",
 ] }
@@ -64,8 +60,8 @@ toml = { workspace = true }
 log = { workspace = true }
 clap = { workspace = true }
 rand = "0.10.1"
-utoipa = { workspace = true }
 spl-pod = "0.7.3"
+solana-nullable = "1.3.0"
 chrono = { workspace = true }
 hex = { workspace = true }
 # RPC server dependencies
@@ -73,30 +69,31 @@ tower = { workspace = true }
 tower-http = { workspace = true }
 futures = { workspace = true }
 futures-util = { workspace = true }
+http-body-util = { workspace = true }
 http = { workspace = true }
-config = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
 prometheus = { workspace = true }
-regex = "1.11.1"
+regex = { workspace = true }
 subtle = { workspace = true }
 rust_decimal = { workspace = true }
 rust_decimal_macros = { workspace = true }
 
 [features]
 default = []
-docs = []
 # WARNING: unsafe-debug enables verbose error/debug output that may expose sensitive data
 # NEVER use this feature in production environments
 unsafe-debug = []
 
 [dev-dependencies]
+bytes = { workspace = true }
 mockall = "0.15.0"
 tempfile = "3.27"
 tokio = { version = "1.50", features = ["macros", "rt-multi-thread"] }
 mockito = "1.7.2"
 serial_test = "3.4.0"
 proptest = "1.11.0"
+reqwest = { workspace = true, features = ["stream"] }
 
 [package.metadata.cargo-machete]
 ignored = ["solana-transaction"]

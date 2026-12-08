@@ -26,7 +26,7 @@ impl GasSwapPlugin {
     ) -> Result<(), KoraError> {
         let compute_budget_id = solana_compute_budget_interface::id();
         let non_budget_count = transaction
-            .all_instructions
+            .all_instructions()
             .iter()
             .filter(|ix| ix.program_id != compute_budget_id)
             .count();
@@ -44,7 +44,7 @@ impl GasSwapPlugin {
     }
 
     fn validate_parsed_system_transfer(
-        transaction: &mut VersionedTransactionResolved,
+        transaction: &VersionedTransactionResolved,
         fee_payer: &Pubkey,
         context: PluginExecutionContext,
     ) -> Result<(), KoraError> {
@@ -83,7 +83,7 @@ impl GasSwapPlugin {
     }
 
     fn validate_parsed_token_transfer(
-        transaction: &mut VersionedTransactionResolved,
+        transaction: &VersionedTransactionResolved,
         context: PluginExecutionContext,
     ) -> Result<(), KoraError> {
         let spl_instructions = transaction.get_or_parse_spl_instructions()?;
@@ -100,6 +100,16 @@ impl GasSwapPlugin {
             )));
         }
 
+        let token_instruction_count: usize = spl_instructions.values().map(Vec::len).sum();
+        if token_instruction_count != 1 {
+            return Err(KoraError::InvalidTransaction(format!(
+                "Plugin gas_swap requires the SplTokenTransfer to be the only token instruction, \
+                 found {} token instructions in {}",
+                token_instruction_count,
+                context.method_name()
+            )));
+        }
+
         Ok(())
     }
 }
@@ -108,7 +118,7 @@ impl GasSwapPlugin {
 impl TransactionPlugin for GasSwapPlugin {
     async fn validate(
         &self,
-        transaction: &mut VersionedTransactionResolved,
+        transaction: &VersionedTransactionResolved,
         _config: &Config,
         _rpc_client: &RpcClient,
         fee_payer: &Pubkey,
@@ -206,12 +216,12 @@ mod tests {
         let tx = TransactionUtil::new_unsigned_versioned_transaction(VersionedMessage::Legacy(
             Message::new(&[token_ix, sol_ix], Some(&fee_payer)),
         ));
-        let mut resolved = VersionedTransactionResolved::from_kora_built_transaction(&tx).unwrap();
+        let resolved = VersionedTransactionResolved::from_kora_built_transaction(&tx).unwrap();
 
         let runner = TransactionPluginRunner::from_config(&config);
         let result = runner
             .run(
-                &mut resolved,
+                &resolved,
                 &config,
                 rpc_client.as_ref(),
                 &fee_payer,
@@ -220,6 +230,70 @@ mod tests {
             .await;
 
         assert!(result.is_ok());
+    }
+
+    async fn run_gas_swap_with_token_instruction(token_ix: Instruction) -> Result<(), KoraError> {
+        let (config, rpc_client) = build_runner();
+        let fee_payer = Pubkey::new_unique();
+        let sol_ix = transfer(&fee_payer, &Pubkey::new_unique(), 20_000);
+        let tx = TransactionUtil::new_unsigned_versioned_transaction(VersionedMessage::Legacy(
+            Message::new(&[token_ix, sol_ix], Some(&fee_payer)),
+        ));
+        let resolved = VersionedTransactionResolved::from_kora_built_transaction(&tx).unwrap();
+        TransactionPluginRunner::from_config(&config)
+            .run(
+                &resolved,
+                &config,
+                rpc_client.as_ref(),
+                &fee_payer,
+                PluginExecutionContext::SignTransaction,
+            )
+            .await
+    }
+
+    fn token_transfer(owner: &Pubkey) -> Instruction {
+        spl_token_interface::instruction::transfer(
+            &spl_token_interface::id(),
+            &Pubkey::new_unique(),
+            &Pubkey::new_unique(),
+            owner,
+            &[],
+            1_500,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn gas_swap_rejects_batch_hiding_set_authority() {
+        let owner = Pubkey::new_unique();
+        let set_authority_ix = spl_token_interface::instruction::set_authority(
+            &spl_token_interface::id(),
+            &Pubkey::new_unique(),
+            Some(&Pubkey::new_unique()),
+            spl_token_interface::instruction::AuthorityType::AccountOwner,
+            &owner,
+            &[],
+        )
+        .unwrap();
+        let batch_ix = spl_token_interface::instruction::batch(
+            &spl_token_interface::id(),
+            &[token_transfer(&owner), set_authority_ix],
+        )
+        .unwrap();
+
+        let err = run_gas_swap_with_token_instruction(batch_ix).await.unwrap_err();
+        assert!(err.to_string().contains("only token instruction"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn gas_swap_accepts_batch_with_single_transfer() {
+        let batch_ix = spl_token_interface::instruction::batch(
+            &spl_token_interface::id(),
+            &[token_transfer(&Pubkey::new_unique())],
+        )
+        .unwrap();
+
+        assert!(run_gas_swap_with_token_instruction(batch_ix).await.is_ok());
     }
 
     #[tokio::test]
@@ -248,12 +322,12 @@ mod tests {
         let tx = TransactionUtil::new_unsigned_versioned_transaction(VersionedMessage::Legacy(
             Message::new(&[token_ix, custom_ix, sol_ix], Some(&fee_payer)),
         ));
-        let mut resolved = VersionedTransactionResolved::from_kora_built_transaction(&tx).unwrap();
+        let resolved = VersionedTransactionResolved::from_kora_built_transaction(&tx).unwrap();
 
         let runner = TransactionPluginRunner::from_config(&config);
         let result = runner
             .run(
-                &mut resolved,
+                &resolved,
                 &config,
                 rpc_client.as_ref(),
                 &fee_payer,
@@ -287,12 +361,12 @@ mod tests {
         let tx = TransactionUtil::new_unsigned_versioned_transaction(VersionedMessage::Legacy(
             Message::new(&[token_ix, assign_ix], Some(&fee_payer)),
         ));
-        let mut resolved = VersionedTransactionResolved::from_kora_built_transaction(&tx).unwrap();
+        let resolved = VersionedTransactionResolved::from_kora_built_transaction(&tx).unwrap();
 
         let runner = TransactionPluginRunner::from_config(&config);
         let result = runner
             .run(
-                &mut resolved,
+                &resolved,
                 &config,
                 rpc_client.as_ref(),
                 &fee_payer,
@@ -329,12 +403,12 @@ mod tests {
         let tx = TransactionUtil::new_unsigned_versioned_transaction(VersionedMessage::Legacy(
             Message::new(&[token_ix, sol_ix], Some(&fee_payer)),
         ));
-        let mut resolved = VersionedTransactionResolved::from_kora_built_transaction(&tx).unwrap();
+        let resolved = VersionedTransactionResolved::from_kora_built_transaction(&tx).unwrap();
 
         let runner = TransactionPluginRunner::from_config(&config);
         let result = runner
             .run(
-                &mut resolved,
+                &resolved,
                 &config,
                 rpc_client.as_ref(),
                 &fee_payer,
@@ -357,12 +431,12 @@ mod tests {
         let tx = TransactionUtil::new_unsigned_versioned_transaction(VersionedMessage::Legacy(
             Message::new(&[sol_ix], Some(&fee_payer)),
         ));
-        let mut resolved = VersionedTransactionResolved::from_kora_built_transaction(&tx).unwrap();
+        let resolved = VersionedTransactionResolved::from_kora_built_transaction(&tx).unwrap();
 
         let runner = TransactionPluginRunner::from_config(&config);
         let result = runner
             .run(
-                &mut resolved,
+                &resolved,
                 &config,
                 rpc_client.as_ref(),
                 &fee_payer,
@@ -400,12 +474,12 @@ mod tests {
         let tx = TransactionUtil::new_unsigned_versioned_transaction(VersionedMessage::Legacy(
             Message::new(&[compute_limit_ix, compute_price_ix, token_ix, sol_ix], Some(&fee_payer)),
         ));
-        let mut resolved = VersionedTransactionResolved::from_kora_built_transaction(&tx).unwrap();
+        let resolved = VersionedTransactionResolved::from_kora_built_transaction(&tx).unwrap();
 
         let runner = TransactionPluginRunner::from_config(&config);
         let result = runner
             .run(
-                &mut resolved,
+                &resolved,
                 &config,
                 rpc_client.as_ref(),
                 &fee_payer,
@@ -442,12 +516,12 @@ mod tests {
         let tx = TransactionUtil::new_unsigned_versioned_transaction(VersionedMessage::Legacy(
             Message::new(&[token_ix, extra_ix, sol_ix], Some(&fee_payer)),
         ));
-        let mut resolved = VersionedTransactionResolved::from_kora_built_transaction(&tx).unwrap();
+        let resolved = VersionedTransactionResolved::from_kora_built_transaction(&tx).unwrap();
 
         let runner = TransactionPluginRunner::from_config(&config);
         let result = runner
             .run(
-                &mut resolved,
+                &resolved,
                 &config,
                 rpc_client.as_ref(),
                 &fee_payer,

@@ -1,7 +1,11 @@
 use solana_sdk::{instruction::Instruction, pubkey::Pubkey};
 use spl_token_2022_interface::{extension::ExtensionType, instruction::TokenInstruction};
 
-use crate::{error::KoraError, sanitize_error};
+use crate::{
+    error::KoraError,
+    sanitize_error,
+    transaction::{IxUtils, TOKEN_2022_BATCH_UNSUPPORTED},
+};
 
 mod extensions;
 mod interface;
@@ -33,13 +37,28 @@ pub struct Token2022SecurityInstruction {
     pub accounts: Vec<Pubkey>,
     pub account_usage_policy: Token2022AccountUsagePolicy,
     pub update_authority: Option<Pubkey>,
+    pub authority_kind: Token2022AuthorityKind,
     pub multisig_signers: Vec<Pubkey>,
     pub data_pubkeys: Vec<Token2022SecurityField>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Token2022AuthorityKind {
+    ExtensionUpdate,
+    InterfaceInitialize,
+    WithdrawWithheld,
+}
+
 impl Token2022SecurityInstruction {
     pub fn uses_fee_payer_as_current_extension_authority(&self, fee_payer: &Pubkey) -> bool {
-        self.update_authority == Some(*fee_payer) || self.multisig_signers.contains(fee_payer)
+        match self.update_authority {
+            Some(authority) => {
+                IxUtils::fee_payer_signs(fee_payer, &authority, &self.multisig_signers)
+            }
+            // Parser invariant: `None` implies no signers. Keep the signer check so a directly
+            // constructed instruction cannot bypass the guard.
+            None => self.multisig_signers.contains(fee_payer),
+        }
     }
 
     pub fn find_planted_fee_payer_authority(
@@ -105,6 +124,7 @@ impl Token2022SecurityParser {
                 TokenInstruction::InitializeMintCloseAuthority { close_authority } => {
                     parsed.push(Token2022SecurityInstruction {
                         instruction_name: "Token2022 InitializeMintCloseAuthority",
+                        authority_kind: Token2022AuthorityKind::ExtensionUpdate,
                         extension_type: Some(ExtensionType::MintCloseAuthority),
                         accounts: Self::instruction_accounts(instruction),
                         account_usage_policy: Token2022AccountUsagePolicy::Ignore,
@@ -122,6 +142,7 @@ impl Token2022SecurityParser {
                 TokenInstruction::InitializePermanentDelegate { delegate } => {
                     parsed.push(Token2022SecurityInstruction {
                         instruction_name: "Token2022 InitializePermanentDelegate",
+                        authority_kind: Token2022AuthorityKind::ExtensionUpdate,
                         extension_type: Some(ExtensionType::PermanentDelegate),
                         accounts: Self::instruction_accounts(instruction),
                         account_usage_policy: Token2022AccountUsagePolicy::Ignore,
@@ -168,9 +189,7 @@ impl Token2022SecurityParser {
                     parsed.push(Self::parse_scaled_ui_amount_extension(instruction)?);
                 }
                 TokenInstruction::PausableExtension => {
-                    if let Some(parsed_instruction) = Self::parse_pausable_extension(instruction)? {
-                        parsed.push(parsed_instruction);
-                    }
+                    parsed.push(Self::parse_pausable_extension(instruction)?);
                 }
                 TokenInstruction::DefaultAccountStateExtension => {
                     parsed.push(Self::unsupported_fee_payer_account_check(
@@ -207,14 +226,21 @@ impl Token2022SecurityParser {
                         Some(ExtensionType::NonTransferable),
                     ));
                 }
-                TokenInstruction::WithdrawExcessLamports
-                | TokenInstruction::ConfidentialTransferExtension
+                TokenInstruction::PermissionedBurnExtension => {
+                    parsed.push(Self::parse_permissioned_burn_extension(instruction)?);
+                }
+                TokenInstruction::ConfidentialTransferExtension
                 | TokenInstruction::ConfidentialTransferFeeExtension
                 | TokenInstruction::ConfidentialMintBurnExtension => {
                     parsed.push(Self::unsupported_fee_payer_account_check(
                         instruction,
                         "unsupported Token-2022 extension instruction",
                         None,
+                    ));
+                }
+                TokenInstruction::Batch { .. } => {
+                    return Err(KoraError::InvalidTransaction(
+                        TOKEN_2022_BATCH_UNSUPPORTED.to_string(),
                     ));
                 }
                 _ => {}
@@ -281,6 +307,7 @@ impl Token2022SecurityParser {
     ) -> Token2022SecurityInstruction {
         Token2022SecurityInstruction {
             instruction_name,
+            authority_kind: Token2022AuthorityKind::ExtensionUpdate,
             extension_type,
             accounts: Self::instruction_accounts(instruction),
             account_usage_policy: Token2022AccountUsagePolicy::RejectIfFeePayerPresent,
@@ -294,8 +321,8 @@ impl Token2022SecurityParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solana_nullable::MaybeNull;
     use solana_sdk::instruction::AccountMeta;
-    use spl_pod::optional_keys::OptionalNonZeroPubkey;
 
     #[test]
     fn test_parse_metadata_pointer_initialize_security_fields() {
@@ -404,7 +431,7 @@ mod tests {
             &spl_token_2022_interface::id(),
             &metadata,
             &current_authority,
-            OptionalNonZeroPubkey::try_from(Some(new_authority)).unwrap(),
+            MaybeNull::try_from(Some(new_authority)).unwrap(),
         );
 
         let parsed = Token2022SecurityParser::parse(&[instruction]).unwrap();
@@ -497,9 +524,73 @@ mod tests {
         let instruction = Instruction {
             program_id: spl_token_2022_interface::id(),
             accounts: vec![],
-            data: vec![0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            data: vec![0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
         };
 
         assert!(Token2022SecurityParser::parse(&[instruction]).is_err());
+    }
+
+    #[test]
+    fn test_token2022_batch_instruction_fails_closed() {
+        let instruction = Instruction {
+            program_id: spl_token_2022_interface::id(),
+            accounts: vec![],
+            data: vec![0xff, 0x00, 0x01, 0x09],
+        };
+
+        assert!(Token2022SecurityParser::parse(&[instruction]).is_err());
+    }
+
+    #[test]
+    fn test_parse_permissioned_burn_marks_accounts_reject_if_fee_payer_present() {
+        let instruction = Instruction {
+            program_id: spl_token_2022_interface::id(),
+            accounts: vec![AccountMeta::new(Pubkey::new_unique(), false)],
+            data: vec![46, 1],
+        };
+
+        let parsed = Token2022SecurityParser::parse(&[instruction]).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].extension_type, Some(ExtensionType::PermissionedBurn));
+        assert_eq!(
+            parsed[0].account_usage_policy,
+            Token2022AccountUsagePolicy::RejectIfFeePayerPresent
+        );
+    }
+
+    #[test]
+    fn test_parse_permissioned_burn_initialize_plants_authority() {
+        let authority = Pubkey::new_unique();
+        let instruction =
+            spl_token_2022_interface::extension::permissioned_burn::instruction::initialize(
+                &spl_token_2022_interface::id(),
+                &Pubkey::new_unique(),
+                &authority,
+            )
+            .unwrap();
+
+        let parsed = Token2022SecurityParser::parse(&[instruction]).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed[0].account_usage_policy,
+            Token2022AccountUsagePolicy::RejectIfFeePayerPresent
+        );
+        assert_eq!(parsed[0].data_pubkeys.len(), 1);
+        assert_eq!(parsed[0].data_pubkeys[0].pubkey, authority);
+        assert_eq!(parsed[0].data_pubkeys[0].role, Token2022FieldRole::PlantedAuthority);
+    }
+
+    #[test]
+    fn test_withdraw_excess_lamports_is_left_to_fee_payer_policy() {
+        let instruction = spl_token_2022_interface::instruction::withdraw_excess_lamports(
+            &spl_token_2022_interface::id(),
+            &Pubkey::new_unique(),
+            &Pubkey::new_unique(),
+            &Pubkey::new_unique(),
+            &[],
+        )
+        .unwrap();
+
+        assert!(Token2022SecurityParser::parse(&[instruction]).unwrap().is_empty());
     }
 }

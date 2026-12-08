@@ -1,5 +1,5 @@
 use crate::{bundle::BundleError, sanitize::sanitize_message};
-use jsonrpsee::{core::Error as RpcError, types::error::CallError};
+use jsonrpsee::types::ErrorObjectOwned;
 use serde::{Deserialize, Serialize};
 use solana_client::client_error::ClientError;
 use solana_program::program_error::ProgramError;
@@ -197,53 +197,13 @@ impl KoraError {
     }
 }
 
-impl From<KoraError> for RpcError {
+impl From<KoraError> for ErrorObjectOwned {
     fn from(err: KoraError) -> Self {
         let code = err.error_code();
-        let message = err.to_string();
+        let message = crate::sanitize_error!(err);
         let data = err.to_json_error_data();
 
-        RpcError::Call(CallError::Custom(jsonrpsee::types::error::ErrorObject::owned(
-            code as i32,
-            message,
-            Some(data),
-        )))
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct KoraResponse<T> {
-    pub data: Option<T>,
-    pub error: Option<KoraError>,
-}
-
-impl<T> KoraResponse<T> {
-    pub fn ok(data: T) -> Self {
-        Self { data: Some(data), error: None }
-    }
-
-    pub fn err(error: KoraError) -> Self {
-        Self { data: None, error: Some(error) }
-    }
-
-    pub fn from_result(result: Result<T, KoraError>) -> Self {
-        match result {
-            Ok(data) => Self::ok(data),
-            Err(error) => Self::err(error),
-        }
-    }
-}
-
-pub trait IntoKoraResponse<T> {
-    fn into_response(self) -> KoraResponse<T>;
-}
-
-impl<T, E: Into<KoraError>> IntoKoraResponse<T> for Result<T, E> {
-    fn into_response(self) -> KoraResponse<T> {
-        match self {
-            Ok(data) => KoraResponse::ok(data),
-            Err(e) => KoraResponse::err(e.into()),
-        }
+        ErrorObjectOwned::owned(code as i32, message, Some(data))
     }
 }
 
@@ -253,8 +213,8 @@ impl_kora_error_from!(solana_keychain::SignerError => SigningError);
 impl From<BundleError> for KoraError {
     fn from(err: BundleError) -> Self {
         match err {
-            BundleError::Jito(_) => KoraError::JitoError(err.to_string()),
-            _ => KoraError::InvalidTransaction(err.to_string()),
+            BundleError::Jito(_) => KoraError::JitoError(crate::sanitize_error!(err)),
+            _ => KoraError::InvalidTransaction(crate::sanitize_error!(err)),
         }
     }
 }
@@ -265,45 +225,32 @@ mod tests {
     use solana_program::program_error::ProgramError;
     use std::{collections::HashSet, error::Error as StdError};
 
+    #[cfg(not(feature = "unsafe-debug"))]
     #[test]
-    fn test_kora_response_ok() {
-        let response = KoraResponse::ok(42);
-        assert_eq!(response.data, Some(42));
-        assert_eq!(response.error, None);
+    fn test_rpc_error_object_redacts_provider_url_credentials() {
+        let err = KoraError::RpcError(
+            "error sending request for url (https://rpc.example.com/v2/PATHSECRET?api-key=QUERYSECRET)"
+                .to_string(),
+        );
+        let object = ErrorObjectOwned::from(err);
+        assert!(!object.message().contains("PATHSECRET"));
+        assert!(!object.message().contains("QUERYSECRET"));
+        assert!(object.message().contains("https://rpc.example.com"));
     }
 
+    #[cfg(not(feature = "unsafe-debug"))]
     #[test]
-    fn test_kora_response_err() {
-        let error = KoraError::AccountNotFound("test_account".to_string());
-        let response: KoraResponse<()> = KoraResponse::err(error.clone());
-        assert_eq!(response.data, None);
-        assert_eq!(response.error, Some(error));
-    }
-
-    #[test]
-    fn test_kora_response_from_result() {
-        let ok_response = KoraResponse::from_result(Ok(42));
-        assert_eq!(ok_response.data, Some(42));
-        assert_eq!(ok_response.error, None);
-
-        let error = KoraError::ValidationError("test error".to_string());
-        let err_response: KoraResponse<i32> = KoraResponse::from_result(Err(error.clone()));
-        assert_eq!(err_response.data, None);
-        assert_eq!(err_response.error, Some(error));
-    }
-
-    #[test]
-    fn test_into_kora_response() {
-        let result: Result<i32, KoraError> = Ok(42);
-        let response = result.into_response();
-        assert_eq!(response.data, Some(42));
-        assert_eq!(response.error, None);
-
-        let error = KoraError::SwapError("swap failed".to_string());
-        let result: Result<i32, KoraError> = Err(error.clone());
-        let response = result.into_response();
-        assert_eq!(response.data, None);
-        assert_eq!(response.error, Some(error));
+    fn test_bundle_error_conversion_redacts_provider_url_credentials() {
+        let leaky = "https://mainnet.block-engine.example.com/api/v1?uuid=QUERYSECRET";
+        let errors = [
+            BundleError::Jito(crate::bundle::JitoError::ApiError(leaky.to_string())),
+            BundleError::ValidationError(leaky.to_string()),
+        ];
+        for err in errors {
+            let kora_error = KoraError::from(err);
+            assert!(!kora_error.to_string().contains("QUERYSECRET"));
+            assert!(!format!("{kora_error:?}").contains("QUERYSECRET"));
+        }
     }
 
     #[test]
@@ -423,31 +370,23 @@ mod tests {
         ];
 
         for (kora_error, expected_code) in test_cases {
-            let rpc_error: RpcError = kora_error.into();
-            if let RpcError::Call(CallError::Custom(err_obj)) = rpc_error {
-                assert_eq!(err_obj.code(), expected_code);
-            } else {
-                panic!("Expected RpcError::Call(CallError::Custom), got {:?}", rpc_error);
-            }
+            let err_obj: ErrorObjectOwned = kora_error.into();
+            assert_eq!(err_obj.code(), expected_code);
         }
     }
 
     #[test]
     fn test_rpc_error_structure() {
         let error = KoraError::AccountNotFound("test_acc".to_string());
-        let rpc_error: RpcError = error.into();
+        let err_obj: ErrorObjectOwned = error.into();
 
-        if let RpcError::Call(CallError::Custom(err_obj)) = rpc_error {
-            assert_eq!(err_obj.code(), -32050);
-            assert_eq!(err_obj.message(), "Account test_acc not found");
+        assert_eq!(err_obj.code(), -32050);
+        assert_eq!(err_obj.message(), "Account test_acc not found");
 
-            let data = err_obj.data().unwrap();
-            let json_data: serde_json::Value = serde_json::from_str(data.get()).unwrap();
+        let data = err_obj.data().unwrap();
+        let json_data: serde_json::Value = serde_json::from_str(data.get()).unwrap();
 
-            assert_eq!(json_data["error_type"], "AccountNotFound");
-        } else {
-            panic!("Expected RpcError::Call(CallError::Custom)");
-        }
+        assert_eq!(json_data["error_type"], "AccountNotFound");
     }
 
     #[test]
@@ -489,20 +428,6 @@ mod tests {
     }
 
     #[test]
-    fn test_into_kora_response_with_different_error_types() {
-        let io_result: Result<String, std::io::Error> = Err(std::io::Error::other("test"));
-        let response = io_result.into_response();
-        assert_eq!(response.data, None);
-        assert!(matches!(response.error, Some(KoraError::InternalServerError(_))));
-
-        let signer_result: Result<String, SignerError> =
-            Err(SignerError::Custom("test".to_string()));
-        let response = signer_result.into_response();
-        assert_eq!(response.data, None);
-        assert!(matches!(response.error, Some(KoraError::SigningError(_))));
-    }
-
-    #[test]
     fn test_kora_error_display() {
         let error = KoraError::AccountNotFound("test_account".to_string());
         let display_string = format!("{error}");
@@ -511,17 +436,5 @@ mod tests {
         let error = KoraError::RateLimitExceeded;
         let display_string = format!("{error}");
         assert_eq!(display_string, "Rate limit exceeded");
-    }
-
-    #[test]
-    fn test_kora_response_serialization() {
-        let response = KoraResponse::ok("test_data".to_string());
-        let json = serde_json::to_string(&response).unwrap();
-        assert!(json.contains("test_data"));
-
-        let error_response: KoraResponse<String> =
-            KoraResponse::err(KoraError::ValidationError("test".to_string()));
-        let error_json = serde_json::to_string(&error_response).unwrap();
-        assert!(error_json.contains("ValidationError"));
     }
 }

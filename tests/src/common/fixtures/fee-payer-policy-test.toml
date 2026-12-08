@@ -17,7 +17,6 @@ estimate_transaction_fee = true
 get_supported_tokens = true
 sign_transaction = true
 sign_and_send_transaction = true
-transfer_transaction = true
 get_blockhash = true
 get_config = true
 get_payer_signer = true
@@ -102,6 +101,7 @@ allow_freeze_account = false
 allow_thaw_account = false
 allow_withdraw_excess_lamports = false
 allow_unwrap_lamports = false
+allow_reallocate = false
 
 [validation.fee_payer_policy.loader_v4]
 allow_write = false
