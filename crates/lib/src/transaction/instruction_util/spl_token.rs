@@ -763,12 +763,18 @@ impl IxUtils {
     pub fn parse_token_instructions(
         transaction: &VersionedTransactionResolved,
     ) -> Result<HashMap<ParsedSPLInstructionType, Vec<ParsedSPLInstructionData>>, KoraError> {
+        Self::parse_token_instruction_list(transaction.all_instructions())
+    }
+
+    pub fn parse_token_instruction_list(
+        instructions: &[Instruction],
+    ) -> Result<HashMap<ParsedSPLInstructionType, Vec<ParsedSPLInstructionData>>, KoraError> {
         let mut parsed_instructions: HashMap<
             ParsedSPLInstructionType,
             Vec<ParsedSPLInstructionData>,
         > = HashMap::new();
 
-        let expanded_instructions = Self::expand_spl_token_batches(transaction.all_instructions())?;
+        let expanded_instructions = Self::expand_spl_token_batches(instructions)?;
 
         for instruction in &expanded_instructions {
             let program_id = instruction.program_id;

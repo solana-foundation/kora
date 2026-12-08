@@ -32,6 +32,8 @@ pub struct TransactionValidator {
     max_priority_fee_lamports: Option<u64>,
     allowed_programs: HashSet<Pubkey>,
     allow_all_programs: bool,
+    sponsor_only_programs: HashSet<Pubkey>,
+    allow_all_sponsor_only_programs: bool,
     require_one_of_programs: HashSet<Pubkey>,
     max_signatures: u64,
     disallowed_accounts: HashSet<Pubkey>,
@@ -44,10 +46,16 @@ impl TransactionValidator {
     pub fn new(config: &Config, fee_payer_pubkey: Pubkey) -> Result<Self, KoraError> {
         let config = &config.validation;
 
-        let (allow_all_programs, allowed_programs) = match &config.allowed_programs {
-            ProgramsConfig::All => (true, HashSet::new()),
-            ProgramsConfig::Allowlist(programs) => (false, parse_pubkey_set(programs)?),
-        };
+        let program_set =
+            |programs: &ProgramsConfig| -> Result<(bool, HashSet<Pubkey>), KoraError> {
+                match programs {
+                    ProgramsConfig::All => Ok((true, HashSet::new())),
+                    ProgramsConfig::Allowlist(programs) => Ok((false, parse_pubkey_set(programs)?)),
+                }
+            };
+        let (allow_all_programs, allowed_programs) = program_set(&config.allowed_programs)?;
+        let (allow_all_sponsor_only_programs, sponsor_only_programs) =
+            program_set(&config.sponsor_only_programs)?;
 
         Ok(Self {
             fee_payer_pubkey,
@@ -55,6 +63,8 @@ impl TransactionValidator {
             max_priority_fee_lamports: config.max_priority_fee_lamports,
             allowed_programs,
             allow_all_programs,
+            sponsor_only_programs,
+            allow_all_sponsor_only_programs,
             require_one_of_programs: parse_pubkey_set(&config.require_one_of_programs)?,
             max_signatures: config.max_signatures,
             disallowed_accounts: parse_pubkey_set(&config.disallowed_accounts)?,
@@ -93,6 +103,7 @@ impl TransactionValidator {
         self.validate_signatures(&transaction_resolved.transaction)?;
 
         self.validate_programs(transaction_resolved)?;
+        self.validate_fee_payer_participation(transaction_resolved)?;
         self.validate_require_one_of_programs(transaction_resolved)?;
         self.validate_priority_fee(transaction_resolved)?;
         self.validate_disallowed_accounts(transaction_resolved)?;
@@ -204,6 +215,17 @@ impl TransactionValidator {
         Ok(())
     }
 
+    fn participation_gate_active(&self) -> bool {
+        self.allow_all_sponsor_only_programs || !self.sponsor_only_programs.is_empty()
+    }
+
+    fn program_may_run(&self, program: &Pubkey) -> bool {
+        self.allow_all_programs
+            || self.allowed_programs.contains(program)
+            || self.allow_all_sponsor_only_programs
+            || self.sponsor_only_programs.contains(program)
+    }
+
     fn validate_programs(
         &self,
         transaction_resolved: &VersionedTransactionResolved,
@@ -212,13 +234,37 @@ impl TransactionValidator {
             return Ok(());
         }
         for instruction in transaction_resolved.all_instructions() {
-            if !self.allowed_programs.contains(&instruction.program_id) {
+            if !self.program_may_run(&instruction.program_id) {
                 return Err(KoraError::InvalidTransaction(format!(
                     "Program {} is not in the allowed list",
                     instruction.program_id
                 )));
             }
         }
+        Ok(())
+    }
+
+    /// Rejects any instruction, top-level or simulated CPI, that passes the fee payer to a program
+    /// outside `allowed_programs`.
+    fn validate_fee_payer_participation(
+        &self,
+        transaction_resolved: &VersionedTransactionResolved,
+    ) -> Result<(), KoraError> {
+        if !self.participation_gate_active() || self.allow_all_programs {
+            return Ok(());
+        }
+
+        for instruction in transaction_resolved.all_instructions() {
+            if !self.allowed_programs.contains(&instruction.program_id)
+                && instruction.accounts.iter().any(|meta| meta.pubkey == self.fee_payer_pubkey)
+            {
+                return Err(KoraError::InvalidTransaction(format!(
+                    "Fee payer participates in program {}, which is not in allowed_programs",
+                    instruction.program_id
+                )));
+            }
+        }
+
         Ok(())
     }
 
@@ -3764,6 +3810,244 @@ mod tests {
             .validate_transaction(config, &mut transaction, &rpc_client)
             .await
             .is_ok());
+    }
+
+    async fn validate_with_sponsor_only(
+        fee_payer: Pubkey,
+        allowed_programs: Vec<String>,
+        sponsor_only_programs: ProgramsConfig,
+        policy: FeePayerPolicy,
+        instructions: Vec<Instruction>,
+        inner: Vec<Instruction>,
+    ) -> Result<(), KoraError> {
+        let rpc_client = RpcMockBuilder::new().build();
+        let config = ConfigMockBuilder::new()
+            .with_price_source(PriceSource::Mock)
+            .with_allowed_programs(allowed_programs)
+            .with_sponsor_only_programs(sponsor_only_programs)
+            .with_max_allowed_lamports(1_000_000)
+            .with_fee_payer_policy(policy)
+            .build();
+        setup_both_configs(config);
+
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer).unwrap();
+        let message = VersionedMessage::Legacy(Message::new(&instructions, Some(&fee_payer)));
+        let mut transaction =
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+        for instruction in inner {
+            transaction.push_inner_instruction(0, Some(0), instruction).unwrap();
+        }
+        validator.validate_transaction(config, &mut transaction, &rpc_client).await
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_sponsor_only_program_runs_without_the_fee_payer() {
+        let fee_payer = Pubkey::new_unique();
+        let sponsor_only = Pubkey::new_unique();
+        let call = |program| {
+            Instruction::new_with_bytes(
+                program,
+                &[1],
+                vec![AccountMeta::new(Pubkey::new_unique(), false)],
+            )
+        };
+        let validate = |program| {
+            validate_with_sponsor_only(
+                fee_payer,
+                vec![SYSTEM_PROGRAM_ID.to_string()],
+                ProgramsConfig::Allowlist(vec![sponsor_only.to_string()]),
+                FeePayerPolicy::default(),
+                vec![call(program)],
+                vec![],
+            )
+        };
+
+        validate(sponsor_only).await.unwrap();
+        let err = validate(Pubkey::new_unique()).await.unwrap_err();
+        assert!(err.to_string().contains("not in the allowed list"), "{err}");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_sponsor_only_program_never_sees_the_fee_payer() {
+        let fee_payer = Pubkey::new_unique();
+        let sponsor_only = Pubkey::new_unique();
+
+        for fee_payer_meta in
+            [AccountMeta::new(fee_payer, true), AccountMeta::new_readonly(fee_payer, false)]
+        {
+            let instruction = Instruction::new_with_bytes(sponsor_only, &[1], vec![fee_payer_meta]);
+            let err = validate_with_sponsor_only(
+                fee_payer,
+                vec![SYSTEM_PROGRAM_ID.to_string()],
+                ProgramsConfig::Allowlist(vec![sponsor_only.to_string()]),
+                FeePayerPolicy::default(),
+                vec![instruction],
+                vec![],
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("Fee payer participates in program"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_sponsor_only_program_never_sees_the_fee_payer_through_a_cpi() {
+        let fee_payer = Pubkey::new_unique();
+        let router = Pubkey::new_unique();
+        let sponsor_only = Pubkey::new_unique();
+        let route = Instruction::new_with_bytes(router, &[1], vec![]);
+        let forwarded = Instruction::new_with_bytes(
+            sponsor_only,
+            &[1],
+            vec![AccountMeta::new(fee_payer, true)],
+        );
+
+        let err = validate_with_sponsor_only(
+            fee_payer,
+            vec![SYSTEM_PROGRAM_ID.to_string(), router.to_string()],
+            ProgramsConfig::All,
+            FeePayerPolicy::default(),
+            vec![route],
+            vec![forwarded],
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains(&format!("program {sponsor_only}")), "{err}");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_unset_sponsor_only_programs_rejects_unlisted_program() {
+        let fee_payer = Pubkey::new_unique();
+        let instruction = Instruction::new_with_bytes(
+            Pubkey::new_unique(),
+            &[1],
+            vec![AccountMeta::new(Pubkey::new_unique(), false)],
+        );
+
+        let err = validate_with_sponsor_only(
+            fee_payer,
+            vec![SYSTEM_PROGRAM_ID.to_string()],
+            ProgramsConfig::default(),
+            FeePayerPolicy::default(),
+            vec![instruction],
+            vec![],
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("not in the allowed list"), "{err}");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_sponsor_only_programs_ignored_when_allowed_programs_is_all() {
+        let fee_payer = Pubkey::new_unique();
+        let rpc_client = RpcMockBuilder::new().build();
+        let mut config = ConfigMockBuilder::new()
+            .with_price_source(PriceSource::Mock)
+            .with_max_allowed_lamports(1_000_000)
+            .build();
+        config.validation.allowed_programs = ProgramsConfig::All;
+        config.validation.sponsor_only_programs = ProgramsConfig::All;
+        setup_both_configs(config);
+
+        let config = get_config().unwrap();
+        let validator = TransactionValidator::new(config, fee_payer).unwrap();
+        let instruction = Instruction::new_with_bytes(
+            Pubkey::new_unique(),
+            &[1],
+            vec![AccountMeta::new(fee_payer, true)],
+        );
+        let message = VersionedMessage::Legacy(Message::new(&[instruction], Some(&fee_payer)));
+        let mut transaction =
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+
+        validator.validate_transaction(config, &mut transaction, &rpc_client).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_sponsor_only_create_owner_must_be_runnable_unless_fee_payer_funds_it() {
+        let fee_payer = Pubkey::new_unique();
+        let funder = Pubkey::new_unique();
+        let sponsor_only = Pubkey::new_unique();
+        let mut policy = FeePayerPolicy::default();
+        policy.system.allow_create_account = true;
+        let validate = |payer: Pubkey, owner: Pubkey| {
+            let create = create_account(&payer, &Pubkey::new_unique(), 1000, 100, &owner);
+            validate_with_sponsor_only(
+                fee_payer,
+                vec![SYSTEM_PROGRAM_ID.to_string()],
+                ProgramsConfig::Allowlist(vec![sponsor_only.to_string()]),
+                policy.clone(),
+                vec![create],
+                vec![],
+            )
+        };
+
+        validate(funder, sponsor_only).await.unwrap();
+        for (payer, owner) in [(funder, Pubkey::new_unique()), (fee_payer, sponsor_only)] {
+            let err = validate(payer, owner).await.unwrap_err();
+            assert!(err.to_string().contains("not in the allowed programs list"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_sponsor_only_create_owner_checked_when_fee_payer_is_the_seed_base() {
+        let fee_payer = Pubkey::new_unique();
+        let sponsor_only = Pubkey::new_unique();
+        let mut policy = FeePayerPolicy::default();
+        policy.system.allow_create_account = true;
+        let create = create_account_with_seed(
+            &Pubkey::new_unique(),
+            &Pubkey::new_unique(),
+            &fee_payer,
+            "seed",
+            1000,
+            100,
+            &sponsor_only,
+        );
+
+        let err = validate_with_sponsor_only(
+            fee_payer,
+            vec![SYSTEM_PROGRAM_ID.to_string()],
+            ProgramsConfig::Allowlist(vec![sponsor_only.to_string()]),
+            policy,
+            vec![create],
+            vec![],
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("CreateAccount owner program"), "{err}");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_sponsor_only_assign_owner_checked_when_fee_payer_is_the_seed_base() {
+        use solana_system_interface::instruction::assign_with_seed;
+
+        let fee_payer = Pubkey::new_unique();
+        let sponsor_only = Pubkey::new_unique();
+        let derived = Pubkey::create_with_seed(&fee_payer, "seed", &sponsor_only).unwrap();
+        let mut policy = FeePayerPolicy::default();
+        policy.system.allow_assign = true;
+
+        let err = validate_with_sponsor_only(
+            fee_payer,
+            vec![SYSTEM_PROGRAM_ID.to_string()],
+            ProgramsConfig::Allowlist(vec![sponsor_only.to_string()]),
+            policy,
+            vec![assign_with_seed(&derived, &fee_payer, "seed", &sponsor_only)],
+            vec![],
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Assign owner program"), "{err}");
     }
 
     #[tokio::test]

@@ -216,6 +216,12 @@ impl<'a> IntoIterator for &'a ProgramsConfig {
     }
 }
 
+impl Default for ProgramsConfig {
+    fn default() -> Self {
+        ProgramsConfig::Allowlist(Vec::new())
+    }
+}
+
 impl ProgramsConfig {
     pub fn is_all(&self) -> bool {
         matches!(self, ProgramsConfig::All)
@@ -246,6 +252,11 @@ pub struct ValidationConfig {
     pub max_priority_fee_lamports: Option<u64>,
     pub max_signatures: u64,
     pub allowed_programs: ProgramsConfig,
+    /// Programs that may run in a sponsored transaction as long as no instruction for them,
+    /// top-level or CPI, includes the fee payer. Transfers made inside them never count as
+    /// payment. Default: empty. No effect when `allowed_programs = "All"`.
+    #[serde(default)]
+    pub sponsor_only_programs: ProgramsConfig,
     /// Token mints the node supports. Token transfers, burns, approvals and account handoffs
     /// out of the fee payer are only allowed for these mints; tokens the client owns are not
     /// filtered.
@@ -273,7 +284,7 @@ pub struct ValidationConfig {
     #[serde(default)]
     pub max_price_staleness_slots: u64,
     /// Programs where at least one must be called by the transaction (OR semantics).
-    /// Each required program must also be listed in `allowed_programs`.
+    /// Each required program must also be listed in `allowed_programs` or `sponsor_only_programs`.
     /// Default: empty (no restriction).
     #[serde(default)]
     pub require_one_of_programs: Vec<String>,
@@ -1250,6 +1261,19 @@ mod tests {
             rate_limit = 1
             "#
         )
+    }
+
+    #[test]
+    fn test_sponsor_only_programs_defaults_to_empty_and_parses_all() {
+        let config = crate::tests::toml_mock::create_invalid_config(&validation_toml_with(""))
+            .expect("TOML without sponsor_only_programs should parse");
+        assert_eq!(config.validation.sponsor_only_programs, ProgramsConfig::Allowlist(vec![]));
+
+        let config = crate::tests::toml_mock::create_invalid_config(&validation_toml_with(
+            r#"sponsor_only_programs = "All""#,
+        ))
+        .expect("TOML with sponsor_only_programs = \"All\" should parse");
+        assert_eq!(config.validation.sponsor_only_programs, ProgramsConfig::All);
     }
 
     #[test]

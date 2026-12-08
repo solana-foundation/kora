@@ -9,8 +9,8 @@ use crate::{
         TokenInterface,
     },
     transaction::{
-        ParsedSPLInstructionData, ParsedSPLInstructionType, Token2022SecurityParser,
-        VersionedTransactionResolved,
+        InstructionOrigin, IxUtils, ParsedSPLInstructionData, ParsedSPLInstructionType,
+        Token2022SecurityParser, VersionedTransactionResolved,
     },
     CacheUtil,
 };
@@ -236,6 +236,48 @@ impl TokenUtil {
                 )
     }
 
+    /// Counts the SPL transfers that may count as payment: top-level ones, and CPIs whose whole
+    /// top-level instruction stays inside `allowed_programs`. An unvetted program could pay only
+    /// during simulation.
+    fn vetted_token_transfers(
+        config: &Config,
+        transaction_resolved: &VersionedTransactionResolved,
+    ) -> Result<HashMap<ParsedSPLInstructionData, usize>, KoraError> {
+        let allowed_programs = &config.validation.allowed_programs;
+        let parent_of = |index: usize, origin: &InstructionOrigin| match origin {
+            InstructionOrigin::TopLevel => index,
+            InstructionOrigin::Inner { parent_index, .. } => *parent_index,
+        };
+
+        let unvetted_parents: HashSet<usize> = transaction_resolved
+            .instructions_with_origins()
+            .enumerate()
+            .filter(|(_, (instruction, _))| {
+                !allowed_programs.contains(&instruction.program_id.to_string())
+            })
+            .map(|(index, (_, origin))| parent_of(index, origin))
+            .collect();
+
+        let vetted: Vec<Instruction> = transaction_resolved
+            .instructions_with_origins()
+            .enumerate()
+            .filter(|(index, (_, origin))| {
+                matches!(origin, InstructionOrigin::TopLevel)
+                    || !unvetted_parents.contains(&parent_of(*index, origin))
+            })
+            .map(|(_, (instruction, _))| instruction.clone())
+            .collect();
+
+        let mut counts = HashMap::new();
+        for transfer in IxUtils::parse_token_instruction_list(&vetted)?
+            .remove(&ParsedSPLInstructionType::SplTokenTransfer)
+            .unwrap_or_default()
+        {
+            *counts.entry(transfer).or_insert(0) += 1;
+        }
+        Ok(counts)
+    }
+
     /// Returns the SPL transfers of a token Kora accepts that move funds into or out of token
     /// accounts owned by `kora_owner`. Token accounts created earlier in the transaction (or
     /// bundle, via `bundle_instructions`) are resolved from their ATA creation instruction.
@@ -250,6 +292,7 @@ impl TokenUtil {
         let all_instructions = bundle_instructions
             .map(|instructions| instructions.to_vec())
             .unwrap_or_else(|| transaction_resolved.all_instructions().to_vec());
+        let mut vetted_transfers = Self::vetted_token_transfers(config, transaction_resolved)?;
         let mut transfers = Vec::new();
 
         for instruction in transaction_resolved
@@ -309,7 +352,20 @@ impl TokenUtil {
                                  be closed or re-authorized"
                             );
                         }
-                        stable
+                        let vetted = match vetted_transfers.get_mut(instruction) {
+                            Some(count) if *count > 0 => {
+                                *count -= 1;
+                                true
+                            }
+                            _ => false,
+                        };
+                        if stable && !vetted {
+                            log::warn!(
+                                "Ignoring payment into {destination_address}: it is made inside a \
+                                 top-level instruction that calls a program outside allowed_programs"
+                            );
+                        }
+                        stable && vetted
                     }
                     _ => false,
                 };

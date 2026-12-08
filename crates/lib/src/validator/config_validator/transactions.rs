@@ -77,6 +77,9 @@ impl ConfigValidator {
         errors: &mut Vec<String>,
         warnings: &mut Vec<String>,
     ) {
+        let sponsor_only_configured = config.validation.sponsor_only_programs.is_all()
+            || !config.validation.sponsor_only_programs.as_slice().is_empty();
+
         let is_wildcard = config.validation.allowed_programs.is_all();
         if is_wildcard {
             warnings.push(
@@ -85,10 +88,24 @@ impl ConfigValidator {
                  disallowed_accounts are configured to bound drainage risk."
                     .to_string(),
             );
+            if sponsor_only_configured {
+                warnings.push(
+                    "sponsor_only_programs has no effect while allowed_programs is \"All\""
+                        .to_string(),
+                );
+            }
         } else if config.validation.allowed_programs.as_slice().is_empty() {
-            warnings.push(
-                "No allowed programs configured - this will block all transactions".to_string(),
-            );
+            if sponsor_only_configured {
+                warnings.push(
+                    "allowed_programs is empty: only transactions that never pass the fee payer \
+                     to an instruction can be sponsored"
+                        .to_string(),
+                );
+            } else {
+                warnings.push(
+                    "No allowed programs configured - this will block all transactions".to_string(),
+                );
+            }
         } else {
             if !config.validation.allowed_programs.contains(&SYSTEM_PROGRAM_ID.to_string()) {
                 warnings.push("Missing System Program in allowed programs - SOL transfers and account operations will be blocked".to_string());
@@ -97,6 +114,24 @@ impl ConfigValidator {
                 && !config.validation.allowed_programs.contains(&TOKEN_2022_PROGRAM_ID.to_string())
             {
                 warnings.push("Missing Token Program in allowed programs - SPL token operations will be blocked".to_string());
+            }
+        }
+
+        if !is_wildcard && config.validation.sponsor_only_programs.is_all() {
+            warnings.push(
+                "sponsor_only_programs is set to \"All\": Kora sponsors calls to any program \
+                 that is never passed the fee payer. Bound the cost with max_allowed_lamports, \
+                 usage limits or a paid price model."
+                    .to_string(),
+            );
+        }
+
+        for program in config.validation.sponsor_only_programs.as_slice() {
+            if config.validation.allowed_programs.contains(program) {
+                warnings.push(format!(
+                    "Program {program} is in both allowed_programs and sponsor_only_programs; \
+                     allowed_programs wins"
+                ));
             }
         }
 
@@ -149,6 +184,7 @@ impl ConfigValidator {
 
         for (field, pubkeys) in [
             ("allowed_programs", config.validation.allowed_programs.as_slice()),
+            ("sponsor_only_programs", config.validation.sponsor_only_programs.as_slice()),
             require_one_of_programs,
             only_via_programs,
         ] {
@@ -159,13 +195,22 @@ impl ConfigValidator {
             }
         }
 
-        for (field, programs) in [require_one_of_programs, only_via_programs] {
-            for program in programs {
-                if !config.validation.allowed_programs.contains(program) {
-                    errors.push(format!(
-                        "Program {program} in {field} must also be in allowed_programs"
-                    ));
-                }
+        for program in require_one_of_programs.1 {
+            if !config.validation.allowed_programs.contains(program)
+                && !config.validation.sponsor_only_programs.contains(program)
+            {
+                errors.push(format!(
+                    "Program {program} in require_one_of_programs must also be in allowed_programs or sponsor_only_programs"
+                ));
+            }
+        }
+
+        for program in only_via_programs.1 {
+            if !config.validation.allowed_programs.contains(program) {
+                errors.push(format!(
+                    "Program {program} in {} must also be in allowed_programs",
+                    only_via_programs.0
+                ));
             }
         }
     }

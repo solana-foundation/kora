@@ -192,6 +192,10 @@ allowed_programs = [
     "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",  # Memo Program
 ]
 
+# Programs that may run only while no instruction for them, top-level or CPI, includes the
+# fee payer. Transfers inside them never count as payment. Ignored when allowed_programs = "All".
+sponsor_only_programs = []         # or "All"
+
 # Token allowlists (by mint address)
 allowed_tokens = ["<usdc-mint>"]
 allowed_spl_paid_tokens = ["<usdc-mint>"]

@@ -46,10 +46,12 @@ impl ConfigValidator {
             errors.push(format!("Token2022 extension validation failed: {e}"));
         }
 
-        let has_token_program =
-            config.validation.allowed_programs.contains(&SPL_TOKEN_PROGRAM_ID.to_string());
-        let has_token22_program =
-            config.validation.allowed_programs.contains(&TOKEN_2022_PROGRAM_ID.to_string());
+        let runnable = |program: String| {
+            config.validation.allowed_programs.contains(&program)
+                || config.validation.sponsor_only_programs.contains(&program)
+        };
+        let has_token_program = runnable(SPL_TOKEN_PROGRAM_ID.to_string());
+        let has_token22_program = runnable(TOKEN_2022_PROGRAM_ID.to_string());
 
         if has_token22_program
             && !config
@@ -71,7 +73,7 @@ impl ConfigValidator {
 
         if fees_enabled {
             if !has_token_program && !has_token22_program {
-                errors.push("When fees are enabled, at least one token program (SPL Token or Token2022) must be in allowed_programs".to_string());
+                errors.push("When fees are enabled, at least one token program (SPL Token or Token2022) must be in allowed_programs or sponsor_only_programs".to_string());
             }
 
             if !config.validation.allowed_spl_paid_tokens.has_tokens() {

@@ -36,19 +36,23 @@ impl TransactionValidator {
             unless self.fee_payer_policy.system.allow_assign,
             "Fee payer cannot be used for 'System Assign'");
 
-        // The owner allowlist/disallowed check holds for every Assign owner in a Kora-signed tx,
-        // not only when the fee payer is the reassigned account (parity with CreateAccount).
         for instruction in
             system_instructions.get(&ParsedSystemInstructionType::SystemAssign).unwrap_or(&vec![])
         {
-            if let ParsedSystemInstructionData::SystemAssign { account, owner, .. } = instruction {
+            if let ParsedSystemInstructionData::SystemAssign { account, authority, owner } =
+                instruction
+            {
                 if *account == self.fee_payer_pubkey && *owner != SYSTEM_PROGRAM_ID {
                     return Err(KoraError::InvalidTransaction(
                         "Fee payer cannot be reassigned to a program other than the System program"
                             .to_string(),
                     ));
                 }
-                self.validate_owner_program("Assign", owner)?;
+                self.validate_owner_program(
+                    "Assign",
+                    owner,
+                    *account == self.fee_payer_pubkey || *authority == self.fee_payer_pubkey,
+                )?;
             }
         }
 
@@ -61,16 +65,17 @@ impl TransactionValidator {
         for instruction in
             system_instructions.get(&ParsedSystemInstructionType::SystemAllocate).unwrap_or(&vec![])
         {
-            if let ParsedSystemInstructionData::SystemAllocate { owner: Some(owner), .. } =
+            if let ParsedSystemInstructionData::SystemAllocate { account, owner: Some(owner) } =
                 instruction
             {
-                self.validate_owner_program("AllocateWithSeed", owner)?;
+                self.validate_owner_program(
+                    "AllocateWithSeed",
+                    owner,
+                    *account == self.fee_payer_pubkey,
+                )?;
             }
         }
 
-        // allow_create_account gates Kora participating as the funder (payer), the seeded base
-        // signer, or the account being created (prefund brick). The owner allowlist/blocklist
-        // holds for every CreateAccount owner in a Kora-signed tx regardless of Kora's role.
         for instruction in system_instructions
             .get(&ParsedSystemInstructionType::SystemCreateAccount)
             .unwrap_or(&vec![])
@@ -98,7 +103,7 @@ impl TransactionValidator {
                     ));
                 }
 
-                self.validate_owner_program("CreateAccount", owner)?;
+                self.validate_owner_program("CreateAccount", owner, fee_payer_participates)?;
             }
         }
 
@@ -138,8 +143,18 @@ impl TransactionValidator {
         Ok(())
     }
 
-    fn validate_owner_program(&self, instruction: &str, owner: &Pubkey) -> Result<(), KoraError> {
-        if !self.allow_all_programs && !self.allowed_programs.contains(owner) {
+    /// With sponsor_only_programs set, an owner outside allowed_programs is accepted when the fee
+    /// payer is not involved, as long as the owner may run in the transaction.
+    fn validate_owner_program(
+        &self,
+        instruction: &str,
+        owner: &Pubkey,
+        fee_payer_involved: bool,
+    ) -> Result<(), KoraError> {
+        let owner_allowed = self.allow_all_programs
+            || self.allowed_programs.contains(owner)
+            || (!fee_payer_involved && self.program_may_run(owner));
+        if !owner_allowed {
             return Err(KoraError::InvalidTransaction(format!(
                 "{instruction} owner program {owner} is not in the allowed programs list"
             )));

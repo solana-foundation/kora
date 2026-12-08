@@ -97,6 +97,11 @@ impl ConfigValidator {
     ) {
         let accounts = [
             ("Program", config.validation.allowed_programs.as_slice(), AccountType::Program),
+            (
+                "Sponsor-only program",
+                config.validation.sponsor_only_programs.as_slice(),
+                AccountType::Program,
+            ),
             ("Token", config.validation.allowed_tokens.as_slice(), AccountType::Mint),
             (
                 "SPL paid token",

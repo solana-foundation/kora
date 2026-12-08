@@ -1854,6 +1854,71 @@ mod tests_token {
         .any(|transfer| transfer.is_inflow)
     }
 
+    async fn cpi_payment_counted(caller_allowed: bool) -> bool {
+        let payment_address = Pubkey::new_unique();
+        let fee_payer = Pubkey::new_unique();
+        let caller = Pubkey::new_unique();
+        let mint = Pubkey::from_str(USDC_DEVNET_MINT).unwrap();
+        let source_address = Pubkey::new_unique();
+        let destination_address = Pubkey::new_unique();
+        let source_account = TokenAccountMockBuilder::new()
+            .with_mint(&mint)
+            .with_owner(&Pubkey::new_unique())
+            .build();
+        let destination_account =
+            TokenAccountMockBuilder::new().with_mint(&mint).with_owner(&payment_address).build();
+
+        let call = Instruction::new_with_bytes(caller, &[], vec![]);
+        let message = VersionedMessage::Legacy(Message::new(&[call], Some(&fee_payer)));
+        let mut transaction_resolved =
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+        #[allow(deprecated)]
+        let payment = spl_token_interface::instruction::transfer(
+            &spl_token_interface::id(),
+            &source_address,
+            &destination_address,
+            &Pubkey::new_unique(),
+            &[],
+            1_000_000,
+        )
+        .unwrap();
+        transaction_resolved.push_inner_instruction(0, Some(0), payment).unwrap();
+
+        let rpc_client = RpcMockBuilder::new()
+            .build_with_sequential_accounts(vec![&source_account, &destination_account]);
+        let mut config = get_config().unwrap();
+        config.kora.cache.enabled = false;
+        if caller_allowed {
+            let crate::config::ProgramsConfig::Allowlist(programs) =
+                &mut config.validation.allowed_programs
+            else {
+                panic!("mock config uses an allowlist");
+            };
+            programs.push(caller.to_string());
+        }
+
+        TokenUtil::find_kora_token_transfers(
+            &config,
+            &mut transaction_resolved,
+            &rpc_client,
+            &payment_address,
+            &fee_payer,
+            None,
+        )
+        .await
+        .unwrap()
+        .iter()
+        .any(|transfer| transfer.is_inflow)
+    }
+
+    #[tokio::test]
+    async fn test_cpi_payment_counts_only_inside_allowed_programs() {
+        let _lock = ConfigMockBuilder::new().with_cache_enabled(false).build_and_setup();
+
+        assert!(cpi_payment_counted(true).await);
+        assert!(!cpi_payment_counted(false).await);
+    }
+
     #[tokio::test]
     async fn test_payment_destination_closable_only_by_separate_payment_address_counts() {
         let _lock = ConfigMockBuilder::new().with_cache_enabled(false).build_and_setup();

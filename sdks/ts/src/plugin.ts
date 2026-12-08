@@ -121,6 +121,9 @@ export function koraPlugin(config: KoraPluginConfig) {
                         ),
                         allowed_tokens: result.validation_config.allowed_tokens.map(addr => address(addr)),
                         disallowed_accounts: result.validation_config.disallowed_accounts.map(addr => address(addr)),
+                        sponsor_only_programs: Array.isArray(result.validation_config.sponsor_only_programs)
+                            ? result.validation_config.sponsor_only_programs.map(addr => address(addr))
+                            : result.validation_config.sponsor_only_programs,
                     },
                 };
             },

@@ -264,6 +264,8 @@ export type PriceSource = 'Jupiter' | 'Mock';
 export interface ValidationConfig {
     /** List of allowed Solana program IDs, or "All" to allow any program. */
     allowed_programs: 'All' | string[];
+    /** Programs that may run only when no instruction for them includes the fee payer, or "All". */
+    sponsor_only_programs?: 'All' | string[];
     /** List of SPL tokens accepted for paid transactions */
     allowed_spl_paid_tokens: string[];
     /** Token mints the node supports; fee payer token outflows are limited to these mints */
@@ -682,6 +684,8 @@ export interface KitSignAndSendBundleResponse {
 export interface KitValidationConfig {
     /** List of allowed Solana program IDs, or "All" to allow any program. */
     allowed_programs: 'All' | Address[];
+    /** Programs that may run only when no instruction for them includes the fee payer, or "All". */
+    sponsor_only_programs?: 'All' | Address[];
     /** List of SPL tokens accepted for paid transactions */
     allowed_spl_paid_tokens: Address[];
     /** List of allowed token mint addresses for fee payment */
