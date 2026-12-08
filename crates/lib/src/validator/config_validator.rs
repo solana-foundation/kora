@@ -729,6 +729,31 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn test_bundles_with_wildcard_programs_warn_about_sequential_state() {
+        let bundle_warning = "Bundles are enabled with allowed_programs set to \"All\"";
+        for bundle_enabled in [true, false] {
+            let mut config = ConfigMockBuilder::new().build();
+            config.kora.cache.enabled = false;
+            config.validation.allowed_programs = ProgramsConfig::All;
+            config.kora.bundle.enabled = bundle_enabled;
+            config.kora.bundle.jito.simulate_bundle_url = Some("https://jito.example".to_string());
+
+            let _ = update_config(config);
+
+            let rpc_client = RpcMockBuilder::new().build();
+            let warnings = ConfigValidator::validate_with_result(&rpc_client, true)
+                .await
+                .expect("config should validate with warnings only");
+            assert_eq!(
+                warnings.iter().any(|w| w.contains(bundle_warning)),
+                bundle_enabled,
+                "bundle_enabled = {bundle_enabled}, warnings: {warnings:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_gas_swap_plugin_requires_system_program() {
         let mut config = ConfigMockBuilder::new().build();
         config.kora.cache.enabled = false;
