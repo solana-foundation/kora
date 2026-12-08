@@ -11,9 +11,9 @@ use std::sync::LazyLock;
 
 /// Regex patterns for detecting sensitive data
 static URL_WITH_CREDENTIALS_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    // Generic URL pattern with embedded credentials: protocol://user:password@host
+    // Generic URL pattern with embedded credentials: protocol://user[:password]@host
     // Matches any protocol (redis, http, https, postgres, mysql, mongodb, etc.)
-    Regex::new(r"[a-z][a-z0-9+.-]*://[^:@\s]+:[^@\s]+@[^\s]+")
+    Regex::new(r"(?i)[a-z][a-z0-9+.-]*://[^:@/\s]*(?::[^@\s]*)?@[^\s]+")
         .expect("Failed to create url regex pattern")
 });
 
@@ -21,7 +21,7 @@ static HTTP_URL_PATH_QUERY_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     // HTTP(S) URLs where the secret lives in the path or query string rather than
     // userinfo (e.g. Helius `?api-key=`, QuickNode/Alchemy path tokens). Keeps the
     // scheme+host for debugging context and redacts everything after it.
-    Regex::new(r#"(https?://[^/?\s]+)[/?](?:[^\s)'"\]]*[^\s)'".,;!\]])?"#)
+    Regex::new(r#"(?i)(https?://[^/?\s]+)[/?](?:[^\s)'"\]]*[^\s)'".,;!\]])?"#)
         .expect("Failed to create http url path/query regex pattern")
 });
 
@@ -92,6 +92,28 @@ mod tests {
         assert!(sanitized.contains("[REDACTED_URL]"));
         assert!(!sanitized.contains("admin"));
         assert!(!sanitized.contains("secret123"));
+    }
+
+    #[test]
+    fn test_sanitize_url_with_userinfo_without_password() {
+        for msg in ["rpc https://TOKENSECRET@rpc.example.com/x", "redis://:PASSSECRET@cache:6379"] {
+            let sanitized = sanitize_message(msg);
+            assert!(!sanitized.contains("SECRET"), "leaked in {sanitized}");
+            assert!(sanitized.contains("[REDACTED_URL]"));
+        }
+        assert_eq!(
+            sanitize_message("https://rpc.example.com/a@b"),
+            "https://rpc.example.com[REDACTED_PATH]"
+        );
+    }
+
+    #[test]
+    fn test_sanitize_url_with_uppercase_scheme() {
+        let sanitized =
+            sanitize_message("rpc HTTPS://rpc.example.com/PATHSECRET?api-key=QUERYSECRET");
+        assert_eq!(sanitized, "rpc HTTPS://rpc.example.com[REDACTED_PATH]");
+        let sanitized = sanitize_message("rpc HTTP://USER:PWSECRET@rpc.example.com/");
+        assert_eq!(sanitized, "rpc [REDACTED_URL]");
     }
 
     #[test]

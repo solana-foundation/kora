@@ -5,8 +5,8 @@ use crate::{
     config::{
         default_allowed_transaction_versions, AuthConfig, BundleConfig, CacheConfig, Config,
         EnabledMethods, FeePayerBalanceMetricsConfig, FeePayerPolicy, KoraConfig, LighthouseConfig,
-        MetricsConfig, PluginsConfig, ProgramsConfig, SplTokenConfig, Token2022Config,
-        ValidationConfig, CORS_WILDCARD,
+        MetricsConfig, PluginsConfig, ProgramsConfig, RpcFailoverConfig, SplTokenConfig,
+        Token2022Config, ValidationConfig, CORS_WILDCARD,
     },
     constant::DEFAULT_MAX_REQUEST_BODY_SIZE,
     fee::price::{PriceConfig, PriceModel},
@@ -123,6 +123,7 @@ impl ConfigMockBuilder {
                     force_sig_verify: false,
                     sign_timeout_seconds: 10,
                     sign_max_retries: 2,
+                    rpc: RpcFailoverConfig::default(),
                 },
                 metrics: MetricsConfig::default(),
             },
@@ -357,6 +358,7 @@ impl KoraConfigBuilder {
                 force_sig_verify: false,
                 sign_timeout_seconds: 10,
                 sign_max_retries: 2,
+                rpc: RpcFailoverConfig::default(),
             },
         }
     }

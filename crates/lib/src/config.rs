@@ -813,6 +813,7 @@ pub struct KoraConfig {
     pub sign_timeout_seconds: u64,
     /// Maximum number of retries for signing a transaction. Default: 2.
     pub sign_max_retries: u32,
+    pub rpc: RpcFailoverConfig,
 }
 
 impl Default for KoraConfig {
@@ -833,6 +834,27 @@ impl Default for KoraConfig {
             force_sig_verify: false,
             sign_timeout_seconds: 10,
             sign_max_retries: 2,
+            rpc: RpcFailoverConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RpcFailoverConfig {
+    pub attempt_timeout_seconds: u64,
+    pub request_timeout_seconds: u64,
+    pub failure_threshold: u32,
+    pub cooldown_seconds: u64,
+}
+
+impl Default for RpcFailoverConfig {
+    fn default() -> Self {
+        Self {
+            attempt_timeout_seconds: 10,
+            request_timeout_seconds: 90,
+            failure_threshold: 3,
+            cooldown_seconds: 30,
         }
     }
 }
@@ -1598,6 +1620,29 @@ allow_advance = true
         assert!(!config.validation.fee_payer_policy.system.nonce.allow_withdraw);
         assert!(!config.validation.fee_payer_policy.system.nonce.allow_authorize);
         assert!(!config.validation.fee_payer_policy.system.allow_assign);
+    }
+
+    #[test]
+    fn test_kora_rpc_section_is_optional_and_partial_tables_use_defaults() {
+        let toml_content = ConfigBuilder::new().build_toml();
+        let config: Config = toml::from_str(&toml_content).expect("Config without [kora.rpc]");
+        assert_eq!(config.kora.rpc.attempt_timeout_seconds, 10);
+        assert_eq!(config.kora.rpc.request_timeout_seconds, 90);
+        assert_eq!(config.kora.rpc.failure_threshold, 3);
+        assert_eq!(config.kora.rpc.cooldown_seconds, 30);
+
+        let mut toml_content = ConfigBuilder::new().build_toml();
+        toml_content.push_str(
+            r#"
+[kora.rpc]
+attempt_timeout_seconds = 4
+"#,
+        );
+        let config: Config = toml::from_str(&toml_content).expect("partial [kora.rpc]");
+        assert_eq!(config.kora.rpc.attempt_timeout_seconds, 4);
+        assert_eq!(config.kora.rpc.request_timeout_seconds, 90);
+        assert_eq!(config.kora.rpc.failure_threshold, 3);
+        assert_eq!(config.kora.rpc.cooldown_seconds, 30);
     }
 
     #[test]

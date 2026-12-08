@@ -88,6 +88,20 @@ impl ConfigValidator {
             ));
         }
 
+        let rpc = &config.kora.rpc;
+        if rpc.attempt_timeout_seconds == 0 {
+            errors.push("[kora.rpc] attempt_timeout_seconds must be at least 1".to_string());
+        }
+        if rpc.request_timeout_seconds < rpc.attempt_timeout_seconds {
+            errors.push(format!(
+                "[kora.rpc] request_timeout_seconds ({}) must be at least attempt_timeout_seconds ({})",
+                rpc.request_timeout_seconds, rpc.attempt_timeout_seconds
+            ));
+        }
+        if rpc.failure_threshold == 0 {
+            errors.push("[kora.rpc] failure_threshold must be at least 1".to_string());
+        }
+
         let mut unique_plugins = std::collections::HashSet::new();
         for plugin in &config.kora.plugins.enabled {
             if !unique_plugins.insert(plugin.clone()) {

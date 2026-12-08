@@ -67,6 +67,10 @@ path = "loader_v3_deploy/main.rs"
 name = "create_account_only_via"
 path = "create_account_only_via/main.rs"
 
+[[test]]
+name = "rpc_failover"
+path = "rpc_failover/main.rs"
+
 [dependencies]
 kora-lib = { path = "../crates/lib" }
 solana-sdk = { workspace = true }
