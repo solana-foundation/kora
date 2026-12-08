@@ -47,6 +47,14 @@ default_ttl = 300                  # Default TTL in seconds (5 minutes)
 account_ttl = 60                   # Account data TTL in seconds (1 minute)
 price_ttl = 0                     # Token price TTL in seconds (set to 0 to disable price caching while keeping account caching on)
 
+# Solana RPC failover. Endpoints come from --rpc-url / RPC_URL as a comma-separated list
+# tried in order (the first is the primary). URLs are never set here because they carry API keys.
+# [kora.rpc_failover]
+# attempt_timeout_seconds = 10    # Timeout for one attempt against one endpoint
+# request_timeout_seconds = 90    # Overall timeout for one RPC call across all endpoints
+# failure_threshold = 3           # Consecutive endpoint failures that open its circuit breaker
+# cooldown_seconds = 30           # Wait before an open breaker lets one probe request through
+
 # Enable/disable specific RPC methods
 [kora.enabled_methods]
 liveness = true

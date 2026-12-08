@@ -7,7 +7,7 @@ use kora_lib::{
     admin::token_util::initialize_atas,
     error::KoraError,
     log::LoggingFormat,
-    rpc::get_rpc_client,
+    rpc::{get_failover_rpc_client, get_rpc_client},
     rpc_server::{run_rpc_server, KoraRpc, RpcArgs},
     signer::init::init_signers,
     state::init_config,
@@ -102,13 +102,25 @@ async fn main() -> Result<(), KoraError> {
         print_error(&format!("Failed to load config: {e}"));
         std::process::exit(1);
     });
+    let rpc_failover_config = config.kora.rpc_failover.clone();
 
     init_config(config).unwrap_or_else(|e| {
         print_error(&format!("Failed to initialize config: {e}"));
         std::process::exit(1);
     });
 
-    let rpc_client = get_rpc_client(&cli.global_args.rpc_url);
+    let rpc_urls = &cli.global_args.rpc_url;
+    let rpc_client = match get_failover_rpc_client(rpc_urls, &rpc_failover_config) {
+        Ok(rpc_client) => rpc_client,
+        Err(e) if !needs_rpc(&cli.command) => {
+            println!("Warning: {e}");
+            get_rpc_client(&rpc_urls.join(","))
+        }
+        Err(e) => {
+            print_error(&format!("Failed to create RPC client: {e}"));
+            std::process::exit(1);
+        }
+    };
 
     match cli.command {
         Some(Commands::Config { config_command }) => {
@@ -167,8 +179,6 @@ async fn main() -> Result<(), KoraError> {
                         std::process::exit(1);
                     });
                 }
-
-                let rpc_client = get_rpc_client(&cli.global_args.rpc_url);
 
                 if let Err(e) = CacheUtil::init(&rpc_client).await {
                     print_error(&format!("Failed to initialize cache: {e}"));
@@ -232,6 +242,13 @@ async fn main() -> Result<(), KoraError> {
     }
 
     Ok(())
+}
+
+fn needs_rpc(command: &Option<Commands>) -> bool {
+    !matches!(
+        command,
+        None | Some(Commands::Config { config_command: ConfigCommands::Validate { .. } })
+    )
 }
 
 fn print_error(message: &str) {

@@ -26,6 +26,10 @@ defaults to `host.docker.internal:8080` at `/metrics`. If you change `port` or `
 - `kora_http_request_duration_seconds{method}` - Histogram of request durations by JSON-RPC method
 - `kora_http_rejections_total{method, reason}` - Counter of rejected HTTP requests by method and rejection reason (e.g. `auth_failure`, `rate_limit`)
 
+### Solana RPC Failover Metrics
+- `kora_rpc_failovers_total{endpoint}` - Counter of Solana RPC calls that moved to the next endpoint after the endpoint at this index (0 is the first URL in `--rpc-url`) failed
+- `kora_rpc_endpoint_circuit_open{endpoint}` - Gauge, 1 while the circuit breaker of the endpoint at this index is open or half-open, 0 when closed
+
 ## Monitoring Stack
 
 ### Prometheus Configuration

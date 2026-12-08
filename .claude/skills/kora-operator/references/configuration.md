@@ -7,6 +7,7 @@ Complete reference for all kora.toml sections and fields.
 - [Core Settings](#core-settings)
 - [Authentication](#authentication)
 - [Caching](#caching)
+- [Solana RPC Failover](#solana-rpc-failover)
 - [Usage Limits](#usage-limits)
 - [Enabled Methods](#enabled-methods)
 - [Bundle Configuration](#bundle-configuration)
@@ -72,6 +73,52 @@ account_ttl = 60                   # Token account cache TTL
 ```
 
 Caches token account lookups. Optional but recommended for high-throughput production.
+
+---
+
+## Solana RPC Failover
+
+`--rpc-url` (env `RPC_URL`) accepts a comma-separated list of endpoints, tried in order. The first
+is the primary. A single URL behaves as before. URLs that contain a comma are not supported in the
+list. Exact duplicates are dropped. `kora rpc start`, `initialize-atas` and `validate-with-rpc`
+refuse to start if an entry is not an http or https URL. Keep URLs out of `kora.toml`: they usually
+carry API keys.
+
+```bash
+RPC_URL="https://primary.example.com/?api-key=...,https://backup.example.com/<token>"
+```
+
+```toml
+[kora.rpc_failover]
+attempt_timeout_seconds = 10   # One attempt against one endpoint (default: 10, min 1)
+request_timeout_seconds = 90   # Across all endpoints (default: 90, >= attempt_timeout_seconds)
+failure_threshold = 3          # Consecutive endpoint faults that open a breaker (default: 3, min 1)
+cooldown_seconds = 30          # Wait before an open breaker lets one probe through (default: 30)
+```
+
+Each call goes to the first endpoint whose breaker is closed, or whose cooldown has passed (one
+probe request at a time). It moves to the next endpoint on an endpoint fault and returns at once on
+a request fault:
+
+| Endpoint fault (try next endpoint) | Request fault (returned as is) |
+|---|---|
+| Connect or transport error, attempt timeout | Preflight or simulation failure |
+| HTTP 5xx, 401, 403, 404, 408 and 429 | Other HTTP 4xx (breaker untouched) |
+| 200 with a body that is not a JSON-RPC response | Invalid params |
+| JSON-RPC errors -32603 and -32005 | Any other JSON-RPC error |
+
+A 429 moves to the next endpoint at once. When no other endpoint is left for the call (a single
+URL, or the others already failed), the same endpoint is retried up to 5 times, waiting 500ms or
+`Retry-After` (under 120s), within `request_timeout_seconds`.
+
+A request fault counts as a success for the breaker. When every breaker is open the endpoints are
+still tried in order, so a single endpoint never rejects calls on its own. If all endpoints fail,
+the last endpoint fault is returned. Resending a signed transaction to the next endpoint is safe: a
+signature cannot execute twice. If the next endpoint answers "already processed" after a resend,
+the call returns the transaction signature as a success.
+
+Logs and metrics name endpoints by index (0 is the primary) and scheme, host and port, never the
+full URL. See `kora_rpc_failovers_total` and `kora_rpc_endpoint_circuit_open` under Metrics.
 
 ---
 
@@ -368,6 +415,10 @@ Exposes Prometheus `/metrics` endpoint with:
 - `kora_http_request_duration_seconds` - Response time percentiles
 - `signer_balance_lamports{signer_name, signer_pubkey}` - SOL balance per signer
 - `signer_balance_fetch_errors_total{signer_name, signer_pubkey}` - Failed balance fetches. On failure `signer_balance_lamports` keeps its last value instead of dropping to 0, so alert on this counter for "balance unknown"
+- `kora_rpc_failovers_total{endpoint}` - Calls that moved to the next Solana RPC endpoint after
+  the endpoint at this index failed
+- `kora_rpc_endpoint_circuit_open{endpoint}` - 1 while the breaker of the endpoint at this index is
+  open or half-open
 
 Use with Prometheus + Grafana. Run `just run-metrics` for local setup.
 

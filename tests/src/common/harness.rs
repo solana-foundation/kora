@@ -77,7 +77,7 @@ pub struct KoraHarness {
 }
 
 impl KoraHarness {
-    pub async fn start(spec: KoraSpec) -> Result<Self> {
+    pub async fn start(spec: KoraSpec, primary_rpc_url: Option<&str>) -> Result<Self> {
         let (surfnet, lookup_tables) = start_surfnet_with_retry().await?;
 
         let rpc_url = surfnet.rpc_url().to_string();
@@ -99,8 +99,12 @@ impl KoraHarness {
             initialize_payment_atas(&config_path, &signers_path, &rpc_url).await?;
         }
 
+        let kora_rpc_urls = match primary_rpc_url {
+            Some(primary) => format!("{primary},{rpc_url}"),
+            None => rpc_url.clone(),
+        };
         let port = free_port()?;
-        let mut kora = spawn_kora(&config_path, &signers_path, &rpc_url, port)?;
+        let mut kora = spawn_kora(&config_path, &signers_path, &kora_rpc_urls, port)?;
         register_kora_teardown(&kora)?;
         wait_for_liveness(&mut kora, port).await?;
 
@@ -117,17 +121,30 @@ impl KoraHarness {
 /// Contexts are rebuilt per test rather than shared: every `#[tokio::test]` owns
 /// its runtime, and a client outliving that runtime loses its dispatch task.
 pub async fn harness_context(spec: KoraSpec) -> TestContext {
-    let harness = started(spec).await;
+    context_for(started(spec).await).await
+}
 
+pub async fn harness_context_behind_primary_rpc(
+    spec: KoraSpec,
+    primary_rpc_url: &'static str,
+) -> TestContext {
+    context_for(start_once(spec, Some(primary_rpc_url)).await).await
+}
+
+async fn context_for(harness: &KoraHarness) -> TestContext {
     TestContext::with_urls(harness.server_url.clone(), harness.rpc_url.clone())
         .await
         .expect("Failed to create test context")
 }
 
 pub async fn started(spec: KoraSpec) -> &'static KoraHarness {
+    start_once(spec, None).await
+}
+
+async fn start_once(spec: KoraSpec, primary_rpc_url: Option<&'static str>) -> &'static KoraHarness {
     HARNESS
         .get_or_init(|| async {
-            KoraHarness::start(spec).await.expect("Failed to start Kora harness")
+            KoraHarness::start(spec, primary_rpc_url).await.expect("Failed to start Kora harness")
         })
         .await
 }
