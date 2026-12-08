@@ -27,7 +27,7 @@ serde_json = { workspace = true }
 solana-account-decoder-client-types = "4.1"
 solana-client = { workspace = true }
 solana-commitment-config = { workspace = true }
-solana-keychain = { version = "=2.1.0-beta.1", default-features = false, features = ["memory"] }
+solana-keychain = { version = "=2.1.0-beta.2", default-features = false, features = ["memory"] }
 solana-loader-v3-interface = { workspace = true }
 solana-loader-v4-interface = { workspace = true }
 solana-sdk = { workspace = true }
