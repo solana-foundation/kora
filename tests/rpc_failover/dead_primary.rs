@@ -15,7 +15,7 @@ async fn test_get_blockhash_served_by_secondary() {
 }
 
 #[tokio::test]
-async fn test_sign_transaction_served_by_secondary() {
+async fn test_sign_transaction_skips_the_primary_once_its_breaker_opens() {
     let ctx = crate::ctx().await;
     let sender = SenderTestHelper::get_test_sender_keypair();
     let fee_payer = FeePayerTestHelper::get_fee_payer_pubkey();
@@ -36,14 +36,28 @@ async fn test_sign_transaction_served_by_secondary() {
         .await
         .expect("Failed to create signed test transaction");
 
-    for _ in 0..5 {
+    let sign = || async {
         let response: serde_json::Value = ctx
             .rpc_call("signTransaction", rpc_params![transaction.clone()])
             .await
             .expect("signTransaction should succeed through the secondary endpoint");
         assert!(response["signed_transaction"].as_str().is_some());
+    };
+
+    for _ in 0..3 {
+        sign().await;
     }
-    assert!(crate::primary_connections() > 0, "Kora never tried the primary endpoint");
+    let connections = crate::primary_connections();
+    assert!(connections > 0, "Kora never tried the primary endpoint");
+
+    for _ in 0..5 {
+        sign().await;
+    }
+    assert_eq!(
+        crate::primary_connections(),
+        connections,
+        "Kora kept calling the primary while its breaker was open"
+    );
 }
 
 #[tokio::test]

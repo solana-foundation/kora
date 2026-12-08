@@ -89,7 +89,7 @@ RPC_URL="https://primary.example.com/?api-key=...,https://backup.example.com/<to
 ```
 
 ```toml
-[kora.rpc]
+[kora.rpc_failover]
 attempt_timeout_seconds = 10   # One attempt against one endpoint (default: 10, min 1)
 request_timeout_seconds = 90   # Across all endpoints (default: 90, >= attempt_timeout_seconds)
 failure_threshold = 3          # Consecutive endpoint faults that open a breaker (default: 3, min 1)

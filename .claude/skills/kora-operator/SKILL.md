@@ -40,7 +40,7 @@ mints exist, that the fee payer is funded). Worth running before a first deploy.
 destination has no associated token accounts and transactions fail at execution, not validation.
 
 `--rpc-url` (env `RPC_URL`) overrides the config and takes a comma-separated list for failover
-(see `[kora.rpc]` in the configuration reference). `kora rpc start --help` covers port, logging
+(see `[kora.rpc_failover]` in the configuration reference). `kora rpc start --help` covers port, logging
 format, `--no-load-signer`, and the ATA batching flags.
 
 ## Decisions that matter

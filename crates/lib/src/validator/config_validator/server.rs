@@ -9,6 +9,8 @@ use solana_sdk::pubkey::Pubkey;
 use std::str::FromStr;
 
 const MIN_SIGN_TIMEOUT_SECONDS: u64 = 1;
+const MIN_RPC_ATTEMPT_TIMEOUT_SECONDS: u64 = 1;
+const MIN_RPC_FAILURE_THRESHOLD: u32 = 1;
 const HIGH_SIGN_MAX_RETRIES_WARNING_THRESHOLD: u32 = 10;
 
 impl ConfigValidator {
@@ -88,18 +90,26 @@ impl ConfigValidator {
             ));
         }
 
-        let rpc = &config.kora.rpc;
-        if rpc.attempt_timeout_seconds == 0 {
-            errors.push("[kora.rpc] attempt_timeout_seconds must be at least 1".to_string());
+        let rpc = &config.kora.rpc_failover;
+        if rpc.attempt_timeout_seconds < MIN_RPC_ATTEMPT_TIMEOUT_SECONDS {
+            errors.push(
+                "[kora.rpc_failover] attempt_timeout_seconds must be at least 1 second".to_string(),
+            );
         }
         if rpc.request_timeout_seconds < rpc.attempt_timeout_seconds {
             errors.push(format!(
-                "[kora.rpc] request_timeout_seconds ({}) must be at least attempt_timeout_seconds ({})",
+                "[kora.rpc_failover] request_timeout_seconds ({}) must be at least attempt_timeout_seconds ({})",
                 rpc.request_timeout_seconds, rpc.attempt_timeout_seconds
             ));
         }
-        if rpc.failure_threshold == 0 {
-            errors.push("[kora.rpc] failure_threshold must be at least 1".to_string());
+        if rpc.failure_threshold < MIN_RPC_FAILURE_THRESHOLD {
+            errors.push("[kora.rpc_failover] failure_threshold must be at least 1".to_string());
+        }
+        if rpc.cooldown_seconds == 0 {
+            warnings.push(
+                "[kora.rpc_failover] cooldown_seconds is 0 - a failing endpoint is retried on every call"
+                    .to_string(),
+            );
         }
 
         let mut unique_plugins = std::collections::HashSet::new();

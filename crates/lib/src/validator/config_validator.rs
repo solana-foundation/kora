@@ -634,7 +634,7 @@ mod tests {
                 force_sig_verify: false,
                 sign_timeout_seconds: 10,
                 sign_max_retries: 2,
-                rpc: RpcFailoverConfig::default(),
+                rpc_failover: RpcFailoverConfig::default(),
             },
             metrics: MetricsConfig::default(),
         };
@@ -2541,8 +2541,9 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_validate_rpc_failover_settings() {
-        let mut config = crate::tests::config_mock::ConfigMockBuilder::new().build();
-        config.kora.rpc = RpcFailoverConfig {
+        let mut config =
+            crate::tests::config_mock::ConfigMockBuilder::new().with_cache_enabled(false).build();
+        config.kora.rpc_failover = RpcFailoverConfig {
             attempt_timeout_seconds: 0,
             request_timeout_seconds: 0,
             failure_threshold: 0,
@@ -2551,10 +2552,12 @@ mod tests {
         crate::state::update_config(config.clone()).unwrap();
         let rpc_client = crate::tests::rpc_mock::RpcMockBuilder::new().build();
         let errors = ConfigValidator::validate_with_result(&rpc_client, true).await.unwrap_err();
-        assert!(errors.iter().any(|e| e.contains("attempt_timeout_seconds must be at least 1")));
+        assert!(errors
+            .iter()
+            .any(|e| e.contains("attempt_timeout_seconds must be at least 1 second")));
         assert!(errors.iter().any(|e| e.contains("failure_threshold must be at least 1")));
 
-        config.kora.rpc = RpcFailoverConfig {
+        config.kora.rpc_failover = RpcFailoverConfig {
             attempt_timeout_seconds: 20,
             request_timeout_seconds: 10,
             ..RpcFailoverConfig::default()
@@ -2565,10 +2568,19 @@ mod tests {
             "request_timeout_seconds (10) must be at least attempt_timeout_seconds (20)"
         )));
 
-        config.kora.rpc = RpcFailoverConfig::default();
+        config.kora.rpc_failover = RpcFailoverConfig { cooldown_seconds: 0, ..Default::default() };
+        crate::state::update_config(config.clone()).unwrap();
+        let warnings = ConfigValidator::validate_with_result(&rpc_client, true).await.unwrap();
+        assert!(warnings.iter().any(|w| w.contains("cooldown_seconds is 0")));
+
+        config.kora.rpc_failover = RpcFailoverConfig::default();
         crate::state::update_config(config).unwrap();
         let result = ConfigValidator::validate_with_result(&rpc_client, true).await;
-        assert!(!result.err().unwrap_or_default().iter().any(|e| e.contains("[kora.rpc]")));
+        assert!(!result
+            .err()
+            .unwrap_or_default()
+            .iter()
+            .any(|e| e.contains("[kora.rpc_failover]")));
     }
 
     #[tokio::test]

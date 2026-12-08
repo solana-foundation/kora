@@ -102,7 +102,7 @@ async fn main() -> Result<(), KoraError> {
         print_error(&format!("Failed to load config: {e}"));
         std::process::exit(1);
     });
-    let rpc_failover_config = config.kora.rpc.clone();
+    let rpc_failover_config = config.kora.rpc_failover.clone();
 
     init_config(config).unwrap_or_else(|e| {
         print_error(&format!("Failed to initialize config: {e}"));
@@ -112,9 +112,12 @@ async fn main() -> Result<(), KoraError> {
     let rpc_urls = &cli.global_args.rpc_url;
     let rpc_client = match get_failover_rpc_client(rpc_urls, &rpc_failover_config) {
         Ok(rpc_client) => rpc_client,
-        Err(_) if !needs_rpc(&cli.command) => get_rpc_client(&rpc_urls.join(",")),
+        Err(e) if !needs_rpc(&cli.command) => {
+            println!("Warning: {e}");
+            get_rpc_client(&rpc_urls.join(","))
+        }
         Err(e) => {
-            print_error(&format!("Invalid RPC URL configuration: {e}"));
+            print_error(&format!("Failed to create RPC client: {e}"));
             std::process::exit(1);
         }
     };

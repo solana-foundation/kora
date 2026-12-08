@@ -813,7 +813,8 @@ pub struct KoraConfig {
     pub sign_timeout_seconds: u64,
     /// Maximum number of retries for signing a transaction. Default: 2.
     pub sign_max_retries: u32,
-    pub rpc: RpcFailoverConfig,
+    /// Solana RPC failover tuning. Endpoints come from `--rpc-url`, never from this file.
+    pub rpc_failover: RpcFailoverConfig,
 }
 
 impl Default for KoraConfig {
@@ -834,7 +835,7 @@ impl Default for KoraConfig {
             force_sig_verify: false,
             sign_timeout_seconds: 10,
             sign_max_retries: 2,
-            rpc: RpcFailoverConfig::default(),
+            rpc_failover: RpcFailoverConfig::default(),
         }
     }
 }
@@ -842,9 +843,13 @@ impl Default for KoraConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RpcFailoverConfig {
+    /// Timeout for one attempt against one endpoint, in seconds. Default: 10.
     pub attempt_timeout_seconds: u64,
+    /// Overall timeout for one RPC call across all endpoints, in seconds. Default: 90.
     pub request_timeout_seconds: u64,
+    /// Consecutive endpoint failures that open its circuit breaker. Default: 3.
     pub failure_threshold: u32,
+    /// Wait before an open breaker lets one probe request through, in seconds. Default: 30.
     pub cooldown_seconds: u64,
 }
 
@@ -1625,24 +1630,26 @@ allow_advance = true
     #[test]
     fn test_kora_rpc_section_is_optional_and_partial_tables_use_defaults() {
         let toml_content = ConfigBuilder::new().build_toml();
-        let config: Config = toml::from_str(&toml_content).expect("Config without [kora.rpc]");
-        assert_eq!(config.kora.rpc.attempt_timeout_seconds, 10);
-        assert_eq!(config.kora.rpc.request_timeout_seconds, 90);
-        assert_eq!(config.kora.rpc.failure_threshold, 3);
-        assert_eq!(config.kora.rpc.cooldown_seconds, 30);
+        let config: Config =
+            toml::from_str(&toml_content).expect("Config without [kora.rpc_failover] should parse");
+        assert_eq!(config.kora.rpc_failover.attempt_timeout_seconds, 10);
+        assert_eq!(config.kora.rpc_failover.request_timeout_seconds, 90);
+        assert_eq!(config.kora.rpc_failover.failure_threshold, 3);
+        assert_eq!(config.kora.rpc_failover.cooldown_seconds, 30);
 
         let mut toml_content = ConfigBuilder::new().build_toml();
         toml_content.push_str(
             r#"
-[kora.rpc]
+[kora.rpc_failover]
 attempt_timeout_seconds = 4
 "#,
         );
-        let config: Config = toml::from_str(&toml_content).expect("partial [kora.rpc]");
-        assert_eq!(config.kora.rpc.attempt_timeout_seconds, 4);
-        assert_eq!(config.kora.rpc.request_timeout_seconds, 90);
-        assert_eq!(config.kora.rpc.failure_threshold, 3);
-        assert_eq!(config.kora.rpc.cooldown_seconds, 30);
+        let config: Config =
+            toml::from_str(&toml_content).expect("Partial [kora.rpc_failover] should parse");
+        assert_eq!(config.kora.rpc_failover.attempt_timeout_seconds, 4);
+        assert_eq!(config.kora.rpc_failover.request_timeout_seconds, 90);
+        assert_eq!(config.kora.rpc_failover.failure_threshold, 3);
+        assert_eq!(config.kora.rpc_failover.cooldown_seconds, 30);
     }
 
     #[test]

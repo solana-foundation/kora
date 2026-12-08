@@ -36,12 +36,14 @@ impl RpcFailoverMetrics {
             panic!("Metrics initialization failed - cannot continue")
         });
 
-        if let Err(e) = prometheus::register(Box::new(failovers_total.clone())) {
+        prometheus::register(Box::new(failovers_total.clone())).unwrap_or_else(|e| {
             log::error!("Failed to register rpc_failovers_total metric: {e:?}");
-        }
-        if let Err(e) = prometheus::register(Box::new(circuit_open.clone())) {
+            panic!("Metrics initialization failed - cannot continue")
+        });
+        prometheus::register(Box::new(circuit_open.clone())).unwrap_or_else(|e| {
             log::error!("Failed to register rpc_endpoint_circuit_open metric: {e:?}");
-        }
+            panic!("Metrics initialization failed - cannot continue")
+        });
 
         Self { failovers_total, circuit_open }
     }

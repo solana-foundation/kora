@@ -123,7 +123,7 @@ impl ConfigMockBuilder {
                     force_sig_verify: false,
                     sign_timeout_seconds: 10,
                     sign_max_retries: 2,
-                    rpc: RpcFailoverConfig::default(),
+                    rpc_failover: RpcFailoverConfig::default(),
                 },
                 metrics: MetricsConfig::default(),
             },
@@ -358,7 +358,7 @@ impl KoraConfigBuilder {
                 force_sig_verify: false,
                 sign_timeout_seconds: 10,
                 sign_max_retries: 2,
-                rpc: RpcFailoverConfig::default(),
+                rpc_failover: RpcFailoverConfig::default(),
             },
         }
     }

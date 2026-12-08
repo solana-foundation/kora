@@ -37,8 +37,9 @@ const JSON_RPC_INTERNAL_ERROR: i64 = -32603;
 const ENDPOINT_FAULT_CODES: [i64; 2] =
     [JSON_RPC_INTERNAL_ERROR, JSON_RPC_SERVER_ERROR_NODE_UNHEALTHY];
 
-const ENDPOINT_FAULT_CLIENT_STATUSES: [StatusCode; 4] = [
+const ENDPOINT_FAULT_CLIENT_STATUSES: [StatusCode; 5] = [
     StatusCode::UNAUTHORIZED,
+    StatusCode::PAYMENT_REQUIRED,
     StatusCode::FORBIDDEN,
     StatusCode::NOT_FOUND,
     StatusCode::REQUEST_TIMEOUT,
@@ -137,10 +138,6 @@ impl Breaker {
         }
     }
 
-    fn force(&self) -> Admission {
-        self.admission(false)
-    }
-
     fn record_success(&mut self, admission: Admission) {
         if admission.generation != self.generation {
             return;
@@ -164,15 +161,6 @@ impl Breaker {
             }
             BreakerState::HalfOpen if admission.probe => self.open(now, policy),
             BreakerState::HalfOpen | BreakerState::Open { .. } => {}
-        }
-    }
-
-    fn release(&mut self, admission: Admission, now: Instant, policy: &FailoverPolicy) {
-        if admission.probe
-            && admission.generation == self.generation
-            && self.state == BreakerState::HalfOpen
-        {
-            self.open(now, policy);
         }
     }
 }
@@ -215,7 +203,8 @@ impl Endpoint {
 
     fn begin<'a>(&'a self, forced: bool, policy: &'a FailoverPolicy) -> Option<Attempt<'a>> {
         let mut breaker = self.breaker.lock();
-        let admission = if forced { Some(breaker.force()) } else { breaker.admit(Instant::now()) };
+        let admission =
+            if forced { Some(breaker.admission(false)) } else { breaker.admit(Instant::now()) };
         admission.map(|admission| Attempt { endpoint: self, policy, admission, settled: false })
     }
 
@@ -245,8 +234,12 @@ impl Attempt<'_> {
 
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
-        if !self.settled {
-            self.endpoint.breaker.lock().release(self.admission, Instant::now(), self.policy);
+        if !self.settled && self.admission.probe {
+            self.endpoint.breaker.lock().record_failure(
+                self.admission,
+                Instant::now(),
+                self.policy,
+            );
         }
     }
 }
@@ -736,16 +729,16 @@ mod tests {
         let limited = only
             .mock("POST", "/")
             .with_status(429)
-            .with_header("retry-after", "1")
+            .with_header("retry-after", "5")
             .expect(1)
             .create_async()
             .await;
-        let sender = sender(&[&only.url()], policy(300, 800, 3, 30_000));
+        let sender = sender(&[&only.url()], policy(300, 2_000, 3, 30_000));
 
         let started = std::time::Instant::now();
         let error = get_slot(&sender).await.unwrap_err();
 
-        assert!(started.elapsed() < Duration::from_millis(800));
+        assert!(started.elapsed() < Duration::from_secs(2));
         assert!(matches!(
             error.kind(),
             ClientErrorKind::Reqwest(e) if e.status() == Some(StatusCode::TOO_MANY_REQUESTS)
@@ -754,35 +747,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_internal_error_fails_over_and_counts_on_the_breaker() {
-        let mut primary = Server::new_async().await;
-        let mut secondary = Server::new_async().await;
-        let internal = mock_rpc_error(
-            &mut primary,
-            json!({"code": JSON_RPC_INTERNAL_ERROR, "message": "Internal error"}),
-        )
-        .await
-        .expect(1);
-        let answer = mock_result(&mut secondary, json!(13)).await;
-        let sender = sender(&[&primary.url(), &secondary.url()], policy(300, 5_000, 1, 30_000));
-
-        assert_eq!(get_slot(&sender).await.unwrap(), json!(13));
-
-        internal.assert_async().await;
-        answer.assert_async().await;
-        assert!(sender.endpoints[0].breaker.lock().is_open());
-    }
-
-    #[tokio::test]
-    async fn test_html_and_server_errors_fail_over() {
-        for (status, body) in [(200, "<html>maintenance</html>"), (200, "[1,2]"), (500, "oops")] {
+    async fn test_endpoint_faults_fail_over_and_count_on_the_breaker() {
+        let rpc_error =
+            |code: i64| json!({"jsonrpc": "2.0", "id": 0, "error": {"code": code, "message": "x"}});
+        for (status, body) in [
+            (200, rpc_error(JSON_RPC_INTERNAL_ERROR).to_string()),
+            (200, "<html>maintenance</html>".to_string()),
+            (200, "[1,2]".to_string()),
+            (200, json!({"jsonrpc": "2.0", "id": 0}).to_string()),
+            (200, json!({"jsonrpc": "2.0", "id": 0, "error": "boom"}).to_string()),
+            (401, "bad key".to_string()),
+            (402, "quota exhausted".to_string()),
+            (403, "bad key".to_string()),
+            (404, "not found".to_string()),
+            (500, "oops".to_string()),
+            (503, "down".to_string()),
+        ] {
             let mut primary = Server::new_async().await;
             let mut secondary = Server::new_async().await;
-            let broken = mock_status(&mut primary, status, body).await;
+            let broken = mock_status(&mut primary, status, &body).await.expect(1);
             let answer = mock_result(&mut secondary, json!(1)).await;
-            let sender = sender(&[&primary.url(), &secondary.url()], fast_policy());
+            let sender = sender(&[&primary.url(), &secondary.url()], policy(300, 5_000, 1, 30_000));
 
             assert_eq!(get_slot(&sender).await.unwrap(), json!(1), "status {status} body {body}");
+            assert!(sender.endpoints[0].breaker.lock().is_open(), "status {status} body {body}");
             broken.assert_async().await;
             answer.assert_async().await;
         }
@@ -1048,35 +1036,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_forbidden_fails_over() {
-        let mut primary = Server::new_async().await;
-        let mut secondary = Server::new_async().await;
-        let forbidden = mock_status(&mut primary, 403, "bad key").await.expect(1);
-        let answer = mock_result(&mut secondary, json!(4)).await;
-        let sender = sender(&[&primary.url(), &secondary.url()], fast_policy());
-
-        assert_eq!(get_slot(&sender).await.unwrap(), json!(4));
-        forbidden.assert_async().await;
-        answer.assert_async().await;
-    }
-
-    #[tokio::test]
-    async fn test_malformed_success_bodies_fail_over_but_null_result_is_an_answer() {
-        for body in [
-            json!({"jsonrpc": "2.0", "id": 0}),
-            json!({"jsonrpc": "2.0", "id": 0, "error": "boom"}),
-        ] {
-            let mut primary = Server::new_async().await;
-            let mut secondary = Server::new_async().await;
-            let malformed = mock_status(&mut primary, 200, &body.to_string()).await.expect(1);
-            let answer = mock_result(&mut secondary, json!(6)).await;
-            let sender = sender(&[&primary.url(), &secondary.url()], fast_policy());
-
-            assert_eq!(get_slot(&sender).await.unwrap(), json!(6), "body {body}");
-            malformed.assert_async().await;
-            answer.assert_async().await;
-        }
-
+    async fn test_null_result_is_an_answer() {
         let mut primary = Server::new_async().await;
         let mut secondary = Server::new_async().await;
         mock_result(&mut primary, Value::Null).await;
@@ -1213,35 +1173,6 @@ mod tests {
         let probe_failed_at = now + Duration::from_secs(32);
         breaker.record_failure(probe, probe_failed_at, &policy);
         assert_eq!(breaker.state, BreakerState::Open { until: probe_failed_at + policy.cooldown });
-    }
-
-    #[test]
-    fn test_abandoned_probe_reopens_for_a_full_cooldown() {
-        let policy = breaker_policy();
-        let now = Instant::now();
-        let mut breaker = open_breaker(now);
-        let probe = breaker.admit(now + Duration::from_secs(30)).unwrap();
-        let released_at = now + Duration::from_secs(31);
-
-        breaker.release(probe, released_at, &policy);
-
-        assert!(breaker.admit(released_at).is_none());
-        assert!(breaker.admit(released_at + policy.cooldown).is_some_and(|next| next.probe));
-        breaker.record_success(probe);
-        assert_eq!(breaker.state, BreakerState::HalfOpen);
-    }
-
-    #[test]
-    fn test_abandoned_ordinary_attempt_changes_nothing() {
-        let policy = breaker_policy();
-        let now = Instant::now();
-        let mut breaker = test_breaker();
-        let admission = breaker.admit(now).unwrap();
-
-        breaker.release(admission, now, &policy);
-
-        assert_eq!(breaker.state, BreakerState::Closed);
-        assert_eq!(breaker.consecutive_failures, 0);
     }
 
     #[test]
