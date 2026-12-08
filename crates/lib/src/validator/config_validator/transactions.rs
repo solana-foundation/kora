@@ -94,6 +94,15 @@ impl ConfigValidator {
                         .to_string(),
                 );
             }
+            if config.kora.bundle.enabled {
+                warnings.push(
+                    "Bundles are enabled with allowed_programs set to \"All\": bundle members are \
+                     validated against standalone simulations, so an earlier member can change \
+                     state that makes a later one move fee payer tokens or skip its payment when \
+                     the bundle runs. Allowlist programs to prevent this."
+                        .to_string(),
+                );
+            }
         } else if config.validation.allowed_programs.as_slice().is_empty() {
             if sponsor_only_configured {
                 warnings.push(

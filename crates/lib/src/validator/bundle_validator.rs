@@ -14,6 +14,7 @@ use regex::Regex;
 use serde_json::Value;
 use solana_client::nonblocking::rpc_client::RpcClient;
 use solana_sdk::pubkey::Pubkey;
+use solana_system_interface::program::ID as SYSTEM_PROGRAM_ID;
 use std::{collections::HashSet, str::FromStr, sync::OnceLock};
 
 pub struct BundleValidator {}
@@ -125,6 +126,7 @@ impl BundleValidator {
                 &disallowed_programs,
                 &tx_result.logs,
             )?;
+            Self::validate_fee_payer_account_state(tx_idx, tx_result)?;
 
             let transfer_outflow = Self::fee_payer_transfer_outflow(
                 rpc_client,
@@ -180,6 +182,42 @@ impl BundleValidator {
         }
 
         Ok(())
+    }
+
+    /// The fee payer must end every bundle member as a plain System account. Per-member policy is
+    /// checked against standalone simulations, so an earlier member can change state that makes a
+    /// later one assign, allocate or initialize the fee payer when the bundle actually runs.
+    fn validate_fee_payer_account_state(
+        tx_idx: usize,
+        tx_result: &JitoBundleSimulationTransactionResult,
+    ) -> Result<(), KoraError> {
+        let post_account = tx_result
+            .post_execution_accounts
+            .as_ref()
+            .and_then(|accounts| accounts.first())
+            .ok_or_else(|| {
+                KoraError::InvalidTransaction(format!(
+                    "Bundle simulation did not return the fee payer account for transaction index {tx_idx}"
+                ))
+            })?;
+
+        let system_owner = SYSTEM_PROGRAM_ID.to_string();
+        let owned_by_system =
+            post_account.get("owner").and_then(Value::as_str) == Some(system_owner.as_str());
+        let not_executable = post_account.get("executable").and_then(Value::as_bool) == Some(false);
+        let has_no_data = post_account
+            .get("data")
+            .and_then(|data| data.get(0))
+            .and_then(Value::as_str)
+            .is_some_and(str::is_empty);
+
+        if owned_by_system && not_executable && has_no_data {
+            return Ok(());
+        }
+
+        Err(KoraError::InvalidTransaction(format!(
+            "Fee payer must remain a System account with no data after transaction index {tx_idx}"
+        )))
     }
 
     async fn fee_payer_transfer_outflow(
@@ -665,6 +703,99 @@ mod tests {
         .await;
 
         assert!(result.is_ok());
+    }
+
+    async fn validate_bundle_with_second_fee_payer_post_state(
+        mutate: impl FnOnce(&mut Value),
+    ) -> Result<(), KoraError> {
+        let fee_payer = Pubkey::new_unique();
+        let encoded_transactions =
+            vec![make_test_transaction(&fee_payer), make_test_transaction(&fee_payer)];
+        let config = ConfigMockBuilder::new()
+            .with_max_allowed_lamports(1_000_000)
+            .with_allowed_programs(vec!["11111111111111111111111111111111".to_string()])
+            .build();
+        let rpc_client = RpcMockBuilder::new().with_fee_estimate(5_000).build();
+        let logs = vec!["Program 11111111111111111111111111111111 invoke [1]".to_string()];
+
+        let mut second = make_tx_result(logs.clone(), Some(1_000_000), Some(995_000));
+        mutate(&mut second.post_execution_accounts.as_mut().unwrap()[0]);
+
+        let simulation_result = JitoBundleSimulationResult {
+            context: json!({ "slot": 1 }),
+            summary: Some(json!("succeeded")),
+            transaction_results: vec![
+                make_tx_result(logs, Some(1_000_000), Some(1_000_000)),
+                second,
+            ],
+        };
+
+        BundleValidator::validate_simulation_policy(
+            &rpc_client,
+            &config,
+            &encoded_transactions,
+            &[1],
+            &simulation_result,
+        )
+        .await
+    }
+
+    fn assert_fee_payer_state_rejected(result: Result<(), KoraError>) {
+        match result {
+            Err(KoraError::InvalidTransaction(message)) => assert!(
+                message.contains("Fee payer must remain a System account"),
+                "unexpected error: {message}"
+            ),
+            other => panic!("expected fee payer state rejection, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_validate_simulation_policy_accepts_unchanged_fee_payer_state() {
+        assert!(validate_bundle_with_second_fee_payer_post_state(|_| {}).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_validate_simulation_policy_rejects_fee_payer_reassigned() {
+        let new_owner = Pubkey::new_unique().to_string();
+        assert_fee_payer_state_rejected(
+            validate_bundle_with_second_fee_payer_post_state(|account| {
+                account["owner"] = json!(new_owner);
+            })
+            .await,
+        );
+    }
+
+    #[tokio::test]
+    async fn test_validate_simulation_policy_rejects_fee_payer_allocated_data() {
+        assert_fee_payer_state_rejected(
+            validate_bundle_with_second_fee_payer_post_state(|account| {
+                account["data"] = json!(["AAAAAAAAAAA=", "base64"]);
+            })
+            .await,
+        );
+    }
+
+    #[tokio::test]
+    async fn test_validate_simulation_policy_rejects_executable_fee_payer() {
+        assert_fee_payer_state_rejected(
+            validate_bundle_with_second_fee_payer_post_state(|account| {
+                account["executable"] = json!(true);
+            })
+            .await,
+        );
+    }
+
+    #[tokio::test]
+    async fn test_validate_simulation_policy_rejects_missing_fee_payer_state_fields() {
+        for field in ["owner", "executable", "data"] {
+            assert_fee_payer_state_rejected(
+                validate_bundle_with_second_fee_payer_post_state(|account| {
+                    account.as_object_mut().unwrap().remove(field);
+                })
+                .await,
+            );
+        }
     }
 
     #[tokio::test]
