@@ -1,3 +1,50 @@
+## ts-sdk-v0.3.1 - 2026-12-09
+
+### Features
+
+- add `sponsor_only_programs` to the config types (#816)
+
+## 3.1.0 - 2026-12-09
+
+Includes commits after the audited-through commit; see `audits/AUDIT_STATUS.md`.
+
+
+### Behavior Changes
+
+- with `spl_token.allow_set_authority = true` and no `payment_address`, payments in legacy SPL Token no longer count, since the fee payer's associated token account can be re-authorized. Token-2022 payments outside the native mint still count (#819)
+
+- a `max_request_body_size` above `u32::MAX` fails `config validate` and `rpc start`, and an oversized request body is rejected with 413 before authentication (#819)
+
+
+### Bug Fixes
+
+- harden fee payer flows, payment destinations and request body size (#819)
+
+- require the fee payer to stay a plain System account across bundles (#818)
+
+- load partial spl_token and nonce policy sections (#810)
+
+
+### Documentation
+
+- clarify that releases may include unaudited commits
+
+- correct bundle method defaults in the operator config reference (#803)
+
+- show the RPC start command in the README (#791)
+
+
+### Features
+
+- add multi-endpoint RPC failover (#817)
+
+- add sponsor_only_programs config parameter (#816)
+
+
+### Refactoring
+
+- share `fee_payer_signs` and SPL token movement iteration (#797)
+
 ## ts-sdk-v0.3.0 - 2026-11-24
 
 First stable 0.3 release, for Kora nodes 3.x. This section covers what is new since ts-sdk-v0.3.0-beta.3. Earlier 0.3.0 betas are described in their GitHub releases (ts-sdk-v0.3.0-beta.0, beta.2 and beta.3).
