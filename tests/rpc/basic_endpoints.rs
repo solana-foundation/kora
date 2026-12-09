@@ -166,7 +166,7 @@ async fn test_fee_payer_policy_is_present() {
     assert_eq!(spl_token["allow_close_account"], true);
     assert_eq!(spl_token["allow_approve"], true);
     assert_eq!(spl_token["allow_revoke"], true);
-    assert_eq!(spl_token["allow_set_authority"], true);
+    assert_eq!(spl_token["allow_set_authority"], false);
     assert_eq!(spl_token["allow_mint_to"], true);
     assert_eq!(spl_token["allow_freeze_account"], true);
     assert_eq!(spl_token["allow_thaw_account"], true);

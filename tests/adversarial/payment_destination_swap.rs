@@ -1,5 +1,6 @@
 // Payment destinations that can be swapped out (kora-test.toml uses the fee payer as payment
-// address and sets `allow_close_account`, `allow_set_authority` and `system.allow_transfer`).
+// address and sets `allow_close_account`, Token-2022 `allow_set_authority` and
+// `system.allow_transfer`).
 //
 // Proves that a payment into a destination someone other than Kora can close, or into a non-ATA
 // account while the fee payer may close or re-authorize token accounts, is not counted, and that
