@@ -1166,18 +1166,15 @@ pub async fn close(
         .map_err(sanitize_anyhow)
 }
 
+async fn kora_post(http: &reqwest::Client, url: &str, body: &Value) -> Result<Value> {
+    async { http.post(url).json(body).send().await?.error_for_status()?.json().await }
+        .await
+        .map_err(sanitize_anyhow)
+}
+
 async fn fetch_kora_pubkey(http: &reqwest::Client, url: &str) -> Result<Pubkey> {
-    let resp: Value = async {
-        http.post(url)
-            .json(&json!({"jsonrpc":"2.0","id":1,"method":"getPayerSigner","params":[]}))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await
-    }
-    .await
-    .map_err(sanitize_anyhow)?;
+    let body = json!({"jsonrpc":"2.0","id":1,"method":"getPayerSigner","params":[]});
+    let resp = kora_post(http, url, &body).await?;
     Pubkey::from_str(resp["result"]["signer_address"].as_str().ok_or_else(|| {
         anyhow!(
             "getPayerSigner missing signer_address: {}",
@@ -1274,21 +1271,12 @@ async fn submit_returning_signature(
     extra_signers: &[&Keypair],
 ) -> Result<Signature> {
     let tx_b64 = build_b64_tx(rpc, fee_payer, ixs, extra_signers).await?;
-    let resp: Value = async {
-        http.post(kora_url)
-            .json(&json!({
-                "jsonrpc":"2.0","id":1,
-                "method":"signAndSendTransaction",
-                "params":{"transaction": tx_b64, "user_id": user_id}
-            }))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await
-    }
-    .await
-    .map_err(sanitize_anyhow)?;
+    let body = json!({
+        "jsonrpc":"2.0","id":1,
+        "method":"signAndSendTransaction",
+        "params":{"transaction": tx_b64, "user_id": user_id}
+    });
+    let resp = kora_post(http, kora_url, &body).await?;
     if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
         bail!("Kora rejected: {}", sanitize::sanitize_message(&err.to_string()));
     }

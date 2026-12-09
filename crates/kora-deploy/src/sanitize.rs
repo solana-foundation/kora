@@ -183,6 +183,10 @@ mod tests {
 
         let fragment = "https://rpc.example.com#SECRET";
         assert_eq!(sanitize_message(fragment), "https://rpc.example.com[REDACTED_PATH]");
+
+        assert_eq!(sanitize_message("https://h/a)b/SECRET"), "https://h[REDACTED_PATH]");
+        assert_eq!(sanitize_message("https://h/a]b/SECRET"), "https://h[REDACTED_PATH]");
+        assert_eq!(sanitize_message("https://h/a'b/SECRET"), "https://h[REDACTED_PATH]");
     }
 
     #[test]
@@ -220,12 +224,29 @@ mod tests {
     }
 
     #[test]
+    fn test_sanitize_stops_at_raw_double_quote_and_redacts_percent_encoded_quote() {
+        assert_eq!(sanitize_message(r#"https://u:p"w@host/x"#), r#"https://u:p"w@host/x"#);
+        assert_eq!(sanitize_message("https://u:p%22w@host/x"), "[REDACTED_URL]");
+        assert_eq!(
+            sanitize_message(r#"https://host.com?api-key="SECRET"#),
+            r#"https://host.com[REDACTED_PATH]"SECRET"#
+        );
+        assert_eq!(
+            sanitize_message("https://host.com/?api-key=%22SECRET"),
+            "https://host.com[REDACTED_PATH]"
+        );
+    }
+
+    #[test]
     fn test_sanitize_websocket_url_path_query() {
         let msg = "ws error for url (wss://devnet.helius-rpc.com/?api-key=WS_SECRET)";
         let sanitized = sanitize_message(msg);
         assert!(!sanitized.contains("WS_SECRET"));
         assert!(!sanitized.contains("api-key"));
         assert_eq!(sanitized, "ws error for url (wss://devnet.helius-rpc.com[REDACTED_PATH])");
+
+        assert_eq!(sanitize_message("ws://h/?api-key=S"), "ws://h[REDACTED_PATH]");
+        assert_eq!(sanitize_message("WSS://h/x"), "WSS://h[REDACTED_PATH]");
     }
 
     #[test]

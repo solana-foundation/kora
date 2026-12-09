@@ -9,6 +9,7 @@ use kora_deploy::{
     deploy, program_is_live, sanitize::sanitize_message, upgrade, DeployConfig, UpgradeConfig,
     UpgradeOutcome,
 };
+use reqwest::Url;
 use solana_sdk::{
     pubkey::Pubkey,
     signature::{read_keypair_file, Keypair},
@@ -116,7 +117,7 @@ async fn run_deploy(args: &Args, wallet: Option<&Keypair>, user_id: String) -> R
     .await?;
 
     println!();
-    println!("Deployed via {}", sanitize_message(&args.kora_url));
+    println!("Deployed via {}", sanitize_kora_url(&args.kora_url));
     println!("  paymaster:    {}", result.kora_pubkey);
     println!("  program:      {}", result.program);
     println!("  program_data: {}", result.program_data);
@@ -167,7 +168,7 @@ async fn run_upgrade(
     println!();
     match outcome {
         UpgradeOutcome::Submitted(sig) => {
-            println!("Upgraded {program} via {}", sanitize_message(&args.kora_url));
+            println!("Upgraded {program} via {}", sanitize_kora_url(&args.kora_url));
             println!("  signature: {sig}");
         }
         UpgradeOutcome::AlreadyUpToDate => {
@@ -207,7 +208,50 @@ fn load_wallet(path: Option<&Path>) -> Result<Option<Keypair>> {
     }
 }
 
+fn sanitize_kora_url(raw: &str) -> String {
+    // Percent-encode raw `"` via Url::parse so sanitize_message does not stop at `"`
+    // (which acts as a JSON string boundary in serialized payloads).
+    let Ok(url) = Url::parse(raw) else {
+        return sanitize_message(&raw.replace('"', "%22"));
+    };
+    // Url::parse normalizes an empty path to "/", which would turn a public root URL
+    // into "https://host[REDACTED_PATH]" unless the added trailing slash is trimmed.
+    let normalized = if url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && !raw.trim_end().ends_with('/')
+    {
+        url.as_str().trim_end_matches('/')
+    } else {
+        url.as_str()
+    };
+    sanitize_message(normalized)
+}
+
 fn init_logging() {
     let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string());
     tracing_subscriber::fmt().with_env_filter(filter).init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_kora_url;
+
+    #[test]
+    fn test_sanitize_kora_url_percent_encodes_quotes_before_sanitizing() {
+        assert_eq!(sanitize_kora_url(r#"https://u:p"w@host/x"#), "[REDACTED_URL]");
+        assert_eq!(
+            sanitize_kora_url(r#"https://host.com?api-key="SECRET"#),
+            "https://host.com[REDACTED_PATH]"
+        );
+        assert_eq!(
+            sanitize_kora_url("https://deployer.devnet.solana.com"),
+            "https://deployer.devnet.solana.com"
+        );
+        assert_eq!(sanitize_kora_url(r#"https://u:p"w@host:99999/x"#), "[REDACTED_URL]");
+        assert_eq!(
+            sanitize_kora_url(r#"https://host:99999/?api-key="SECRET"#),
+            "https://host:99999[REDACTED_PATH]"
+        );
+    }
 }
