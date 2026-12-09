@@ -814,6 +814,23 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn test_max_request_body_size_must_fit_in_u32() {
+        let mut config = ConfigMockBuilder::new().build();
+        config.kora.cache.enabled = false;
+        config.kora.max_request_body_size = u32::MAX as usize + 1;
+
+        let _ = update_config(config);
+
+        let rpc_client = RpcMockBuilder::new().build();
+        let result = ConfigValidator::validate_with_result(&rpc_client, true).await;
+        assert!(result
+            .unwrap_err()
+            .iter()
+            .any(|e| e.contains("max_request_body_size must be at most")));
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_gas_swap_plugin_rejects_free_pricing() {
         let mut config = ConfigMockBuilder::new().build();
         config.kora.cache.enabled = false;

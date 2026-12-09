@@ -218,7 +218,7 @@ pub async fn run_rpc_server(rpc: KoraRpc, port: u16) -> Result<ServerHandles, an
         .option_layer(recaptcha_config.map(RecaptchaLayer::new));
 
     let server_config = ServerConfig::builder()
-        .max_request_body_size(config.kora.max_request_body_size as u32)
+        .max_request_body_size(u32::try_from(config.kora.max_request_body_size)?)
         .http_only()
         .build();
 
