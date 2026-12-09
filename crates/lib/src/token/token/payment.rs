@@ -197,7 +197,10 @@ impl TokenUtil {
 
     /// Whether a payment into `destination` counts: nobody but a separate payment address may be
     /// able to close it, and a fee payer that may close or re-authorize token accounts only gets
-    /// paid into its associated token account.
+    /// paid into its associated token account. A fee payer that may re-authorize gets paid only
+    /// into a Token-2022 associated token account outside the native mint: legacy associated token
+    /// accounts have no ImmutableOwner, and a native account closes with its balance once a close
+    /// authority is set.
     fn is_stable_payment_destination(
         config: &Config,
         destination: &Pubkey,
@@ -227,13 +230,20 @@ impl TokenUtil {
                 spl_token_interface::id(),
             )
         };
-        !(can_close || can_set_authority)
-            || *destination
-                == get_associated_token_address_with_program_id(
-                    kora_owner,
-                    destination_mint,
-                    &token_program_id,
-                )
+        if !(can_close || can_set_authority) {
+            return true;
+        }
+        if can_set_authority
+            && (!is_2022 || *destination_mint == spl_token_2022_interface::native_mint::id())
+        {
+            return false;
+        }
+        *destination
+            == get_associated_token_address_with_program_id(
+                kora_owner,
+                destination_mint,
+                &token_program_id,
+            )
     }
 
     /// Counts the SPL transfers that may count as payment: top-level ones, and CPIs whose whole

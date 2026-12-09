@@ -1785,7 +1785,27 @@ mod tests_token {
         is_2022: bool,
         fee_payer_can: FeePayerCan,
     ) -> bool {
-        let mint = Pubkey::from_str(USDC_DEVNET_MINT).unwrap();
+        payment_counted_for_mint(
+            Pubkey::from_str(USDC_DEVNET_MINT).unwrap(),
+            payment_address,
+            fee_payer,
+            destination_address,
+            close_authority,
+            is_2022,
+            fee_payer_can,
+        )
+        .await
+    }
+
+    async fn payment_counted_for_mint(
+        mint: Pubkey,
+        payment_address: Pubkey,
+        fee_payer: Pubkey,
+        destination_address: Pubkey,
+        close_authority: Option<Pubkey>,
+        is_2022: bool,
+        fee_payer_can: FeePayerCan,
+    ) -> bool {
         let source_address = Pubkey::new_unique();
         let source_account =
             TokenAccountMockBuilder::new().with_mint(&mint).with_owner(&Pubkey::new_unique());
@@ -1948,6 +1968,44 @@ mod tests_token {
     }
 
     #[tokio::test]
+    async fn test_payment_into_token_2022_native_ata_not_counted_when_fee_payer_can_set_authority()
+    {
+        let native_mint = spl_token_2022_interface::native_mint::id();
+        let _lock = ConfigMockBuilder::new()
+            .with_cache_enabled(false)
+            .with_allowed_spl_paid_tokens(crate::config::SplTokenConfig::Allowlist(vec![
+                native_mint.to_string(),
+            ]))
+            .build_and_setup();
+        let fee_payer = Pubkey::new_unique();
+        let native_ata = get_associated_token_address_with_program_id(
+            &fee_payer,
+            &native_mint,
+            &spl_token_2022_interface::id(),
+        );
+
+        for (fee_payer_can, counted) in [
+            (FeePayerCan::Nothing, true),
+            (FeePayerCan::Close, true),
+            (FeePayerCan::SetAuthority, false),
+        ] {
+            assert_eq!(
+                payment_counted_for_mint(
+                    native_mint,
+                    fee_payer,
+                    fee_payer,
+                    native_ata,
+                    None,
+                    true,
+                    fee_payer_can,
+                )
+                .await,
+                counted
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_payment_destination_owned_by_fee_payer_must_be_ata_when_fee_payer_can_close() {
         let _lock = ConfigMockBuilder::new().with_cache_enabled(false).build_and_setup();
         let fee_payer = Pubkey::new_unique();
@@ -1969,9 +2027,10 @@ mod tests_token {
             (non_ata, None, false, FeePayerCan::Close, false),
             (non_ata, None, false, FeePayerCan::SetAuthority, false),
             (ata, None, false, FeePayerCan::Close, true),
-            (ata, None, false, FeePayerCan::SetAuthority, true),
+            (ata, None, false, FeePayerCan::SetAuthority, false),
             (non_ata, None, true, FeePayerCan::Close, false),
             (ata_2022, None, true, FeePayerCan::Close, true),
+            (ata_2022, None, true, FeePayerCan::SetAuthority, true),
             (non_ata, Some(fee_payer), false, FeePayerCan::Nothing, false),
             (ata, Some(fee_payer), false, FeePayerCan::Nothing, false),
         ] {
