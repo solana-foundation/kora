@@ -203,7 +203,7 @@ pub async fn run_rpc_server(rpc: KoraRpc, port: u16) -> Result<ServerHandles, an
         // Handles Prometheus scraping without global rate limit interference.
         .option_layer(metrics_handler_layer)
         // Sheds unallowed methods before auth and latency instrumentation.
-        .layer(MethodValidationLayer::new(allowed_methods))
+        .layer(MethodValidationLayer::new(allowed_methods, config.kora.max_request_body_size))
         // Placed inside rate limiter so duration excludes permit wait time.
         .option_layer(http_metrics_layer)
         // Authentication and abuse prevention layers.
