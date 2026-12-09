@@ -1991,8 +1991,37 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            outflow, -2_157_600,
-            "Close into the fee payer from an unrelated authority should be net inflow"
+            outflow, 0,
+            "Close into the fee payer must not credit the balance before the transaction, which earlier instructions can drain"
+        );
+
+        let mocked_rpc_client =
+            RpcMockBuilder::new().build_with_sequential_accounts(vec![&rent_account]);
+        let close_ix = spl_token_interface::instruction::close_account(
+            &spl_token_interface::id(),
+            &closed_account,
+            &fee_payer,
+            &other_authority,
+            &[],
+        )
+        .unwrap();
+        let transfer_ix =
+            solana_system_interface::instruction::transfer(&fee_payer, &recipient, 900_000_000);
+        let message =
+            VersionedMessage::Legacy(Message::new(&[close_ix, transfer_ix], Some(&fee_payer)));
+        let mut resolved =
+            TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+        let outflow = FeeConfigUtil::calculate_fee_payer_outflow(
+            &fee_payer,
+            &mut resolved,
+            &mocked_rpc_client,
+            &config,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outflow, 900_000_000,
+            "Close into the fee payer must not offset a real transfer out of the fee payer"
         );
 
         let mocked_rpc_client =
