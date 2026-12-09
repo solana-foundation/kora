@@ -286,9 +286,26 @@ impl TransactionPlugin for DeployAuthorityPlugin {
                                 context.method_name()
                             )));
                         }
-                        // Without a program account the loader only closes a buffer.
-                        if program.is_none() {
-                            require_buffer_signer("Close", target, &verified_signers, context)?;
+                        // The loader ignores the program account when closing a buffer.
+                        match program {
+                            Some(program) => {
+                                let program_data = Pubkey::find_program_address(
+                                    &[program.as_ref()],
+                                    &BPF_LOADER_UPGRADEABLE_PROGRAM_ID,
+                                )
+                                .0;
+                                if target != &program_data {
+                                    return Err(KoraError::InvalidTransaction(format!(
+                                        "DeployAuthority plugin: BPF Loader Close: target \
+                                         {target} is not the ProgramData account of program \
+                                         {program} in {}",
+                                        context.method_name()
+                                    )));
+                                }
+                            }
+                            None => {
+                                require_buffer_signer("Close", target, &verified_signers, context)?
+                            }
                         }
                     }
                 }
@@ -1050,6 +1067,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v3_rejects_buffer_close_with_unrelated_program_account() {
+        use solana_loader_v3_interface::instruction as loader_v3;
+        let (config, rpc_client) = build_runner_v3();
+        let fee_payer = Pubkey::new_unique();
+        let ix = loader_v3::close_any(
+            &Pubkey::new_unique(),
+            &fee_payer,
+            Some(&fee_payer),
+            Some(&Pubkey::new_unique()),
+        );
+        let err = run_plugin(&config, &rpc_client, &fee_payer, ix).await.expect_err("must reject");
+        assert!(
+            matches!(&err, KoraError::InvalidTransaction(msg) if msg.contains("not the ProgramData")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn v3_accepts_programdata_close_of_its_own_program() {
+        use solana_loader_v3_interface::instruction as loader_v3;
+        let (config, rpc_client) = build_runner_v3();
+        let fee_payer = Pubkey::new_unique();
+        let program = Pubkey::new_unique();
+        let program_data =
+            Pubkey::find_program_address(&[program.as_ref()], &BPF_LOADER_UPGRADEABLE_PROGRAM_ID).0;
+        let ix = loader_v3::close_any(&program_data, &fee_payer, Some(&fee_payer), Some(&program));
+        assert!(run_plugin(&config, &rpc_client, &fee_payer, ix).await.is_ok());
+    }
+
+    #[tokio::test]
     async fn v3_rejects_extend_program_checked_with_attacker_authority_kora_payer() {
         // Regression: ExtendProgramChecked previously hit a `_ => {}` wildcard in the
         // parser, leaving the plugin's policy unreachable. An attacker who owned a program
@@ -1738,7 +1785,8 @@ mod tests {
         let rpc_client = RpcMockBuilder::new().with_account_not_found().build();
         let fee_payer = Pubkey::new_unique();
         let program = Pubkey::new_unique();
-        let program_data = Pubkey::new_unique();
+        let program_data =
+            Pubkey::find_program_address(&[program.as_ref()], &BPF_LOADER_UPGRADEABLE_PROGRAM_ID).0;
 
         let ix = loader_v3::close_any(&program_data, &fee_payer, Some(&fee_payer), Some(&program));
         let err = run_plugin(&config, &rpc_client, &fee_payer, ix).await.expect_err("must reject");

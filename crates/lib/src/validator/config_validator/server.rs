@@ -28,6 +28,14 @@ impl ConfigValidator {
                 .push("Global rate limit is set to 0 - this will block all requests".to_string());
         }
 
+        if u32::try_from(config.kora.max_request_body_size).is_err() {
+            errors.push(format!(
+                "max_request_body_size must be at most {}, got: {}",
+                u32::MAX,
+                config.kora.max_request_body_size
+            ));
+        }
+
         if config.metrics.enabled
             && config.metrics.fee_payer_balance.enabled
             && config.metrics.fee_payer_balance.expiry_seconds == 0

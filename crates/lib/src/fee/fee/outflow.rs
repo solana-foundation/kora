@@ -559,6 +559,9 @@ impl FeeConfigUtil {
                 ..
             } = instruction
             {
+                if destination == fee_payer_pubkey {
+                    continue;
+                }
                 Self::add_closed_account_flow(
                     &mut total,
                     rpc_client,
