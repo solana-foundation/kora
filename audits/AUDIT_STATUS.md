@@ -1,6 +1,6 @@
 # Audit Status
 
-Last updated: 2026-03-18
+Last updated: 2026-12-09
 
 ## Current Baseline
 
@@ -14,7 +14,7 @@ Audit scope is commit-based. Commits after the audited-through SHA are considere
 ## Branch and Release Model
 
 - `main` is the integration branch and may contain audited and unaudited commits.
-- Stable production releases are immutable tags/releases (for example `v2.3.0`).
+- Stable releases are immutable tags (for example `v3.1.0`). A stable tag is not an audit marker: compare it against the audited-through SHA.
 - A release tag may include commits after the audited-through SHA. Compare the tag against that SHA to see its unaudited delta.
 - Audited baselines are tracked by commit SHA plus immutable tags/releases, not by long-lived release branches.
 

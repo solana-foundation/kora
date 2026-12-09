@@ -18,7 +18,7 @@
   <br />
 </div>
 
-> **Branch Model (Mar 18, 2026):** `main` is the integration branch and may contain audited and unaudited commits. Audit status is tracked per commit/tag in [`audits/AUDIT_STATUS.md`](audits/AUDIT_STATUS.md). Releases are published as immutable tags and may include commits after the audited-through commit; check [`audits/AUDIT_STATUS.md`](audits/AUDIT_STATUS.md) for the unaudited delta of a given tag.
+> **Audit scope:** only commits up to the audited-through commit in [`audits/AUDIT_STATUS.md`](audits/AUDIT_STATUS.md) are audited. Releases, stable ones included, may contain later unaudited commits.
 
 **Kora is your Solana signing infrastructure.** Enable gasless transactions where users pay fees in any token—USDC, BONK, or your app's native token—or handle any transaction signing that requires a trusted signer.
 
@@ -151,7 +151,7 @@ kora/
 
 ## Security Audit
 
-Kora has been audited by [Runtime Verification](https://runtimeverification.com/). View the [audit report](audits/20251119_runtime-verification.pdf).
+Kora has been audited by [Runtime Verification](https://runtimeverification.com/) up to commit `8c59259`. View the [audit report](audits/20251119_runtime-verification.pdf).
 
 Audit status, audited-through commit, and the current unaudited delta are tracked in [audits/AUDIT_STATUS.md](audits/AUDIT_STATUS.md).
 
