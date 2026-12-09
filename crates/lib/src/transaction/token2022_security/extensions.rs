@@ -70,7 +70,7 @@ impl Token2022SecurityParser {
                         1,
                         "Token2022 SetTransferFee authority",
                     )?),
-                    multisig_signers: IxUtils::extract_multisig_signers_range(instruction, 2, None),
+                    multisig_signers: IxUtils::extract_multisig_signers(instruction, 2),
                     data_pubkeys: vec![],
                 }))
             }
@@ -86,7 +86,7 @@ impl Token2022SecurityParser {
                         2,
                         "Token2022 WithdrawWithheldTokensFromMint withdrawWithheldAuthority",
                     )?),
-                    multisig_signers: IxUtils::extract_multisig_signers_range(instruction, 3, None),
+                    multisig_signers: IxUtils::extract_multisig_signers(instruction, 3),
                     data_pubkeys: vec![],
                 }))
             }
@@ -166,7 +166,7 @@ impl Token2022SecurityParser {
                     1,
                     "Token2022 UpdateInterestBearingConfigRate rateAuthority",
                 )?),
-                multisig_signers: IxUtils::extract_multisig_signers_range(instruction, 2, None),
+                multisig_signers: IxUtils::extract_multisig_signers(instruction, 2),
                 data_pubkeys: vec![],
             })),
         }
@@ -230,7 +230,7 @@ impl Token2022SecurityParser {
                         1,
                         "Token2022 TransferHookUpdate authority",
                     )?),
-                    multisig_signers: IxUtils::extract_multisig_signers_range(instruction, 2, None),
+                    multisig_signers: IxUtils::extract_multisig_signers(instruction, 2),
                     data_pubkeys: Self::optional_field(
                         update.program_id.into(),
                         "Token2022 TransferHookUpdate program_id",
@@ -301,7 +301,7 @@ impl Token2022SecurityParser {
                         1,
                         "Token2022 UpdateMetadataPointer authority",
                     )?),
-                    multisig_signers: IxUtils::extract_multisig_signers_range(instruction, 2, None),
+                    multisig_signers: IxUtils::extract_multisig_signers(instruction, 2),
                     data_pubkeys: Self::optional_field(
                         update.metadata_address.into(),
                         "Token2022 UpdateMetadataPointer metadataAddress",
@@ -372,7 +372,7 @@ impl Token2022SecurityParser {
                         1,
                         "Token2022 UpdateGroupPointer authority",
                     )?),
-                    multisig_signers: IxUtils::extract_multisig_signers_range(instruction, 2, None),
+                    multisig_signers: IxUtils::extract_multisig_signers(instruction, 2),
                     data_pubkeys: Self::optional_field(
                         update.group_address.into(),
                         "Token2022 UpdateGroupPointer groupAddress",
@@ -443,7 +443,7 @@ impl Token2022SecurityParser {
                         1,
                         "Token2022 UpdateGroupMemberPointer authority",
                     )?),
-                    multisig_signers: IxUtils::extract_multisig_signers_range(instruction, 2, None),
+                    multisig_signers: IxUtils::extract_multisig_signers(instruction, 2),
                     data_pubkeys: Self::optional_field(
                         update.member_address.into(),
                         "Token2022 UpdateGroupMemberPointer memberAddress",
@@ -499,7 +499,7 @@ impl Token2022SecurityParser {
                     1,
                     "Token2022 UpdateScaledUiAmountConfigMultiplier authority",
                 )?),
-                multisig_signers: IxUtils::extract_multisig_signers_range(instruction, 2, None),
+                multisig_signers: IxUtils::extract_multisig_signers(instruction, 2),
                 data_pubkeys: vec![],
             }),
         }

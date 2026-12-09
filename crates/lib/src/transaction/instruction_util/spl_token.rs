@@ -41,8 +41,8 @@ pub enum ParsedSPLInstructionType {
     SplTokenTransferHookUpdate,
     SplTokenWithdrawExcessLamports,
     SplTokenUnwrapLamports,
-    /// Fallback classification for Token-2022 extensions without a dedicated parsed variant.
-    /// Fee-payer checks are applied separately by `Token2022SecurityParser`.
+    /// A Token-2022 extension instruction with no dedicated fee-payer parser. Its fee-payer
+    /// checks run through `Token2022SecurityParser`, not this variant.
     SplTokenUnknownExtension,
 }
 

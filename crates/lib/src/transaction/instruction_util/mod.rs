@@ -93,7 +93,7 @@ impl IxUtils {
         accounts[start..end].iter().map(|a| a.pubkey).collect()
     }
 
-    fn extract_multisig_signers(instruction: &Instruction, skip: usize) -> Vec<Pubkey> {
+    pub(crate) fn extract_multisig_signers(instruction: &Instruction, skip: usize) -> Vec<Pubkey> {
         Self::extract_multisig_signers_range(instruction, skip, None)
     }
 
