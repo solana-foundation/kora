@@ -209,23 +209,34 @@ fn load_wallet(path: Option<&Path>) -> Result<Option<Keypair>> {
 }
 
 fn sanitize_kora_url(raw: &str) -> String {
-    // Percent-encode raw `"` via Url::parse so sanitize_message does not stop at `"`
-    // (which acts as a JSON string boundary in serialized payloads).
-    let Ok(url) = Url::parse(raw) else {
-        return sanitize_message(&raw.replace('"', "%22"));
+    let trimmed = raw.trim();
+    // Normalize via Url::parse and encode remaining `"` / whitespace (Url::parse leaves `"`
+    // unencoded in hosts) so sanitize_message does not stop early at JSON/prose delimiters.
+    let Ok(mut url) = Url::parse(trimmed) else {
+        let encoded = trimmed.replace('"', "%22").replace(char::is_whitespace, "%20");
+        return sanitize_message(&encoded);
     };
+    if !url.username().is_empty() || url.password().is_some() {
+        return "[REDACTED_URL]".to_string();
+    }
+    let has_suffix = url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || trimmed.ends_with('/');
+    if matches!(url.scheme(), "http" | "https" | "ws" | "wss") && has_suffix {
+        url.set_fragment(None);
+        url.set_query(None);
+        url.set_path("");
+        return sanitize_message(&format!(
+            "{}[REDACTED_PATH]",
+            url.as_str().trim_end_matches('/').replace('"', "%22")
+        ));
+    }
     // Url::parse normalizes an empty path to "/", which would turn a public root URL
     // into "https://host[REDACTED_PATH]" unless the added trailing slash is trimmed.
-    let normalized = if url.path() == "/"
-        && url.query().is_none()
-        && url.fragment().is_none()
-        && !raw.trim_end().ends_with('/')
-    {
-        url.as_str().trim_end_matches('/')
-    } else {
-        url.as_str()
-    };
-    sanitize_message(normalized)
+    let normalized =
+        if !trimmed.ends_with('/') { url.as_str().trim_end_matches('/') } else { url.as_str() };
+    sanitize_message(&normalized.replace('"', "%22"))
 }
 
 fn init_logging() {
@@ -248,10 +259,35 @@ mod tests {
             sanitize_kora_url("https://deployer.devnet.solana.com"),
             "https://deployer.devnet.solana.com"
         );
+        assert_eq!(sanitize_kora_url("https://host/"), "https://host[REDACTED_PATH]");
+        assert_eq!(sanitize_kora_url("https://host/ "), "https://host[REDACTED_PATH]");
         assert_eq!(sanitize_kora_url(r#"https://u:p"w@host:99999/x"#), "[REDACTED_URL]");
         assert_eq!(
             sanitize_kora_url(r#"https://host:99999/?api-key="SECRET"#),
             "https://host:99999[REDACTED_PATH]"
         );
+        assert_eq!(
+            sanitize_kora_url(r#"https://rpc"x.example.com/SECRET"#),
+            "https://rpc%22x.example.com[REDACTED_PATH]"
+        );
+        assert_eq!(
+            sanitize_kora_url(r#"https://rpc/"x.example.com/SECRET"#),
+            "https://rpc[REDACTED_PATH]"
+        );
+        assert_eq!(sanitize_kora_url("https://u:p w@host:99999/x"), "[REDACTED_URL]");
+        assert_eq!(
+            sanitize_kora_url("https://host x.com/SECRET"),
+            "https://host%20x.com[REDACTED_PATH]"
+        );
+        assert_eq!(
+            sanitize_kora_url("https://host:99999/?api-key=foo SECRET"),
+            "https://host:99999[REDACTED_PATH]"
+        );
+        assert_eq!(
+            sanitize_kora_url("https://host.com/?api-key=SECRET!"),
+            "https://host.com[REDACTED_PATH]"
+        );
+        assert_eq!(sanitize_kora_url("https://host.com/token'"), "https://host.com[REDACTED_PATH]");
+        assert_eq!(sanitize_kora_url("https://u:p@host.com/secret)"), "[REDACTED_URL]");
     }
 }
