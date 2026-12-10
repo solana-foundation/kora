@@ -1,0 +1,21 @@
+{
+  "id": "fee-payer-policy",
+  "title": "Fee payer policy",
+  "extractor": {
+    "sources": [
+      ".github/projections/fee-payer-policy/extract.py"
+    ],
+    "access": "files",
+    "command": [
+      "python3",
+      ".github/projections/fee-payer-policy/extract.py"
+    ]
+  },
+  "renderer": "api",
+  "execution": {
+    "scope": [
+      "crates/lib/src"
+    ],
+    "determinism": "pure"
+  }
+}
