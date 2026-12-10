@@ -40,4 +40,3 @@ coverage/
 # AI (ignore all except skills/)
 .claude/*
 !.claude/skills/
-/.github/projections/extract/target
