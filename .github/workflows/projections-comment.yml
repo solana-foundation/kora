@@ -1,0 +1,151 @@
+name: Projections PR comment
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "Pull request number"
+        required: true
+        type: number
+
+permissions: {}
+
+concurrency:
+  group: projections-comment-${{ github.event.pull_request.number || inputs.pr }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    name: Compare projections
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      pr: ${{ steps.pr.outputs.number }}
+    steps:
+      - name: Resolve pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_PR: ${{ github.event.pull_request.number }}
+          INPUT_PR: ${{ inputs.pr }}
+        run: |
+          number="${EVENT_PR:-$INPUT_PR}"
+          [[ "$number" =~ ^[0-9]+$ ]] || { echo "::error::invalid pull request number"; exit 1; }
+          base=$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.pr.outputs.base }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+        with:
+          toolchain: nightly-2026-07-13
+
+      - name: Fetch the pull request head without checking it out
+        id: refs
+        env:
+          PR: ${{ steps.pr.outputs.number }}
+          BASE: ${{ steps.pr.outputs.base }}
+        run: |
+          git fetch --no-tags origin "+refs/pull/$PR/head:refs/remotes/pr/head"
+          head=$(git rev-parse refs/remotes/pr/head)
+          merge_base=$(git merge-base "$BASE" "$head")
+          touches=false
+          if git diff --name-only "$merge_base" "$head" -- .github/projections .github/scripts/projections_comment.py .github/workflows/projections.yml .github/workflows/projections-comment.yml | grep -q .; then
+            touches=true
+          fi
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          echo "merge_base=$merge_base" >> "$GITHUB_OUTPUT"
+          echo "touches=$touches" >> "$GITHUB_OUTPUT"
+
+      - name: Install the Projections CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/projections"
+          cd "$RUNNER_TEMP/projections"
+          gh release download v0.4.0 --repo githubnext/projections --pattern 'gh-projections-linux-amd64*'
+          gh attestation verify gh-projections-linux-amd64 --repo githubnext/projections
+          sha256sum --check gh-projections-linux-amd64.sha256
+          install -m 755 gh-projections-linux-amd64 "$RUNNER_TEMP/projections/projections"
+          echo "$RUNNER_TEMP/projections" >> "$GITHUB_PATH"
+
+      - name: Compare with main's definitions
+        env:
+          BASE: ${{ steps.pr.outputs.base }}
+          HEAD: ${{ steps.refs.outputs.head }}
+          MERGE_BASE: ${{ steps.refs.outputs.merge_base }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          for definition in .github/projections/*.json; do
+            id=$(basename "$definition" .json)
+            set +e
+            projections compare "$MERGE_BASE..$HEAD" -p "$id" --trust --definition-revision "$BASE" --json \
+              > "$RUNNER_TEMP/out/$id.json" 2> "$RUNNER_TEMP/out/$id.err"
+            echo $? > "$RUNNER_TEMP/out/$id.status"
+            set -e
+            if [[ "$(cat "$RUNNER_TEMP/out/$id.status")" != 0 ]]; then
+              echo "::warning::could not project $id"
+              head -c 4000 "$RUNNER_TEMP/out/$id.err"
+            fi
+          done
+
+      - name: Write the comment
+        env:
+          PR: ${{ steps.pr.outputs.number }}
+          HEAD: ${{ steps.refs.outputs.head }}
+          MERGE_BASE: ${{ steps.refs.outputs.merge_base }}
+          TOUCHES: ${{ steps.refs.outputs.touches }}
+        run: |
+          python3 .github/scripts/projections_comment.py "$RUNNER_TEMP/out" "$PR" "$MERGE_BASE" "$HEAD" "$TOUCHES" > "$RUNNER_TEMP/comment.md"
+          cat "$RUNNER_TEMP/comment.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: projections-comment
+          path: ${{ runner.temp }}/comment.md
+          retention-days: 1
+
+  post:
+    name: Post comment
+    needs: compare
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: projections-comment
+
+      - name: Create or update the comment
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR: ${{ needs.compare.outputs.pr }}
+        with:
+          script: |
+            const fs = require("fs");
+            const marker = "<!-- projections-diff -->";
+            const body = fs.readFileSync("comment.md", "utf8");
+            const issue_number = Number(process.env.PR);
+            const { owner, repo } = context.repo;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner, repo, issue_number, per_page: 100,
+            });
+            const existing = comments.find(
+              (c) => c.user?.login === "github-actions[bot]" && c.body?.includes(marker)
+            );
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
