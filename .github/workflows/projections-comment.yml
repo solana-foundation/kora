@@ -1,9 +1,6 @@
 name: Projections PR comment
 
 on:
-  pull_request_target:
-    branches: [main]
-    types: [opened, synchronize, reopened]
   workflow_dispatch:
     inputs:
       pr:
@@ -14,7 +11,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: projections-comment-${{ github.event.pull_request.number || inputs.pr }}
+  group: projections-comment-${{ inputs.pr }}
   cancel-in-progress: true
 
 jobs:
@@ -32,10 +29,9 @@ jobs:
         id: pr
         env:
           GH_TOKEN: ${{ github.token }}
-          EVENT_PR: ${{ github.event.pull_request.number }}
           INPUT_PR: ${{ inputs.pr }}
         run: |
-          number="${EVENT_PR:-$INPUT_PR}"
+          number="$INPUT_PR"
           [[ "$number" =~ ^[0-9]+$ ]] || { echo "::error::invalid pull request number"; exit 1; }
           base=$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)
           echo "number=$number" >> "$GITHUB_OUTPUT"
