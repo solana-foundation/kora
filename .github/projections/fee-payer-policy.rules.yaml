@@ -1,0 +1,76 @@
+format: projections.rules
+version: 0
+rules:
+  - id: flags-default-false
+    description: Every fee_payer_policy flag defaults to false, so a newly gated instruction lands as a denial.
+    enforcement: advisory
+    must:
+      select: {kind: property}
+      expression: item.data.default == 'false'
+      message: prose.code(item.id) + ' defaults to ' + prose.code(item.data.default)
+  - id: flags-load-with-serde-default
+    description: Every fee_payer_policy flag loads with serde default, so an operator config without it still parses.
+    enforcement: advisory
+    must:
+      select: {kind: property}
+      expression: item.data.serdeDefault
+      message: prose.code(item.id) + ' has no serde default'
+  - id: flags-are-read
+    description: Every fee_payer_policy flag is read by non-test code, so setting it has an effect.
+    enforcement: advisory
+    must:
+      select: {kind: property}
+      expression: size(item.data.?readIn.orValue([])) > 0
+      message: prose.code(item.id) + ' is never read'
+  - id: gated-programs-have-drain-props
+    description: Every program with fee payer rules has a drain-safety property test file.
+    enforcement: advisory
+    must:
+      select: {kind: type, id: 'program:*'}
+      expression: has(item.data.propsFile)
+      message: prose.code(item.label) + ' has no file in fee_payer_policy_props/'
+  - id: bpf-loader-upgradeable-drain-guards
+    description: BPF Loader Upgradeable Close and Upgrade keep refunds with the fee payer, whatever the policy.
+    enforcement: advisory
+    must:
+      select: {id: 'program:bpf-loader-upgradeable'}
+      expression: >-
+        ['rule:bpf-loader-upgradeable:Close:always:authority+recipient', 'rule:bpf-loader-upgradeable:Close:always:recipient+target', 'rule:bpf-loader-upgradeable:Upgrade:always:spill+upgrade_authority'].all(id, entity(id) != null)
+      message: >-
+        'missing: ' + ['rule:bpf-loader-upgradeable:Close:always:authority+recipient', 'rule:bpf-loader-upgradeable:Close:always:recipient+target', 'rule:bpf-loader-upgradeable:Upgrade:always:spill+upgrade_authority'].filter(id, entity(id) == null).join(', ')
+  - id: alt-close-recipient-guard
+    description: ALT CloseLookupTable with the fee payer as authority refunds the fee payer, whatever the policy.
+    enforcement: advisory
+    must:
+      select: {id: 'program:alt'}
+      expression: >-
+        ['rule:alt:CloseLookupTable:always:lookup_table_authority+recipient'].all(id, entity(id) != null)
+      message: >-
+        'missing: ' + ['rule:alt:CloseLookupTable:always:lookup_table_authority+recipient'].filter(id, entity(id) == null).join(', ')
+  - id: loader-v4-set-program-length-recipient-guard
+    description: Loader v4 SetProgramLength with the fee payer as authority refunds the fee payer, whatever the policy.
+    enforcement: advisory
+    must:
+      select: {id: 'program:loader-v4'}
+      expression: >-
+        ['rule:loader-v4:SetProgramLength:always:authority+recipient'].all(id, entity(id) != null)
+      message: >-
+        'missing: ' + ['rule:loader-v4:SetProgramLength:always:authority+recipient'].filter(id, entity(id) == null).join(', ')
+  - id: system-always-deny-guards
+    description: The fee payer is never initialized as a nonce account, created by CreateAccount or reassigned away from the System program.
+    enforcement: advisory
+    must:
+      select: {id: 'program:system'}
+      expression: >-
+        ['rule:system:InitializeNonceAccount:always:nonce_account', 'reject:validator/transaction_validator/system.rs:validate_system_fee_payer_usage:fee-payer-cannot-be-reassigned-to-a-program-other-than-the-system-program', 'reject:validator/transaction_validator/system.rs:validate_system_fee_payer_usage:fee-payer-cannot-be-the-account-created-by-system-create-account'].all(id, entity(id) != null)
+      message: >-
+        'missing: ' + ['rule:system:InitializeNonceAccount:always:nonce_account', 'reject:validator/transaction_validator/system.rs:validate_system_fee_payer_usage:fee-payer-cannot-be-reassigned-to-a-program-other-than-the-system-program', 'reject:validator/transaction_validator/system.rs:validate_system_fee_payer_usage:fee-payer-cannot-be-the-account-created-by-system-create-account'].filter(id, entity(id) == null).join(', ')
+  - id: transaction-validator-always-deny-guards
+    description: Stake and Vote never touch the fee payer, and the fee payer never closes a token account it owns or one missing before the transaction.
+    enforcement: advisory
+    must:
+      select: {id: 'file:crates/lib/src/validator/transaction_validator.rs'}
+      expression: >-
+        ['reject:validator/transaction_validator.rs:validate_stake_vote_fee_payer_usage:fee-payer-cannot-be-used-in-stake-or-vote-program-instructions', 'reject:validator/transaction_validator.rs:validate_fee_payer_token_account_closes:fee-payer-cannot-close-token-account-account-owned-by-the-fee-payer', 'reject:validator/transaction_validator.rs:validate_fee_payer_token_account_closes:fee-payer-cannot-close-token-account-account-missing-before-the-transaction'].all(id, entity(id) != null)
+      message: >-
+        'missing: ' + ['reject:validator/transaction_validator.rs:validate_stake_vote_fee_payer_usage:fee-payer-cannot-be-used-in-stake-or-vote-program-instructions', 'reject:validator/transaction_validator.rs:validate_fee_payer_token_account_closes:fee-payer-cannot-close-token-account-account-owned-by-the-fee-payer', 'reject:validator/transaction_validator.rs:validate_fee_payer_token_account_closes:fee-payer-cannot-close-token-account-account-missing-before-the-transaction'].filter(id, entity(id) == null).join(', ')

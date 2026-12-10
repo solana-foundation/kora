@@ -1,0 +1,30 @@
+{
+  "id": "operator-surface",
+  "title": "Operator surface",
+  "extractor": {
+    "sources": [
+      ".github/projections/extract/Cargo.toml",
+      ".github/projections/extract/Cargo.lock",
+      ".github/projections/extract/src"
+    ],
+    "access": "files",
+    "command": [
+      "cargo",
+      "run",
+      "--quiet",
+      "--release",
+      "--locked",
+      "--manifest-path",
+      ".github/projections/extract/Cargo.toml",
+      "--",
+      "operator-surface"
+    ]
+  },
+  "renderer": "api",
+  "execution": {
+    "scope": [
+      "crates/lib/src"
+    ],
+    "determinism": "pure"
+  }
+}
