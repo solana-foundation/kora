@@ -1,0 +1,22 @@
+{
+  "id": "typescript-public-api-kora",
+  "title": "TypeScript public API: @solana/kora",
+  "extractor": "typescript-public-api",
+  "renderer": "api",
+  "inputs": {
+    "tsconfig": "sdks/ts/tsconfig.json",
+    "entrypoints": {
+      ".": "sdks/ts/src/index.ts",
+      "./kit": "sdks/ts/src/kit/index.ts"
+    }
+  },
+  "relevance": [
+    "sdks/ts/tsconfig.json",
+    "sdks/ts/**/*.ts",
+    "sdks/ts/**/*.tsx",
+    "sdks/ts/**/*.mts",
+    "sdks/ts/**/*.cts",
+    "sdks/ts/**/package.json",
+    "sdks/ts/**/tsconfig*.json"
+  ]
+}
