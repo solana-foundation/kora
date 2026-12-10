@@ -43,7 +43,8 @@ jobs:
               return (
                 comment.user?.login === "github-actions[bot]" &&
                 typeof comment.body === "string" &&
-                comment.body.includes(marker)
+                comment.body.startsWith("✅ Fork external live tests passed.\n") &&
+                comment.body.split("\n").includes(marker)
               );
             });
 
