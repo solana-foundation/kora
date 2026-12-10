@@ -3,12 +3,21 @@
   "title": "Fee payer policy",
   "extractor": {
     "sources": [
-      ".github/projections/fee-payer-policy/extract.py"
+      ".github/projections/extract/Cargo.toml",
+      ".github/projections/extract/Cargo.lock",
+      ".github/projections/extract/src"
     ],
     "access": "files",
     "command": [
-      "python3",
-      ".github/projections/fee-payer-policy/extract.py"
+      "cargo",
+      "run",
+      "--quiet",
+      "--release",
+      "--locked",
+      "--manifest-path",
+      ".github/projections/extract/Cargo.toml",
+      "--",
+      "fee-payer-policy"
     ]
   },
   "renderer": "api",
