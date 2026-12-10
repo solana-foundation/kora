@@ -17,7 +17,7 @@ jobs:
   projections:
     name: Projections
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: write
@@ -25,30 +25,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
-        with:
-          toolchain: nightly-2026-09-17
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: "projections"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Setup Node.js
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        with:
-          node-version: 'lts/*'
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@739bfe42ca9233c5e6aca07c1a25a9d34aca49b0 # v6.0.7
-        with:
-          version: 11.28.2
-          run_install: false
-
-      - name: Install TypeScript dependencies
-        working-directory: sdks/ts
-        run: pnpm install --frozen-lockfile
 
       - uses: githubnext/projections@b51f670997b375db50d1e1253d02aa03e5f72b9f # v0.4.0
         with:
