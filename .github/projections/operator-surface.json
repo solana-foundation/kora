@@ -1,0 +1,21 @@
+{
+  "id": "operator-surface",
+  "title": "Operator surface",
+  "extractor": {
+    "sources": [
+      ".github/projections/operator-surface/extract.py"
+    ],
+    "access": "files",
+    "command": [
+      "python3",
+      ".github/projections/operator-surface/extract.py"
+    ]
+  },
+  "renderer": "api",
+  "execution": {
+    "scope": [
+      "crates/lib/src"
+    ],
+    "determinism": "pure"
+  }
+}

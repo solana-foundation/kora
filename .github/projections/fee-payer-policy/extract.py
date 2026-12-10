@@ -23,8 +23,11 @@ def read(path):
 
 
 def strip_tests(text):
-    match = re.search(r"^\s*#\[cfg\(test\)\]", text, re.M)
-    return text[: match.start()] if match else text
+    while True:
+        match = re.search(r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{", text)
+        if not match:
+            return text
+        text = text[: match.start()] + text[balanced(text, match.end() - 1) :]
 
 
 def line_of(text, index):
@@ -38,20 +41,47 @@ def scan_string(text, i):
     return j + 1
 
 
+def skip_token(text, i):
+    c = text[i]
+    nxt = text[i + 1] if i + 1 < len(text) else ""
+    if c == "/" and nxt == "/":
+        end = text.find("\n", i)
+        return len(text) if end < 0 else end
+    if c == "/" and nxt == "*":
+        return text.index("*/", i + 2) + 2
+    if c == "r" and (nxt == '"' or nxt == "#") and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+        hashes = re.match(r"r(#*)\"", text[i:])
+        if hashes:
+            close = '"' + hashes.group(1)
+            return text.index(close, i + len(hashes.group(0))) + len(close)
+    if c == "b" and nxt == '"' and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+        return scan_string(text, i + 1)
+    if c == '"':
+        return scan_string(text, i)
+    if c == "'":
+        if nxt == "\\":
+            return text.index("'", i + 2) + 1
+        if i + 2 < len(text) and text[i + 2] == "'":
+            return i + 3
+        return i + 1
+    return None
+
+
 def balanced(text, open_index):
     pairs = {"(": ")", "[": "]", "{": "}"}
     stack = [pairs[text[open_index]]]
     i = open_index + 1
     while stack:
-        c = text[i]
-        if c == '"':
-            i = scan_string(text, i)
+        jump = skip_token(text, i)
+        if jump is not None:
+            i = jump
             continue
+        c = text[i]
         if c in pairs:
             stack.append(pairs[c])
         elif c in ")]}":
             if c != stack.pop():
-                fail(f"unbalanced delimiter at offset {i}")
+                fail(f"unbalanced delimiter at line {line_of(text, i)}")
         i += 1
     return i
 
@@ -60,8 +90,9 @@ def split_top_level(text):
     parts, depth, start, i = [], 0, 0, 0
     while i < len(text):
         c = text[i]
-        if c == '"':
-            i = scan_string(text, i)
+        jump = skip_token(text, i)
+        if jump is not None:
+            i = jump
             continue
         if c in "([{":
             depth += 1
