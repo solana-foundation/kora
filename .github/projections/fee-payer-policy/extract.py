@@ -22,7 +22,24 @@ def read(path):
         return f.read()
 
 
+def blank_comments(text):
+    out, i = [], 0
+    while i < len(text):
+        jump = skip_token(text, i)
+        if jump is None:
+            out.append(text[i])
+            i += 1
+            continue
+        chunk = text[i:jump]
+        if chunk.startswith(("//", "/*")):
+            chunk = re.sub(r"[^\n]", " ", chunk)
+        out.append(chunk)
+        i = jump
+    return "".join(out)
+
+
 def strip_tests(text):
+    text = blank_comments(text)
     while True:
         match = re.search(r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{", text)
         if not match:

@@ -26,7 +26,24 @@ def read(path):
         return f.read()
 
 
+def blank_comments(text):
+    out, i = [], 0
+    while i < len(text):
+        jump = skip_token(text, i)
+        if jump is None:
+            out.append(text[i])
+            i += 1
+            continue
+        chunk = text[i:jump]
+        if chunk.startswith(("//", "/*")):
+            chunk = re.sub(r"[^\n]", " ", chunk)
+        out.append(chunk)
+        i = jump
+    return "".join(out)
+
+
 def strip_tests(text):
+    text = blank_comments(text)
     while True:
         match = re.search(r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{", text)
         if not match:
@@ -314,7 +331,7 @@ for flag, name, params in methods:
     if f"config:kora.enabled_methods.{flag}" in entities:
         relationships.append({"id": f"enabled-by:{mid}->config:kora.enabled_methods.{flag}", "kind": "enabled-by", "from": mid, "to": f"config:kora.enabled_methods.{flag}"})
 
-builder = re.search(r"let middleware = ServiceBuilder::new\(\)", server)
+builder = re.search(r"let middleware = (?:tower::)?ServiceBuilder::new\(\)", server)
 if not builder:
     fail("ServiceBuilder chain not found")
 chain_end = server.index(";", builder.end())
