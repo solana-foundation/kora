@@ -26,6 +26,7 @@ jobs:
       contents: read
     outputs:
       pr: ${{ steps.pr.outputs.number }}
+      head: ${{ steps.refs.outputs.head }}
     steps:
       - name: Resolve pull request
         id: pr
@@ -63,9 +64,14 @@ jobs:
           if git diff --name-only "$merge_base" "$head" -- .github/projections .github/scripts/projections_comment.py .github/workflows/projections.yml .github/workflows/projections-comment.yml | grep -q .; then
             touches=true
           fi
+          macros=false
+          if git diff --name-only "$merge_base" "$head" -- crates/lib/src/validator/macros.rs | grep -q .; then
+            macros=true
+          fi
           echo "head=$head" >> "$GITHUB_OUTPUT"
           echo "merge_base=$merge_base" >> "$GITHUB_OUTPUT"
           echo "touches=$touches" >> "$GITHUB_OUTPUT"
+          echo "macros=$macros" >> "$GITHUB_OUTPUT"
 
       - name: Install the Projections CLI
         env:
@@ -73,9 +79,10 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/projections"
           cd "$RUNNER_TEMP/projections"
-          gh release download v0.4.0 --repo githubnext/projections --pattern 'gh-projections-linux-amd64*'
-          gh attestation verify gh-projections-linux-amd64 --repo githubnext/projections
-          sha256sum --check gh-projections-linux-amd64.sha256
+          gh release download v0.4.0 --repo githubnext/projections --pattern gh-projections-linux-amd64
+          echo "328d70361bf13367f77cb3648076d1244d6d60a5a9f15bf6b5e376d31247927b  gh-projections-linux-amd64" | sha256sum --check
+          gh attestation verify gh-projections-linux-amd64 --repo githubnext/projections \
+            --signer-workflow githubnext/projections/.github/workflows/release-approval.yml --source-ref refs/tags/v0.4.0
           install -m 755 gh-projections-linux-amd64 "$RUNNER_TEMP/projections/projections"
           echo "$RUNNER_TEMP/projections" >> "$GITHUB_PATH"
 
@@ -95,7 +102,11 @@ jobs:
             set -e
             if [[ "$(cat "$RUNNER_TEMP/out/$id.status")" != 0 ]]; then
               echo "::warning::could not project $id"
+              stop=$(cat /proc/sys/kernel/random/uuid)
+              echo "::stop-commands::$stop"
               head -c 4000 "$RUNNER_TEMP/out/$id.err"
+              echo
+              echo "::$stop::"
             fi
           done
 
@@ -105,9 +116,11 @@ jobs:
           HEAD: ${{ steps.refs.outputs.head }}
           MERGE_BASE: ${{ steps.refs.outputs.merge_base }}
           TOUCHES: ${{ steps.refs.outputs.touches }}
+          MACROS: ${{ steps.refs.outputs.macros }}
         run: |
-          python3 .github/scripts/projections_comment.py "$RUNNER_TEMP/out" "$PR" "$MERGE_BASE" "$HEAD" "$TOUCHES" > "$RUNNER_TEMP/comment.md"
-          cat "$RUNNER_TEMP/comment.md" >> "$GITHUB_STEP_SUMMARY"
+          args=("$RUNNER_TEMP/out" "$PR" "$MERGE_BASE" "$HEAD" "$TOUCHES" "$MACROS")
+          python3 .github/scripts/projections_comment.py "${args[@]}" > "$RUNNER_TEMP/comment.md"
+          PROJECTIONS_FULL=1 python3 .github/scripts/projections_comment.py "${args[@]}" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -118,12 +131,14 @@ jobs:
   post:
     name: Post comment
     needs: compare
+    if: ${{ !cancelled() && needs.compare.outputs.pr != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       pull-requests: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
         with:
           name: projections-comment
 
@@ -131,18 +146,24 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           PR: ${{ needs.compare.outputs.pr }}
+          HEAD: ${{ needs.compare.outputs.head }}
+          RESULT: ${{ needs.compare.result }}
         with:
           script: |
             const fs = require("fs");
             const marker = "<!-- projections-diff -->";
-            const body = fs.readFileSync("comment.md", "utf8");
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const head = (process.env.HEAD || "unknown").slice(0, 12);
+            const body = process.env.RESULT === "success" && fs.existsSync("comment.md")
+              ? fs.readFileSync("comment.md", "utf8")
+              : `${marker}\n### Projections: fee payer and operator changes\n\n⚠️ The projection run failed for \`${head}\`, so there is no summary for this commit. See ${runUrl}.\n`;
             const issue_number = Number(process.env.PR);
             const { owner, repo } = context.repo;
             const comments = await github.paginate(github.rest.issues.listComments, {
               owner, repo, issue_number, per_page: 100,
             });
             const existing = comments.find(
-              (c) => c.user?.login === "github-actions[bot]" && c.body?.includes(marker)
+              (c) => c.user?.login === "github-actions[bot]" && c.body?.startsWith(marker)
             );
             if (existing) {
               await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
