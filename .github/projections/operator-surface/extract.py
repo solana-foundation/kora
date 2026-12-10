@@ -108,6 +108,20 @@ def split_top_level(text):
     return parts
 
 
+def strip_comments(text):
+    out, i = [], 0
+    while i < len(text):
+        jump = skip_token(text, i)
+        if jump is None:
+            out.append(text[i])
+            i += 1
+            continue
+        if not text.startswith(("//", "/*"), i):
+            out.append(text[i:jump])
+        i = jump
+    return "".join(out)
+
+
 def squash(text):
     return re.sub(r"\s+", " ", text).strip()
 
@@ -149,7 +163,7 @@ for path in sorted(sources, key=lambda p: (p != CONFIG, p)):
             "fields": fields,
         }
     for match in re.finditer(r"impl Default for (\w+)\s*\{", text):
-        body = text[match.end() : balanced(text, match.end() - 1)]
+        body = strip_comments(text[match.end() : balanced(text, match.end() - 1)])
         self_match = next((m for m in re.finditer(r"(->\s*)?\bSelf\s*\{", body) if not m.group(1)), None)
         if self_match:
             inner = body[self_match.end() : balanced(body, self_match.end() - 1) - 1]
@@ -208,6 +222,8 @@ def field_default(struct, name, kind, attrs):
         if struct in impls and name in impls[struct]:
             return resolve(impls[struct][name]), False
         return type_default(kind), False
+    if inner_type(kind)[1]:
+        return "None", False
     if struct in impls and name in impls[struct]:
         return resolve(impls[struct][name]), True
     return None, True
