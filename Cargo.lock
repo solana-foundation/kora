@@ -5009,6 +5009,7 @@ dependencies = [
  "bincode",
  "borsh 1.8.0",
  "bs58",
+ "bytemuck",
  "bytes 1.12.1",
  "chrono",
  "clap",

@@ -1,7 +1,11 @@
 use std::collections::HashMap;
 
+use bytemuck::Pod;
 use solana_sdk::{instruction::Instruction, pubkey::Pubkey};
-use spl_token_2022_interface::extension::transfer_fee::instruction::TransferFeeInstruction;
+use spl_token_2022_interface::{
+    extension::transfer_fee::instruction::TransferFeeInstruction,
+    instruction::decode_instruction_data,
+};
 
 use super::IxUtils;
 use crate::{
@@ -648,11 +652,11 @@ impl IxUtils {
         })
     }
 
-    pub(crate) fn extension_data<T: Copy, E: std::fmt::Display>(
-        decoded: Result<&T, E>,
+    pub(crate) fn decode_token2022_extension_data<T: Pod>(
+        instruction: &Instruction,
         name: &str,
     ) -> Result<T, KoraError> {
-        decoded.copied().map_err(|e| {
+        decode_instruction_data::<T>(&instruction.data[1..]).copied().map_err(|e| {
             KoraError::InvalidTransaction(format!(
                 "Failed to parse Token-2022 {name} instruction: {}",
                 sanitize_error!(e)
@@ -822,7 +826,7 @@ impl IxUtils {
                             TransferHookInstruction, UpdateInstructionData as TransferHookUpdate,
                         },
                     },
-                    instruction::{decode_instruction_data, AuthorityType, TokenInstruction},
+                    instruction::{AuthorityType, TokenInstruction},
                 };
 
                 let spl_ix = match TokenInstruction::unpack(&instruction.data) {
@@ -922,12 +926,11 @@ impl IxUtils {
                         )? {
                             PausableInstruction::Initialize => {
                                 validate_number_accounts!(instruction, 1);
-                                let initialize = Self::extension_data(
-                                    decode_instruction_data::<PausableInitialize>(
-                                        &instruction.data[1..],
-                                    ),
-                                    "Pausable initialize",
-                                )?;
+                                let initialize: PausableInitialize =
+                                    Self::decode_token2022_extension_data(
+                                        instruction,
+                                        "Pausable initialize",
+                                    )?;
                                 Self::push_parsed_spl_instruction(
                                     &mut parsed_instructions,
                                     ParsedSPLInstructionData::SplTokenInitializePausable {
@@ -970,12 +973,11 @@ impl IxUtils {
                         )? {
                             TransferHookInstruction::Initialize => {
                                 validate_number_accounts!(instruction, 1);
-                                let initialize = Self::extension_data(
-                                    decode_instruction_data::<TransferHookInitialize>(
-                                        &instruction.data[1..],
-                                    ),
-                                    "TransferHook initialize",
-                                )?;
+                                let initialize: TransferHookInitialize =
+                                    Self::decode_token2022_extension_data(
+                                        instruction,
+                                        "TransferHook initialize",
+                                    )?;
                                 Self::push_parsed_spl_instruction(
                                     &mut parsed_instructions,
                                     ParsedSPLInstructionData::SplTokenInitializeTransferHook {
@@ -986,12 +988,11 @@ impl IxUtils {
                             }
                             TransferHookInstruction::Update => {
                                 validate_number_accounts!(instruction, 2);
-                                let update = Self::extension_data(
-                                    decode_instruction_data::<TransferHookUpdate>(
-                                        &instruction.data[1..],
-                                    ),
-                                    "TransferHook update",
-                                )?;
+                                let update: TransferHookUpdate =
+                                    Self::decode_token2022_extension_data(
+                                        instruction,
+                                        "TransferHook update",
+                                    )?;
                                 Self::push_parsed_spl_instruction(
                                     &mut parsed_instructions,
                                     ParsedSPLInstructionData::SplTokenTransferHookUpdate {

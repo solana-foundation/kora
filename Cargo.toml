@@ -81,6 +81,7 @@ http = "1.5"
 toml = "1.1.2"
 spl-token-interface = { version = "3.0.0" }
 spl-token-2022-interface = { version = "3.1.1" }
+bytemuck = "1.25.0"
 spl-token-metadata-interface = { version = "1.0.1" }
 spl-token-group-interface = { version = "0.7.1" }
 spl-associated-token-account-interface = { version = "2.0.0" }
