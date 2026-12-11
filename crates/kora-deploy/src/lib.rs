@@ -162,49 +162,29 @@ impl<'a> DeployCtx<'a> {
     }
 }
 
-macro_rules! cleanup_buffer {
-    ($msg:expr, $ctx:expr, $buffer:expr, $kora_pubkey:expr) => {
-        if $ctx.cleanup_on_failure {
-            println!("{}, attempting to close buffer for cleanup...", $msg);
-            let mut close_ix = loader_v3::close_any(
-                &$buffer.pubkey(),
-                $kora_pubkey,
-                Some($kora_pubkey),
-                None,
+async fn cleanup_buffer(msg: &str, ctx: &DeployCtx<'_>, buffer: &Keypair, kora_pubkey: &Pubkey) {
+    if !ctx.cleanup_on_failure {
+        return;
+    }
+    println!("{msg}, attempting to close buffer for cleanup...");
+    let mut close_ix = loader_v3::close_any(&buffer.pubkey(), kora_pubkey, Some(kora_pubkey), None);
+    mark_signer(&mut close_ix, &buffer.pubkey());
+    match submit(ctx.http, ctx.kora_url, ctx.user_id, ctx.rpc, kora_pubkey, &[close_ix], &[buffer])
+        .await
+    {
+        Ok(()) => remove_state_file(ctx.state_path, "Buffer closed successfully"),
+        Err(e) => {
+            println!(
+                "failed to close buffer: {}; keeping state file for manual recovery",
+                sanitize_error!(e)
             );
-            mark_signer(&mut close_ix, &$buffer.pubkey());
-            match submit_returning_signature(
-                $ctx.http,
-                $ctx.kora_url,
-                $ctx.user_id,
-                $ctx.rpc,
-                $kora_pubkey,
-                &[close_ix],
-                &[$buffer],
-            )
-            .await
-            {
-                Ok(_) => {
-                    let state_path = $ctx.state_path;
-                    if state_path.exists() {
-                        if let Err(err) = fs::remove_file(state_path) {
-                            println!(
-                                "Buffer closed successfully, but failed to delete state file: {}. Please manually delete {} to start a fresh deployment.",
-                                err,
-                                state_path.display()
-                            );
-                        }
-                    }
-                }
-                Err(e) => {
-                    println!(
-                        "failed to close buffer: {}; keeping state file for manual recovery",
-                        sanitize_error!(e)
-                    );
-                }
-            }
         }
-    };
+    }
+}
+
+fn sanitize_anyhow<E: Into<anyhow::Error>>(err: E) -> anyhow::Error {
+    let err = err.into();
+    anyhow!(sanitize_error!(err))
 }
 
 fn read_program_binary(path: &Path) -> Result<(Vec<u8>, String)> {
@@ -226,7 +206,7 @@ pub async fn deploy(cfg: &DeployConfig<'_>) -> Result<DeployResult> {
     ));
     let ctx = DeployCtx::from_deploy_config(cfg, &http, &rpc);
 
-    deploy_inner(&ctx, cfg).await
+    deploy_inner(&ctx, cfg).await.map_err(sanitize_anyhow)
 }
 
 async fn deploy_inner(ctx: &DeployCtx<'_>, cfg: &DeployConfig<'_>) -> Result<DeployResult> {
@@ -244,12 +224,13 @@ async fn deploy_inner(ctx: &DeployCtx<'_>, cfg: &DeployConfig<'_>) -> Result<Dep
         let is_already_live = ctx
             .rpc
             .get_account_with_commitment(&program_data, CommitmentConfig::confirmed())
-            .await?
+            .await
+            .map_err(sanitize_anyhow)?
             .value
             .is_some();
         if is_already_live {
             println!("Program {} is already live, skipping deployment.", program.pubkey());
-            remove_state_file_on_success(ctx.state_path, "Deploy");
+            remove_state_file(ctx.state_path, "Deploy succeeded");
             return Ok(DeployResult {
                 kora_pubkey,
                 program: program.pubkey(),
@@ -260,7 +241,8 @@ async fn deploy_inner(ctx: &DeployCtx<'_>, cfg: &DeployConfig<'_>) -> Result<Dep
         let buffer_account = ctx
             .rpc
             .get_account_with_commitment(&buffer.pubkey(), CommitmentConfig::confirmed())
-            .await?
+            .await
+            .map_err(sanitize_anyhow)?
             .value;
         if buffer_account.is_none() {
             bail!(
@@ -303,7 +285,8 @@ async fn create_buffer_account(
     let buffer_lamports = ctx
         .rpc
         .get_minimum_balance_for_rent_exemption(UpgradeableLoaderState::size_of_buffer(program_len))
-        .await?;
+        .await
+        .map_err(sanitize_anyhow)?;
     let create_buf = loader_v3::create_buffer(
         kora_pubkey,
         &buffer.pubkey(),
@@ -405,7 +388,7 @@ async fn load_or_init_deploy_state(
         new_state.save(state_path).context("failed to save initial deploy state")?;
 
         if let Err(e) = create_buffer_account(ctx, &kora_pubkey, &buffer, bytes.len()).await {
-            cleanup_buffer!("failed to create buffer account", ctx, &buffer, &kora_pubkey);
+            cleanup_buffer("failed to create buffer account", ctx, &buffer, &kora_pubkey).await;
             return Err(e.context("failed to create buffer account"));
         }
 
@@ -465,12 +448,13 @@ async fn handle_state_invariant_violation(
             );
         }
         StateInvariantViolation::ChunkOverflow { written, total } => {
-            cleanup_buffer!(
+            cleanup_buffer(
                 "written_chunks exceeds chunk_count (corrupted state or smaller .so file)",
                 ctx,
                 buffer,
-                kora_pubkey
-            );
+                kora_pubkey,
+            )
+            .await;
 
             let cleanup_status = if ctx.cleanup_on_failure {
                 "Buffer cleanup was attempted."
@@ -568,11 +552,12 @@ async fn load_or_init_upgrade_state(
     } else {
         let kora_pubkey = fetch_kora_pubkey(ctx.http, ctx.kora_url).await?;
         let program_data = derive_program_data_address(program);
-        let mut pdata_account = ctx
-            .rpc
-            .get_account(&program_data)
-            .await
-            .with_context(|| format!("fetching ProgramData account {program_data}"))?;
+        let mut pdata_account =
+            ctx.rpc
+                .get_account(&program_data)
+                .await
+                .map_err(sanitize_anyhow)
+                .with_context(|| format!("fetching ProgramData account {program_data}"))?;
         let meta_len = UpgradeableLoaderState::size_of_programdata_metadata();
         if pdata_account.data.len() < meta_len {
             bail!("ProgramData account {program_data} data is too short");
@@ -626,9 +611,9 @@ async fn load_or_init_upgrade_state(
             })?;
 
             pdata_account =
-                ctx.rpc.get_account(&program_data).await.with_context(|| {
-                    format!("fetching extended ProgramData account {program_data}")
-                })?;
+                ctx.rpc.get_account(&program_data).await.map_err(sanitize_anyhow).with_context(
+                    || format!("fetching extended ProgramData account {program_data}"),
+                )?;
             let updated_capacity = pdata_account.data.len().saturating_sub(meta_len);
             if bytes.len() > updated_capacity {
                 bail!(
@@ -661,7 +646,7 @@ async fn load_or_init_upgrade_state(
         new_state.save(state_path).context("failed to save initial upgrade state")?;
 
         if let Err(e) = create_buffer_account(ctx, &kora_pubkey, &buffer, bytes.len()).await {
-            cleanup_buffer!("failed to create buffer account", ctx, &buffer, &kora_pubkey);
+            cleanup_buffer("failed to create buffer account", ctx, &buffer, &kora_pubkey).await;
             return Err(e.context("failed to create buffer account"));
         }
 
@@ -690,7 +675,7 @@ async fn write_chunks<S: ChunkWriterState>(
                 written_chunks += ixs.len();
                 state.set_written_chunks(written_chunks);
                 if let Err(e) = state.save(state_path) {
-                    cleanup_buffer!("failed to save chunk state", ctx, buffer, kora_pubkey);
+                    cleanup_buffer("failed to save chunk state", ctx, buffer, kora_pubkey).await;
                     return Err(e.context("failed to save state after chunk write"));
                 }
                 if written_chunks % 25 < ixs.len() || written_chunks == chunk_count {
@@ -698,7 +683,7 @@ async fn write_chunks<S: ChunkWriterState>(
                 }
             }
             Err(e) => {
-                cleanup_buffer!("chunk write failed", ctx, buffer, kora_pubkey);
+                cleanup_buffer("chunk write failed", ctx, buffer, kora_pubkey).await;
                 return Err(e.context("failed to write chunk"));
             }
         }
@@ -706,11 +691,11 @@ async fn write_chunks<S: ChunkWriterState>(
     Ok(())
 }
 
-fn remove_state_file_on_success(state_path: &Path, action: &str) {
+fn remove_state_file(state_path: &Path, outcome: &str) {
     if state_path.exists() {
         if let Err(err) = fs::remove_file(state_path) {
             println!(
-                "{action} succeeded, but failed to delete state file: {err}. Please manually delete {} to start a fresh deployment.",
+                "{outcome}, but failed to delete state file: {err}. Please manually delete {} to start a fresh deployment.",
                 state_path.display()
             );
         }
@@ -729,7 +714,8 @@ async fn finalize_deploy(
     let program_lamports = ctx
         .rpc
         .get_minimum_balance_for_rent_exemption(UpgradeableLoaderState::size_of_program())
-        .await?;
+        .await
+        .map_err(sanitize_anyhow)?;
     let mut deploy_ixs = loader_v3::deploy_with_max_program_len(
         kora_pubkey,
         &program.pubkey(),
@@ -765,11 +751,11 @@ async fn finalize_deploy(
     .await
     {
         Ok(_) => {
-            remove_state_file_on_success(state_path, "Deploy");
+            remove_state_file(state_path, "Deploy succeeded");
             Ok(())
         }
         Err(e) => {
-            cleanup_buffer!("deploy transaction failed", ctx, buffer, kora_pubkey);
+            cleanup_buffer("deploy transaction failed", ctx, buffer, kora_pubkey).await;
             Err(anyhow::anyhow!(
                 "Failed to submit deploy transaction for {}: {}. \n\
                 Verify status: `solana program show {}`",
@@ -790,7 +776,8 @@ async fn check_upgrade_already_landed(
     let buffer_account = ctx
         .rpc
         .get_account_with_commitment(&buffer.pubkey(), CommitmentConfig::confirmed())
-        .await?
+        .await
+        .map_err(sanitize_anyhow)?
         .value;
 
     if buffer_account.is_some() {
@@ -803,7 +790,8 @@ async fn check_upgrade_already_landed(
     let pdata_opt = ctx
         .rpc
         .get_account_with_commitment(&program_data, CommitmentConfig::confirmed())
-        .await?
+        .await
+        .map_err(sanitize_anyhow)?
         .value;
 
     let meta_len = UpgradeableLoaderState::size_of_programdata_metadata();
@@ -837,7 +825,7 @@ async fn check_upgrade_already_landed(
 
     if is_landed {
         println!("Program {program} is already upgraded, skipping upgrade transaction.");
-        remove_state_file_on_success(ctx.state_path, "Upgrade");
+        remove_state_file(ctx.state_path, "Upgrade succeeded");
         Ok(true)
     } else if state.written_chunks == 0 {
         bail!(
@@ -931,11 +919,11 @@ async fn finalize_upgrade(
     .await
     {
         Ok(sig) => {
-            remove_state_file_on_success(state_path, "Upgrade");
+            remove_state_file(state_path, "Upgrade succeeded");
             Ok(sig)
         }
         Err(e) => {
-            cleanup_buffer!("upgrade transaction failed", ctx, buffer, kora_pubkey);
+            cleanup_buffer("upgrade transaction failed", ctx, buffer, kora_pubkey).await;
             Err(anyhow::anyhow!(
                 "Failed to submit upgrade transaction for {program}: {}. \n\
                 Verify status: `solana program show {program}`",
@@ -955,7 +943,7 @@ pub async fn upgrade(cfg: &UpgradeConfig<'_>) -> Result<UpgradeOutcome> {
     ));
     let ctx = DeployCtx::from_upgrade_config(cfg, &http, &rpc);
 
-    upgrade_inner(&ctx, cfg).await
+    upgrade_inner(&ctx, cfg).await.map_err(sanitize_anyhow)
 }
 
 async fn upgrade_inner(ctx: &DeployCtx<'_>, cfg: &UpgradeConfig<'_>) -> Result<UpgradeOutcome> {
@@ -1010,7 +998,8 @@ pub async fn program_is_live(rpc_url: &str, program: &Pubkey) -> Result<bool> {
     let program_data = derive_program_data_address(program);
     Ok(rpc
         .get_account_with_commitment(&program_data, CommitmentConfig::confirmed())
-        .await?
+        .await
+        .map_err(sanitize_anyhow)?
         .value
         .is_some())
 }
@@ -1095,7 +1084,8 @@ async fn assert_registered_owner(
     let entry_address = registry_entry_address(registry_program, program);
     let entry = rpc
         .get_account_with_commitment(&entry_address, CommitmentConfig::confirmed())
-        .await?
+        .await
+        .map_err(sanitize_anyhow)?
         .value
         .ok_or_else(|| {
             anyhow!(
@@ -1123,7 +1113,7 @@ pub async fn verify_upgrade_authority(
     expected: &Pubkey,
 ) -> Result<()> {
     let rpc = RpcClient::new_with_commitment(rpc_url.to_string(), CommitmentConfig::confirmed());
-    let pdata_account = rpc.get_account(program_data).await?;
+    let pdata_account = rpc.get_account(program_data).await.map_err(sanitize_anyhow)?;
     verify_upgrade_authority_account(&pdata_account, program_data, expected)
 }
 
@@ -1173,22 +1163,24 @@ pub async fn close(
     }
     submit_returning_signature(&http, kora_url, user_id, &rpc, kora_pubkey, &[close_ix], &signers)
         .await
+        .map_err(sanitize_anyhow)
+}
+
+async fn kora_post(http: &reqwest::Client, url: &str, body: &Value) -> Result<Value> {
+    async { http.post(url).json(body).send().await?.error_for_status()?.json().await }
+        .await
+        .map_err(sanitize_anyhow)
 }
 
 async fn fetch_kora_pubkey(http: &reqwest::Client, url: &str) -> Result<Pubkey> {
-    let resp: Value = http
-        .post(url)
-        .json(&json!({"jsonrpc":"2.0","id":1,"method":"getPayerSigner","params":[]}))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    Pubkey::from_str(
-        resp["result"]["signer_address"]
-            .as_str()
-            .ok_or_else(|| anyhow!("getPayerSigner missing signer_address: {resp}"))?,
-    )
+    let body = json!({"jsonrpc":"2.0","id":1,"method":"getPayerSigner","params":[]});
+    let resp = kora_post(http, url, &body).await?;
+    Pubkey::from_str(resp["result"]["signer_address"].as_str().ok_or_else(|| {
+        anyhow!(
+            "getPayerSigner missing signer_address: {}",
+            sanitize::sanitize_message(&resp.to_string())
+        )
+    })?)
     .context("parsing kora pubkey")
 }
 
@@ -1202,7 +1194,7 @@ async fn build_b64_tx(
     ixs: &[Instruction],
     extra_signers: &[&Keypair],
 ) -> Result<String> {
-    let blockhash = rpc.get_latest_blockhash().await?;
+    let blockhash = rpc.get_latest_blockhash().await.map_err(sanitize_anyhow)?;
     encode_tx(fee_payer, ixs, extra_signers, blockhash, resource_config(ixs.len()))
 }
 
@@ -1279,24 +1271,18 @@ async fn submit_returning_signature(
     extra_signers: &[&Keypair],
 ) -> Result<Signature> {
     let tx_b64 = build_b64_tx(rpc, fee_payer, ixs, extra_signers).await?;
-    let resp: Value = http
-        .post(kora_url)
-        .json(&json!({
-            "jsonrpc":"2.0","id":1,
-            "method":"signAndSendTransaction",
-            "params":{"transaction": tx_b64, "user_id": user_id}
-        }))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let body = json!({
+        "jsonrpc":"2.0","id":1,
+        "method":"signAndSendTransaction",
+        "params":{"transaction": tx_b64, "user_id": user_id}
+    });
+    let resp = kora_post(http, kora_url, &body).await?;
     if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
-        bail!("Kora rejected: {err}");
+        bail!("Kora rejected: {}", sanitize::sanitize_message(&err.to_string()));
     }
-    let sig_str = resp["result"]["signature"]
-        .as_str()
-        .ok_or_else(|| anyhow!("response missing signature: {resp}"))?;
+    let sig_str = resp["result"]["signature"].as_str().ok_or_else(|| {
+        anyhow!("response missing signature: {}", sanitize::sanitize_message(&resp.to_string()))
+    })?;
     let sig = Signature::from_str(sig_str)?;
     await_tx(rpc, &sig).await?;
     Ok(sig)
@@ -4605,5 +4591,117 @@ mod inline_tests {
         sign_mock.assert_async().await;
 
         let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[tokio::test]
+    async fn test_fetch_kora_pubkey_sanitizes_url_secret_on_http_error() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/secret-path-token")
+            .match_query(mockito::Matcher::UrlEncoded("api-key".into(), "TOP_SECRET".into()))
+            .with_status(500)
+            .expect(1)
+            .create_async()
+            .await;
+        let kora_url = format!("{}/secret-path-token?api-key=TOP_SECRET", server.url());
+        let http = reqwest::Client::new();
+
+        let err = fetch_kora_pubkey(&http, &kora_url).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(!msg.contains("secret-path-token"), "leaked path in: {msg}");
+        assert!(!msg.contains("TOP_SECRET"), "leaked query key in: {msg}");
+        assert!(msg.contains("[REDACTED_PATH]"), "expected redaction in: {msg}");
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_submit_returning_signature_sanitizes_url_secret_on_http_error() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/secret-kora-token")
+            .match_query(mockito::Matcher::UrlEncoded("api-key".into(), "TOP_SECRET".into()))
+            .with_status(502)
+            .expect(1)
+            .create_async()
+            .await;
+        let kora_url = format!("{}/secret-kora-token?api-key=TOP_SECRET", server.url());
+        let http = reqwest::Client::new();
+        let mock_rpc = DeployRpcMockBuilder::new().with_blockhash().build();
+        let fee_payer = Pubkey::new_unique();
+
+        let err =
+            submit_returning_signature(&http, &kora_url, "user", &mock_rpc, &fee_payer, &[], &[])
+                .await
+                .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(!msg.contains("secret-kora-token"), "leaked path in: {msg}");
+        assert!(!msg.contains("TOP_SECRET"), "leaked query key in: {msg}");
+        assert!(msg.contains("[REDACTED_PATH]"), "expected redaction in: {msg}");
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_program_is_live_sanitizes_rpc_url_secret_on_http_error() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/rpc-secret")
+            .match_query(mockito::Matcher::UrlEncoded("api-key".into(), "RPC_SECRET".into()))
+            .with_status(500)
+            .expect(1)
+            .create_async()
+            .await;
+        let rpc_url = format!("{}/rpc-secret?api-key=RPC_SECRET", server.url());
+        let program = Pubkey::new_unique();
+
+        let err = program_is_live(&rpc_url, &program).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(!msg.contains("rpc-secret"), "leaked path in: {msg}");
+        assert!(!msg.contains("RPC_SECRET"), "leaked query key in: {msg}");
+        assert!(msg.contains("[REDACTED_PATH]"), "expected redaction in: {msg}");
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_submit_returning_signature_sanitizes_kora_json_error_payload() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "error": {
+                        "code": -32000,
+                        "data": "https://rpc.example.com/?api-key=UPSTREAM_SECRET",
+                        "message": "denied"
+                    }
+                })
+                .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let http = reqwest::Client::new();
+        let mock_rpc = DeployRpcMockBuilder::new().with_blockhash().build();
+        let fee_payer = Pubkey::new_unique();
+
+        let err = submit_returning_signature(
+            &http,
+            &server.url(),
+            "user",
+            &mock_rpc,
+            &fee_payer,
+            &[],
+            &[],
+        )
+        .await
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(!msg.contains("UPSTREAM_SECRET"), "leaked JSON error secret in: {msg}");
+        assert!(msg.contains("[REDACTED_PATH]"), "expected redaction in: {msg}");
+        assert!(msg.contains(r#""message":"denied""#), "lost neighboring JSON field in: {msg}");
+        mock.assert_async().await;
     }
 }
