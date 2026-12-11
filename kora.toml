@@ -211,7 +211,8 @@ rules = []
 
 [kora.plugins]
 # Enabled transaction plugins for sign/signAndSend flows.
-# Available values: "gas_swap", "create_account_only_via"
+# Available values: "gas_swap", "create_account_only_via", "vector_pqc_only" (experimental, devnet
+# example only: see examples/vector-pqc)
 enabled = []
 
 # [kora.plugins.create_account_only_via]

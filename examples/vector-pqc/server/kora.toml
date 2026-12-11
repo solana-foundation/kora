@@ -1,0 +1,47 @@
+[kora]
+rate_limit = 10
+global_rate_limit = 5
+cors_allow_origins = ["*"]
+
+[kora.enabled_methods]
+liveness = false
+estimate_transaction_fee = true
+estimate_bundle_fee = false
+get_supported_tokens = true
+sign_transaction = false
+sign_and_send_transaction = true
+get_blockhash = true
+get_config = true
+get_payer_signer = true
+get_version = true
+sign_bundle = false
+sign_and_send_bundle = false
+
+[kora.plugins]
+enabled = ["vector_pqc_only"]
+
+[kora.lighthouse]
+enabled = false
+
+[validation]
+max_allowed_lamports = 70_000_000
+max_signatures = 2
+price_source = "Mock"
+allowed_programs = [
+    "74mXFW7BSAAwc6zQC2uYKuDcWnz17HHXMWqLnEeg9BJv", # Vector (devnet)
+    "11111111111111111111111111111111",             # System Program
+    "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",  # SPL Token
+    "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL", # Associated Token Account
+    "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",  # Memo v2
+]
+allowed_tokens = ["4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU"]          # devnet USDC
+allowed_spl_paid_tokens = ["4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU"] # devnet USDC
+disallowed_accounts = []
+
+[validation.price]
+type = "margin"
+margin = 0.0
+
+[validation.fee_payer_policy.system]
+allow_transfer = true
+allow_create_account = true

@@ -9,6 +9,7 @@
 /examples/devnet-deploy-paymaster/registry-program/target
 /examples/devnet-deploy-paymaster/registry-program/*.so
 /examples/devnet-deploy-paymaster/registry-program/*keypair*.json
+/examples/vector-pqc/client/target
 
 # SDK
 node_modules/
