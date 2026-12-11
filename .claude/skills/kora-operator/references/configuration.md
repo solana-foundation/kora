@@ -358,6 +358,50 @@ accounts the fee payer funds, bounded per request by `max_allowed_lamports`.
 The guarantee needs `allow_transfer = false`. With transfers allowed, a top-level fee payer
 `Transfer` followed by `Allocate` and `Assign` creates an account the plugin does not see.
 
+### Sponsoring only post-quantum Vector accounts
+
+**Experimental, devnet example only.** The `vector_pqc_only` plugin targets
+`74mXFW7BSAAwc6zQC2uYKuDcWnz17HHXMWqLnEeg9BJv`, a devnet deployment of a
+[Vector](https://github.com/blueshift-gg/vector) [fork](https://github.com/tiago18c/vector), and exists for `examples/vector-pqc/`. The fee
+payer trusts that program's upgrade authority. Do not enable it in production.
+
+It sponsors only Vector accounts of post-quantum schemes (4 Falcon-512, 5 ML-DSA-44, 6 Winternitz,
+7 XMSS), in V1 transactions of one of two shapes:
+
+- **Signup:** Vector `Initialize`, plus optional token `TransferChecked` and Associated Token Account
+  creation so the user can pay. Simulation must show the fee payer creating each Vector account
+  with a System `CreateAccount`; a prefunded address is rejected.
+- **Usage:** only Vector `Advance` and `Passthrough`, from existing post-quantum accounts. The fee
+  payer must be the only signer and appear in no account list.
+
+```toml
+[validation]
+allowed_programs = [
+    "74mXFW7BSAAwc6zQC2uYKuDcWnz17HHXMWqLnEeg9BJv", # Vector (devnet)
+    "11111111111111111111111111111111",
+    "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+    "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
+]
+
+[validation.fee_payer_policy.system]
+allow_create_account = true
+allow_transfer = true
+
+[validation.price]
+type = "margin"
+margin = 0.0
+
+[kora.plugins]
+enabled = ["vector_pqc_only"]
+```
+
+- Signup needs both System flags: the fee payer creates each Vector account, and ML-DSA-44 signup
+  also tops it up with a `Transfer`.
+- Use margin pricing: the key holder can recover signup rent with a Vector `Close`, so free signup
+  hands out up to `max_allowed_lamports` per call.
+- Keep lighthouse off: on `signTransaction` its assertion changes the message the `Advance`
+  signature covers.
+
 ---
 
 ## Pricing

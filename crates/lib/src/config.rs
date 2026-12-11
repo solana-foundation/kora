@@ -779,6 +779,7 @@ pub enum TransactionPluginType {
     GasSwap,
     DeployAuthority,
     CreateAccountOnlyVia,
+    VectorPqcOnly,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
