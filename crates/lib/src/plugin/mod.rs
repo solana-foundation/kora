@@ -54,6 +54,14 @@ trait TransactionPlugin: Send + Sync {
     fn validate_config(&self, _config: &Config) -> (Vec<String>, Vec<String>) {
         (vec![], vec![])
     }
+
+    async fn validate_config_onchain(
+        &self,
+        _config: &Config,
+        _rpc_client: &RpcClient,
+    ) -> Vec<String> {
+        vec![]
+    }
 }
 
 pub struct TransactionPluginRunner {
@@ -110,6 +118,14 @@ impl TransactionPluginRunner {
         }
 
         (errors, warnings)
+    }
+
+    pub async fn validate_config_onchain(config: &Config, rpc_client: &RpcClient) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for plugin in &Self::from_config(config).plugins {
+            warnings.extend(plugin.validate_config_onchain(config, rpc_client).await);
+        }
+        warnings
     }
 
     pub async fn run(
