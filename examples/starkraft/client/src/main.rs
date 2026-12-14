@@ -64,6 +64,9 @@ struct Args {
     /// Prove and verify locally, then build every transaction offline; contacts neither Kora nor an RPC.
     #[arg(long)]
     prove_only: bool,
+    /// Write the create and finish transactions, built offline, as the Kora plugin's test fixture, then exit.
+    #[arg(long)]
+    write_plugin_fixture: Option<String>,
 }
 
 struct Registration {
@@ -439,9 +442,40 @@ fn register(args: &Args, reg: &Registration) -> Result<(), String> {
     Ok(())
 }
 
+fn write_plugin_fixture(reg: &Registration, path: &str) -> Result<(), String> {
+    const FIXTURE_RENT: u64 = 49_388_500;
+    const FIXTURE_EXPIRATION_SLOT: u64 = 5_500;
+    let payer = Keypair::new().pubkey();
+    let session = Keypair::new();
+    let b64 = |tx: VersionedTransaction| encode(&tx).map(|bytes| STANDARD.encode(bytes));
+    let create = b64(build_tx(
+        &reg.create_ixs(&payer, &session.pubkey(), FIXTURE_RENT, FIXTURE_EXPIRATION_SLOT)?,
+        &payer,
+        Some(&session),
+        Hash::default(),
+    )?)?;
+    let finish =
+        b64(build_tx(&reg.finish_ixs(&payer, &session.pubkey()), &payer, None, Hash::default())?)?;
+    let fixture = json!({
+        "generated_by": "examples/starkraft/client --write-plugin-fixture",
+        "starkraft_rev": "447769e3bcf8faa72374bd6f17f6032a1df48454",
+        "fee_payer": payer.to_string(),
+        "session": session.pubkey().to_string(),
+        "rent": FIXTURE_RENT,
+        "expiration_slot": FIXTURE_EXPIRATION_SLOT,
+        "create_transaction": create,
+        "finish_transaction": finish,
+    });
+    let text = serde_json::to_string_pretty(&fixture).map_err(|e| e.to_string())?;
+    std::fs::write(path, text + "\n").map_err(|e| format!("{path}: {e}"))
+}
+
 fn run() -> Result<(), String> {
     let args = Args::parse();
     let reg = prepare(Path::new(&args.keys_dir))?;
+    if let Some(path) = &args.write_plugin_fixture {
+        return write_plugin_fixture(&reg, path);
+    }
     dry_run(&reg)?;
     if args.prove_only {
         return Ok(());
