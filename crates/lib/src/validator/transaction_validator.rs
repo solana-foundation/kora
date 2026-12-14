@@ -3754,6 +3754,158 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_simulated_create_account_allow_prefund_cpi_is_judged_like_top_level() {
+        let fee_payer = Pubkey::new_unique();
+        let other = Pubkey::new_unique();
+        let caller = Pubkey::new_unique();
+        let build_ix = |new_account: Pubkey, funder: Pubkey, lamports: u64| {
+            let mut accounts = vec![AccountMeta::new(new_account, true)];
+            if lamports > 0 {
+                accounts.push(AccountMeta::new(funder, true));
+            }
+            Instruction {
+                program_id: SYSTEM_PROGRAM_ID,
+                accounts,
+                data: bincode::serialize(&(DISCRIMINATOR, lamports, 100u64, SYSTEM_PROGRAM_ID))
+                    .unwrap(),
+            }
+        };
+        let funded_by_fee_payer = "Fee payer cannot be used for 'System Create Account'";
+        let creates_fee_payer =
+            "Fee payer cannot be the account created by 'System Create Account'";
+
+        let cases: [(&str, Instruction, bool, Result<u64, &str>); 4] = [
+            (
+                "fee payer funds, disallowed",
+                build_ix(other, fee_payer, 1_000),
+                false,
+                Err(funded_by_fee_payer),
+            ),
+            ("fee payer funds, allowed", build_ix(other, fee_payer, 1_000), true, Ok(1_000)),
+            (
+                "fee payer created, unfunded",
+                build_ix(fee_payer, fee_payer, 0),
+                true,
+                Err(creates_fee_payer),
+            ),
+            (
+                "fee payer created, funded by other",
+                build_ix(fee_payer, other, 1_000),
+                true,
+                Err(creates_fee_payer),
+            ),
+        ];
+
+        for (label, instruction, allow_create_account, expected) in cases {
+            let mut policy = FeePayerPolicy::default();
+            policy.system.allow_create_account = allow_create_account;
+            let config = ConfigMockBuilder::new()
+                .with_allowed_programs(vec![SYSTEM_PROGRAM_ID.to_string(), caller.to_string()])
+                .with_max_allowed_lamports(1_000_000)
+                .with_fee_payer_policy(policy)
+                .build();
+            let validator = TransactionValidator::new(&config, fee_payer).unwrap();
+
+            let top_level = TransactionUtil::new_unsigned_versioned_transaction_resolved(
+                VersionedMessage::Legacy(Message::new(
+                    std::slice::from_ref(&instruction),
+                    Some(&fee_payer),
+                )),
+            )
+            .unwrap();
+
+            let cpi_message = Message::new(std::slice::from_ref(&instruction), None);
+            let parsed = solana_transaction_status::parse_instruction::parse(
+                &SYSTEM_PROGRAM_ID,
+                &cpi_message.instructions[0],
+                &solana_message::AccountKeys::new(&cpi_message.account_keys, None),
+                Some(2),
+            )
+            .unwrap();
+            assert_eq!(parsed.parsed["type"], "createAccountAllowPrefund", "{label}");
+            let outer = Instruction {
+                program_id: caller,
+                accounts: instruction
+                    .accounts
+                    .iter()
+                    .map(|meta| AccountMeta::new_readonly(meta.pubkey, false))
+                    .chain([AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false)])
+                    .collect(),
+                data: vec![],
+            };
+            let message = VersionedMessage::Legacy(Message::new(&[outer], Some(&fee_payer)));
+            let transaction = VersionedTransaction {
+                signatures: vec![
+                    Default::default();
+                    message.header().num_required_signatures as usize
+                ],
+                message,
+            };
+            let rpc_client = RpcMockBuilder::new()
+                .with_custom_mock(
+                    solana_client::rpc_request::RpcRequest::SimulateTransaction,
+                    serde_json::json!({
+                        "context": { "slot": 1 },
+                        "value": {
+                            "err": null,
+                            "logs": [],
+                            "accounts": null,
+                            "unitsConsumed": 1000,
+                            "innerInstructions": [{
+                                "index": 0,
+                                "instructions": [
+                                    solana_transaction_status_client_types::UiInstruction::Parsed(
+                                        solana_transaction_status_client_types::UiParsedInstruction::Parsed(parsed),
+                                    ),
+                                ],
+                            }],
+                        },
+                    }),
+                )
+                .build();
+            let simulated = VersionedTransactionResolved::from_transaction(
+                &transaction,
+                &config,
+                &rpc_client,
+                false,
+                None,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{label}: simulation should resolve: {e}"));
+            assert_eq!(
+                IxUtils::parse_system_instruction(&simulated.all_instructions()[1]).unwrap(),
+                IxUtils::parse_system_instruction(&instruction).unwrap(),
+                "{label}: the rebuilt CPI parses like the top-level instruction"
+            );
+
+            for (form, mut resolved) in [("top-level", top_level), ("CPI", simulated)] {
+                let result =
+                    match validator.validate_transaction(&config, &mut resolved, &rpc_client).await
+                    {
+                        Ok(()) => FeeConfigUtil::calculate_fee_payer_lamport_outflow(
+                            &fee_payer,
+                            &mut resolved,
+                            &rpc_client,
+                            &config,
+                        )
+                        .await
+                        .map_err(|e| e.to_string()),
+                        Err(e) => Err(e.to_string()),
+                    };
+                match (&result, expected) {
+                    (Ok(outflow), Ok(expected_outflow)) => {
+                        assert_eq!(*outflow, expected_outflow, "{label} ({form})")
+                    }
+                    (Err(message), Err(expected_message)) => {
+                        assert!(message.contains(expected_message), "{label} ({form}): {message}")
+                    }
+                    _ => panic!("{label} ({form}): expected {expected:?}, got {result:?}"),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     #[serial]
     async fn test_fee_payer_policy_create_account_rejects_disallowed_owner() {
         use solana_system_interface::instruction::create_account;

@@ -2346,6 +2346,54 @@ fn test_reconstruct_system_withdraw_nonce_account_instruction() {
 }
 
 #[test]
+fn test_reconstruct_system_create_account_allow_prefund_instruction() {
+    let new_account = Pubkey::new_unique();
+    let funder = Pubkey::new_unique();
+    let owner = Pubkey::new_unique();
+    let account_keys = vec![SYSTEM_PROGRAM_ID, new_account, funder];
+    let keys_hashmap = IxUtils::build_account_keys_hashmap(&account_keys);
+
+    for (lamports, expected_accounts) in [(0u64, vec![1u8]), (1_684_320, vec![1, 2])] {
+        let instruction =
+            build_create_account_allow_prefund_ix(&new_account, &funder, lamports, 114, &owner);
+        let message = Message::new(std::slice::from_ref(&instruction), None);
+        let parsed = parse_instruction::parse(
+            &SYSTEM_PROGRAM_ID,
+            &message.instructions[0],
+            &AccountKeys::new(&message.account_keys, None),
+            None,
+        )
+        .expect("the RPC parser decodes CreateAccountAllowPrefund");
+
+        let compiled = IxUtils::reconstruct_system_instruction(&parsed, &keys_hashmap)
+            .unwrap_or_else(|e| panic!("lamports={lamports}: {e}"));
+
+        assert_eq!(compiled.program_id_index, 0);
+        assert_eq!(compiled.accounts, expected_accounts, "lamports={lamports}");
+        assert_eq!(compiled.data, instruction.data, "lamports={lamports}");
+    }
+}
+
+#[test]
+fn test_reconstruct_system_instruction_rejects_unknown_type() {
+    let source = Pubkey::new_unique();
+    let destination = Pubkey::new_unique();
+    let account_keys = vec![SYSTEM_PROGRAM_ID, source, destination];
+    let mut parsed = create_parsed_system_transfer(&source, &destination, 1_000).unwrap();
+    parsed.parsed["type"] = serde_json::json!("someFutureInstruction");
+
+    let result = IxUtils::reconstruct_system_instruction(
+        &parsed,
+        &IxUtils::build_account_keys_hashmap(&account_keys),
+    );
+
+    assert!(
+        matches!(&result, Err(KoraError::InvalidTransaction(m)) if m.contains("'someFutureInstruction'")),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn test_reconstruct_spl_token_transfer_instruction() {
     let source = Pubkey::new_unique();
     let destination = Pubkey::new_unique();
