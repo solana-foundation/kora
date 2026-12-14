@@ -347,15 +347,15 @@ impl StarkraftPlugin {
         programs: &StarkraftPrograms,
     ) -> Result<(), KoraError> {
         let all_instructions = transaction.all_instructions();
-        for (index, (instruction, origin)) in transaction.instructions_with_origins().enumerate() {
-            let InstructionOrigin::Inner { caller_index, .. } = origin else {
+        for (instruction, origin) in transaction.instructions_with_origins() {
+            let InstructionOrigin::Inner { parent_index, caller_index } = origin else {
                 continue;
             };
             let caller = caller_index.map(|caller| all_instructions[caller].program_id);
             if instruction.program_id != SYSTEM_PROGRAM_ID || caller != Some(programs.registry) {
                 let caller = caller.map_or("an unknown caller".to_string(), |c| c.to_string());
                 return Err(reject(
-                    index,
+                    *parent_index,
                     format!(
                         "CPI into {} from {caller}; only System CPIs from the registry are allowed",
                         instruction.program_id
@@ -944,17 +944,17 @@ mod tests {
 
         assert_rejects(
             fixture.validate_with_inner(&top_level, &[(0, Some(0), drain.clone())]).await,
-            &format!("instruction 2: CPI into {SYSTEM_PROGRAM_ID} from {VERIFIER_PROGRAM_ID}"),
+            &format!("instruction 0: CPI into {SYSTEM_PROGRAM_ID} from {VERIFIER_PROGRAM_ID}"),
         );
         assert_rejects(
             fixture.validate_with_inner(&top_level, &[(1, None, drain)]).await,
-            &format!("instruction 2: CPI into {SYSTEM_PROGRAM_ID} from an unknown caller"),
+            &format!("instruction 1: CPI into {SYSTEM_PROGRAM_ID} from an unknown caller"),
         );
         assert_rejects(
             fixture
                 .validate_with_inner(&top_level, &[(1, Some(1), consume(&session, &entry))])
                 .await,
-            &format!("instruction 2: CPI into {VERIFIER_PROGRAM_ID} from {REGISTRY_PROGRAM_ID}"),
+            &format!("instruction 1: CPI into {VERIFIER_PROGRAM_ID} from {REGISTRY_PROGRAM_ID}"),
         );
     }
 
