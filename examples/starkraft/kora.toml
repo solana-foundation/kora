@@ -37,6 +37,7 @@ allow_buffered = false
 
 [validation]
 max_allowed_lamports = 55000000
+max_priority_fee_lamports = 0
 max_signatures = 2
 price_source = "Mock"
 allowed_transaction_versions = [1]
