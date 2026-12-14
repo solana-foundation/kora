@@ -1,4 +1,7 @@
-use std::{collections::HashSet, fmt::Display};
+use std::{
+    collections::{hash_map::Entry, HashMap, HashSet},
+    fmt::Display,
+};
 
 use async_trait::async_trait;
 use solana_client::nonblocking::rpc_client::RpcClient;
@@ -36,7 +39,7 @@ const EXPIRATION_SLOT: std::ops::Range<usize> = 3..11;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
-    CreateSession { session: Pubkey },
+    CreateSession { session: Pubkey, payer: Pubkey, lamports: u64, space: u64 },
     Initialize { session: Pubkey, authority: Pubkey, expiration_slot: u64, buffered: bool },
     Close { recipient: Pubkey },
     BufferedOnly,
@@ -50,9 +53,16 @@ impl Step {
         match instruction.program_id {
             solana_compute_budget_interface::ID => Some(Self::Unconstrained),
             SYSTEM_PROGRAM_ID => match bincode::deserialize(data).ok()? {
-                SystemInstruction::CreateAccount { owner: VERIFIER_PROGRAM_ID, .. } => {
-                    Some(Self::CreateSession { session: account(1)? })
-                }
+                SystemInstruction::CreateAccount {
+                    lamports,
+                    space,
+                    owner: VERIFIER_PROGRAM_ID,
+                } => Some(Self::CreateSession {
+                    session: account(1)?,
+                    payer: account(0)?,
+                    lamports,
+                    space,
+                }),
                 _ => None,
             },
             VERIFIER_PROGRAM_ID => match *data.first()? {
@@ -91,6 +101,61 @@ impl Step {
     }
 }
 
+struct ClusterState {
+    max_expiration_slot: Option<u64>,
+    rent_by_space: HashMap<u64, u64>,
+}
+
+impl ClusterState {
+    async fn fetch(
+        steps: &[Step],
+        fee_payer: &Pubkey,
+        settings: &StarkraftConfig,
+        rpc_client: &RpcClient,
+    ) -> Result<Self, KoraError> {
+        let mut rent_by_space = HashMap::new();
+        for step in steps {
+            let Step::CreateSession { payer, space, .. } = step else {
+                continue;
+            };
+            if payer == fee_payer {
+                if let Entry::Vacant(entry) = rent_by_space.entry(*space) {
+                    entry.insert(Self::rent(rpc_client, *space).await?);
+                }
+            }
+        }
+
+        let max_expiration_slot = if steps
+            .iter()
+            .any(|step| matches!(step, Step::Initialize { .. }))
+        {
+            Some(Self::current_slot(rpc_client).await?.saturating_add(settings.max_session_slots))
+        } else {
+            None
+        };
+
+        Ok(Self { max_expiration_slot, rent_by_space })
+    }
+
+    async fn rent(rpc_client: &RpcClient, space: u64) -> Result<u64, KoraError> {
+        rpc_client.get_minimum_balance_for_rent_exemption(space as usize).await.map_err(|e| {
+            KoraError::RpcError(format!(
+                "Plugin starkraft failed to get the rent for {space} bytes: {}",
+                sanitize_error!(e)
+            ))
+        })
+    }
+
+    async fn current_slot(rpc_client: &RpcClient) -> Result<u64, KoraError> {
+        rpc_client.get_slot().await.map_err(|e| {
+            KoraError::RpcError(format!(
+                "Plugin starkraft failed to get the current slot: {}",
+                sanitize_error!(e)
+            ))
+        })
+    }
+}
+
 fn reject(index: usize, reason: impl Display) -> KoraError {
     KoraError::InvalidTransaction(format!("Plugin starkraft rejects instruction {index}: {reason}"))
 }
@@ -121,7 +186,7 @@ impl StarkraftPlugin {
         steps: &[Step],
         fee_payer: &Pubkey,
         settings: &StarkraftConfig,
-        max_expiration_slot: Option<u64>,
+        cluster: &ClusterState,
     ) -> Result<(), KoraError> {
         let initialized: HashSet<Pubkey> = steps
             .iter()
@@ -133,12 +198,27 @@ impl StarkraftPlugin {
 
         for (index, step) in steps.iter().enumerate() {
             match *step {
-                Step::CreateSession { session } if !initialized.contains(&session) => {
+                Step::CreateSession { session, .. } if !initialized.contains(&session) => {
                     return Err(reject(
                         index,
                         format!(
                             "verifier account {session} is created without an Initialize in \
                              the same transaction"
+                        ),
+                    ));
+                }
+                Step::CreateSession { payer, lamports, space, .. }
+                    if payer == *fee_payer
+                        && cluster
+                            .rent_by_space
+                            .get(&space)
+                            .is_none_or(|rent| lamports > *rent) =>
+                {
+                    return Err(reject(
+                        index,
+                        format!(
+                            "session funded with {lamports} lamports, more than the rent-exempt \
+                             minimum for {space} bytes"
                         ),
                     ));
                 }
@@ -152,7 +232,7 @@ impl StarkraftPlugin {
                     ));
                 }
                 Step::Initialize { expiration_slot, .. }
-                    if max_expiration_slot.is_none_or(|max| expiration_slot > max) =>
+                    if cluster.max_expiration_slot.is_none_or(|max| expiration_slot > max) =>
                 {
                     return Err(reject(
                         index,
@@ -204,15 +284,6 @@ impl StarkraftPlugin {
 
         Ok(())
     }
-
-    async fn current_slot(rpc_client: &RpcClient) -> Result<u64, KoraError> {
-        rpc_client.get_slot().await.map_err(|e| {
-            KoraError::RpcError(format!(
-                "Plugin starkraft failed to get the current slot: {}",
-                sanitize_error!(e)
-            ))
-        })
-    }
 }
 
 #[async_trait]
@@ -229,15 +300,8 @@ impl TransactionPlugin for StarkraftPlugin {
         let steps = Self::parse_steps(transaction)?;
         Self::judge_inner_instructions(transaction)?;
 
-        let max_expiration_slot = if steps
-            .iter()
-            .any(|step| matches!(step, Step::Initialize { .. }))
-        {
-            Some(Self::current_slot(rpc_client).await?.saturating_add(settings.max_session_slots))
-        } else {
-            None
-        };
-        Self::judge_steps(&steps, fee_payer, settings, max_expiration_slot)
+        let cluster = ClusterState::fetch(&steps, fee_payer, settings, rpc_client).await?;
+        Self::judge_steps(&steps, fee_payer, settings, &cluster)
     }
 
     fn validate_config(&self, config: &Config) -> (Vec<String>, Vec<String>) {
@@ -375,6 +439,10 @@ mod tests {
             }
             let rpc_client = RpcMockBuilder::new()
                 .with_custom_mock(RpcRequest::GetSlot, serde_json::json!(CURRENT_SLOT))
+                .with_custom_mock(
+                    RpcRequest::GetMinimumBalanceForRentExemption,
+                    serde_json::json!(DEVNET_SESSION_RENT),
+                )
                 .build();
             TransactionPluginRunner::from_config(&self.config)
                 .run(
@@ -402,7 +470,16 @@ mod tests {
     }
 
     fn create_session_funded_by(payer: &Pubkey, session: &Pubkey, owner: &Pubkey) -> Instruction {
-        create_account(payer, session, DEVNET_SESSION_RENT, STREAMING_SESSION_LEN as u64, owner)
+        create_session_with_lamports(payer, session, owner, DEVNET_SESSION_RENT)
+    }
+
+    fn create_session_with_lamports(
+        payer: &Pubkey,
+        session: &Pubkey,
+        owner: &Pubkey,
+        lamports: u64,
+    ) -> Instruction {
+        create_account(payer, session, lamports, STREAMING_SESSION_LEN as u64, owner)
     }
 
     fn verifier(tag: u8, accounts: Vec<AccountMeta>, rest: Vec<u8>) -> Instruction {
@@ -541,6 +618,31 @@ mod tests {
                 .await,
             &format!("instruction 0: verifier account {created} is created without an Initialize"),
         );
+    }
+
+    #[tokio::test]
+    async fn fee_payer_funds_a_session_with_at_most_its_rent() {
+        let fixture = Fixture::new();
+        let session = Pubkey::new_unique();
+        let with_lamports = |payer: &Pubkey, lamports: u64| {
+            let mut transaction = fixture.streaming_session(&session, CURRENT_SLOT + 1);
+            transaction[1] =
+                create_session_with_lamports(payer, &session, &VERIFIER_PROGRAM_ID, lamports);
+            transaction
+        };
+
+        assert_rejects(
+            fixture.validate(&with_lamports(&fixture.fee_payer, DEVNET_SESSION_RENT + 1)).await,
+            &format!(
+                "instruction 1: session funded with {} lamports, more than the rent-exempt \
+                 minimum for {STREAMING_SESSION_LEN} bytes",
+                DEVNET_SESSION_RENT + 1
+            ),
+        );
+        fixture
+            .validate(&with_lamports(&Pubkey::new_unique(), DEVNET_SESSION_RENT + 1))
+            .await
+            .expect("lamports the fee payer does not fund are outside the rule");
     }
 
     #[tokio::test]
