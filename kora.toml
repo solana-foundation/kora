@@ -218,7 +218,7 @@ enabled = []
 # programs = []  # Programs whose CPIs are the only place the fee payer may fund account creation (System or ATA). Each must also appear in allowed_programs.
 
 # [kora.plugins.starkraft]
-# Rejects every transaction outside the Starkraft session flow, payment instructions included, so use the free price model.
+# Rejects every transaction outside the Starkraft session flow, payment instructions and Jito bundle tip transfers included, so use the free price model.
 # max_session_slots = 9000  # Latest a sponsored Starkraft session may expire, in slots after the current one (about one hour).
 # allow_buffered = false  # Also sponsor buffered sessions (InitializeBuffered, Write, VerifyBuffered), which hold the whole proof and cost more rent.
 # verifier_program = "CRo58HKbghnHac1v1wdTLkC5sEYgw6mzcTF1bGfbTkc5"  # Starkraft verifier program (devnet default). Must also appear in allowed_programs.
