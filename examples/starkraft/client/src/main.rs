@@ -340,24 +340,19 @@ impl Kora {
     }
 }
 
-fn confirm(rpc: &RpcClient, sig: &Signature) -> Result<u64, String> {
+fn compute_units(rpc: &RpcClient, sig: &Signature) -> Result<u64, String> {
     let cfg = RpcTransactionConfig {
         commitment: Some(CommitmentConfig::confirmed()),
         max_supported_transaction_version: Some(1),
         ..Default::default()
     };
-    for _ in 0..60 {
-        if let Some(meta) =
-            rpc.get_transaction_with_config(sig, cfg).ok().and_then(|t| t.transaction.meta)
-        {
-            if let Some(err) = meta.err {
-                return Err(format!("{sig} failed: {err:?}"));
-            }
-            return Ok(Option::<u64>::from(meta.compute_units_consumed).unwrap_or(0));
-        }
-        sleep(Duration::from_secs(1));
-    }
-    Err(format!("{sig} not confirmed after 60 s"))
+    let meta = rpc
+        .get_transaction_with_config(sig, cfg)
+        .map_err(|e| format!("{sig}: {e}"))?
+        .transaction
+        .meta
+        .ok_or_else(|| format!("{sig}: no transaction meta"))?;
+    Ok(Option::<u64>::from(meta.compute_units_consumed).unwrap_or(0))
 }
 
 fn sol(lamports: u64) -> String {
@@ -387,7 +382,10 @@ fn register(args: &Args, reg: &Registration) -> Result<(), String> {
 
     let mut total_cu = 0;
     let mut sent = |label: String, sig: Signature| -> Result<(), String> {
-        let cu = confirm(&rpc, &sig)?;
+        let cu = compute_units(&rpc, &sig).unwrap_or_else(|e| {
+            eprintln!("{label}: landed, compute units unavailable: {e}");
+            0
+        });
         total_cu += cu;
         println!("{label:<12} {sig} {cu:>8} CU");
         Ok(())
