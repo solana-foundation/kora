@@ -84,6 +84,8 @@ enum Step {
     CreateSession { session: Pubkey, payer: Pubkey, lamports: u64, space: u64 },
     Initialize { session: Pubkey, authority: Pubkey, expiration_slot: u64, buffered: bool },
     Close { recipient: Pubkey },
+    Consume { session: Pubkey },
+    Register { session: Pubkey },
     BufferedOnly,
     Unconstrained,
 }
@@ -120,12 +122,14 @@ impl Step {
                 }
                 CLOSE => Some(Self::Close { recipient: account(1)? }),
                 WRITE | VERIFY_BUFFERED => Some(Self::BufferedOnly),
-                VERIFY | FINALIZE | CONSUME => Some(Self::Unconstrained),
+                CONSUME => Some(Self::Consume { session: account(0)? }),
+                VERIFY | FINALIZE => Some(Self::Unconstrained),
                 _ => None,
             },
-            program if program == programs.registry => {
-                (data.first() == Some(&REGISTER)).then_some(Self::Unconstrained)
-            }
+            program if program == programs.registry => match *data.first()? {
+                REGISTER => Some(Self::Register { session: account(1)? }),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -242,6 +246,13 @@ impl StarkraftPlugin {
                 _ => None,
             })
             .collect();
+        let registered: HashSet<Pubkey> = steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Register { session } => Some(*session),
+                _ => None,
+            })
+            .collect();
 
         for (index, step) in steps.iter().enumerate() {
             match *step {
@@ -294,6 +305,15 @@ impl StarkraftPlugin {
                     if !settings.allow_buffered =>
                 {
                     return Err(reject(index, "buffered sessions need allow_buffered = true"));
+                }
+                Step::Consume { session } if !registered.contains(&session) => {
+                    return Err(reject(
+                        index,
+                        format!(
+                            "Consume of session {session} without a Register of it in the same \
+                             transaction"
+                        ),
+                    ));
                 }
                 Step::Close { recipient } if recipient != *fee_payer => {
                     return Err(reject(
@@ -836,6 +856,34 @@ mod tests {
             )
             .await
             .expect("Register may pay the entry rent from the fee payer through System");
+    }
+
+    #[tokio::test]
+    async fn rejects_consume_unless_the_same_transaction_registers_the_session() {
+        let fixture = Fixture::new();
+        let session = Pubkey::new_unique();
+        let other_session = Pubkey::new_unique();
+        let entry = Pubkey::new_unique();
+        let expected = format!("instruction 0: Consume of session {session} without a Register");
+
+        assert_rejects(
+            fixture
+                .validate(&[
+                    consume(&session, &fixture.fee_payer),
+                    close(&session, &fixture.fee_payer),
+                ])
+                .await,
+            &expected,
+        );
+        assert_rejects(
+            fixture
+                .validate(&[
+                    consume(&session, &fixture.fee_payer),
+                    register(&entry, &other_session, &fixture.fee_payer),
+                ])
+                .await,
+            &expected,
+        );
     }
 
     #[tokio::test]
