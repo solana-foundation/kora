@@ -460,6 +460,9 @@ mod tests {
             .validate(&[fixture.deposit(RENT - 1), fixture.create()])
             .await
             .expect("a deposit of the rent shortfall of a partly funded registry is sponsored");
+        fixture.validate(&[fixture.deposit(0), fixture.create()]).await.expect(
+            "the zero deposit create_with_deposit sends for a fully funded registry is sponsored",
+        );
         fixture
             .validate(&[fixture.create()])
             .await
