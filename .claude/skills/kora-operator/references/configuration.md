@@ -358,6 +358,60 @@ accounts the fee payer funds, bounded per request by `max_allowed_lamports`.
 The guarantee needs `allow_transfer = false`. With transfers allowed, a top-level fee payer
 `Transfer` followed by `Allocate` and `Assign` creates an account the plugin does not see.
 
+### Sponsoring Starkraft key registration
+
+The `starkraft` plugin lets the fee payer pay for free post-quantum key registration in
+[Starkraft](https://github.com/blueshift-gg/starkraft) (a STARK verifier and a registry, devnet
+only). `examples/starkraft/` is a working setup.
+
+```toml
+[validation]
+allowed_programs = [
+    "11111111111111111111111111111111",
+    "ComputeBudget111111111111111111111111111111",
+    "CRo58HKbghnHac1v1wdTLkC5sEYgw6mzcTF1bGfbTkc5",  # Starkraft verifier
+    "89fZb7X3Aeh6Wrafw21iPsUCxvrfcTz5yK3Qu4gwSZe8",  # Starkraft registry
+]
+max_allowed_lamports = 55000000  # session rent plus margin
+max_priority_fee_lamports = 100000
+
+[validation.price]
+type = "free"
+
+[validation.fee_payer_policy.system]
+allow_create_account = true  # the session account
+allow_transfer = true        # Register pays the registry entry rent through a System CPI
+
+[kora.plugins]
+enabled = ["starkraft"]
+
+[kora.plugins.starkraft]
+max_session_slots = 9000   # latest a session may expire, in slots after the current one
+allow_buffered = false     # buffered sessions hold the whole proof and cost more rent
+# verifier_program and registry_program default to the devnet IDs above
+```
+
+With the plugin enabled, every top-level instruction must be a ComputeBudget instruction, a System
+`CreateAccount` owned by the verifier, a verifier instruction or a registry `Register`. A plain fee
+payer `Transfer` is rejected, so `allow_transfer = true` is safe only with the plugin on. The plugin
+also rejects a transaction when:
+
+- a verifier account is created without an `Initialize` in the same transaction, or funded by the
+  fee payer with more than its rent;
+- the session authority (the rent refund address) is not the fee payer;
+- the session expires more than `max_session_slots` after the current slot;
+- it uses a buffered session while `allow_buffered = false`;
+- a `Consume` has no `Register` of the same session in the same transaction;
+- a `Close` sends the rent to anyone but the fee payer;
+- a CPI is anything but a System call made by the registry.
+
+Payment instructions are rejected, so use `free` pricing, and add `[kora.usage_limit]` rules with
+auth that binds `user_id`. Without them one client can lock fee payer SOL in any number of sessions.
+Nothing in Kora closes expired sessions: run a sweeper that sends `Close` to recover their rent.
+`kora config validate` fails when the program IDs are invalid, equal or missing from
+`allowed_programs`, or when `[kora.plugins.starkraft]` is set without enabling the plugin, and warns
+about missing usage limits, policy flags, a missing priority fee cap and non-free pricing.
+
 ---
 
 ## Pricing
