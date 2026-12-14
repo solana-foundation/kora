@@ -440,6 +440,14 @@ impl TransactionPlugin for StarkraftPlugin {
                     .to_string(),
             );
         }
+        if config.validation.max_priority_fee_lamports.is_none() {
+            warnings.push(
+                "Starkraft plugin needs max_allowed_lamports above the session rent, and with \
+                 [validation] max_priority_fee_lamports unset a sponsored transaction may spend \
+                 up to that much on priority fees"
+                    .to_string(),
+            );
+        }
         if config.validation.is_payment_required() {
             warnings.push(
                 "Starkraft plugin admits only Starkraft, System CreateAccount and ComputeBudget \
@@ -1010,6 +1018,7 @@ mod tests {
             ])
             .with_price_model(PriceModel::Free)
             .with_max_allowed_lamports(DEVNET_SESSION_RENT)
+            .with_max_priority_fee_lamports(100_000)
             .with_usage_limit_enabled(true)
             .build();
         config.kora.usage_limit.rules =
@@ -1024,7 +1033,7 @@ mod tests {
         assert_eq!(StarkraftPlugin.validate_config(&sponsoring_config()), (vec![], vec![]));
 
         type Breakage = fn(&mut Config);
-        let cases: [(Breakage, bool, &str); 10] = [
+        let cases: [(Breakage, bool, &str); 11] = [
             (
                 |c| c.validation.allowed_programs = allowlist(REGISTRY_PROGRAM_ID),
                 true,
@@ -1064,6 +1073,11 @@ mod tests {
                 |c| c.validation.fee_payer_policy.system.allow_transfer = false,
                 false,
                 "allow_transfer=false",
+            ),
+            (
+                |c| c.validation.max_priority_fee_lamports = None,
+                false,
+                "max_priority_fee_lamports unset",
             ),
             (|c| c.validation.price = PriceConfig::default(), false, "non-free [validation.price]"),
         ];
