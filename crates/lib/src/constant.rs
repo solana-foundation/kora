@@ -58,10 +58,6 @@ pub const DEFAULT_USAGE_LIMIT_FALLBACK_IF_UNAVAILABLE: bool = false;
 
 pub const DEFAULT_MAX_REQUEST_BODY_SIZE: usize = 2 * 1024 * 1024; // 2 MB
 
-pub const DEFAULT_STARKRAFT_MAX_SESSION_SLOTS: u64 = 9_000;
-pub const DEFAULT_STARKRAFT_VERIFIER_PROGRAM: &str = "CRo58HKbghnHac1v1wdTLkC5sEYgw6mzcTF1bGfbTkc5";
-pub const DEFAULT_STARKRAFT_REGISTRY_PROGRAM: &str = "89fZb7X3Aeh6Wrafw21iPsUCxvrfcTz5yK3Qu4gwSZe8";
-
 pub mod instruction_indexes {
     pub mod system_create_account {
         pub const REQUIRED_NUMBER_OF_ACCOUNTS: usize = 2;

@@ -2,7 +2,6 @@ use super::ConfigValidator;
 use crate::{
     admin::token_util::find_missing_atas,
     config::Config,
-    plugin::TransactionPluginRunner,
     validator::{
         account_validator::{validate_account, AccountType},
         cross_cluster::check_cross_cluster_mints,
@@ -125,8 +124,6 @@ impl ConfigValidator {
 
         Self::check_token_mint_extensions(rpc_client, &config.validation.allowed_tokens, warnings)
             .await;
-
-        warnings.extend(TransactionPluginRunner::validate_config_onchain(config, rpc_client).await);
 
         if let Some(payment_address) = &config.kora.payment_address {
             if let Ok(payment_address) = Pubkey::from_str(payment_address) {

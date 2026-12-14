@@ -5,12 +5,13 @@ use std::{
 };
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use solana_client::nonblocking::rpc_client::RpcClient;
 use solana_sdk::{instruction::Instruction, pubkey::Pubkey};
 use solana_system_interface::{instruction::SystemInstruction, program::ID as SYSTEM_PROGRAM_ID};
 
 use crate::{
-    config::{Config, StarkraftConfig},
+    config::Config,
     error::KoraError,
     sanitize_error,
     transaction::{InstructionOrigin, VersionedTransactionResolved},
@@ -18,7 +19,29 @@ use crate::{
 
 use super::{PluginExecutionContext, TransactionPlugin};
 
-const STREAMING_SESSION_LEN: usize = 19_052;
+const DEFAULT_MAX_SESSION_SLOTS: u64 = 9_000;
+const DEFAULT_VERIFIER_PROGRAM: &str = "CRo58HKbghnHac1v1wdTLkC5sEYgw6mzcTF1bGfbTkc5";
+const DEFAULT_REGISTRY_PROGRAM: &str = "89fZb7X3Aeh6Wrafw21iPsUCxvrfcTz5yK3Qu4gwSZe8";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StarkraftConfig {
+    pub max_session_slots: u64,
+    pub allow_buffered: bool,
+    pub verifier_program: String,
+    pub registry_program: String,
+}
+
+impl Default for StarkraftConfig {
+    fn default() -> Self {
+        Self {
+            max_session_slots: DEFAULT_MAX_SESSION_SLOTS,
+            allow_buffered: false,
+            verifier_program: DEFAULT_VERIFIER_PROGRAM.to_string(),
+            registry_program: DEFAULT_REGISTRY_PROGRAM.to_string(),
+        }
+    }
+}
 
 const INITIALIZE: u8 = 0;
 const WRITE: u8 = 1;
@@ -391,33 +414,6 @@ impl TransactionPlugin for StarkraftPlugin {
 
         (errors, warnings)
     }
-
-    async fn validate_config_onchain(
-        &self,
-        config: &Config,
-        rpc_client: &RpcClient,
-    ) -> Vec<String> {
-        let max_allowed_lamports = config.validation.max_allowed_lamports;
-        match rpc_client.get_minimum_balance_for_rent_exemption(STREAMING_SESSION_LEN).await {
-            Ok(session_rent) if max_allowed_lamports < session_rent => {
-                let buffered_note = if config.kora.plugins.starkraft.allow_buffered {
-                    "; buffered sessions are larger and cost more"
-                } else {
-                    ""
-                };
-                vec![format!(
-                    "Starkraft plugin: [validation] max_allowed_lamports ({max_allowed_lamports}) is \
-                     below the cluster rent of a streaming session ({session_rent} lamports), so \
-                     session creation fails{buffered_note}"
-                )]
-            }
-            Ok(_) => vec![],
-            Err(e) => vec![format!(
-                "Starkraft plugin could not fetch the streaming session rent: {}",
-                sanitize_error!(e)
-            )],
-        }
-    }
 }
 
 #[cfg(test)]
@@ -425,7 +421,6 @@ mod tests {
     use super::{super::TransactionPluginRunner, *};
     use crate::{
         config::{PluginsConfig, ProgramsConfig, TransactionPluginType},
-        constant::{DEFAULT_STARKRAFT_REGISTRY_PROGRAM, DEFAULT_STARKRAFT_VERIFIER_PROGRAM},
         fee::price::{PriceConfig, PriceModel},
         tests::{common::RpcMockBuilder, config_mock::ConfigMockBuilder},
         transaction::TransactionUtil,
@@ -437,8 +432,9 @@ mod tests {
     use solana_sdk::instruction::AccountMeta;
     use solana_system_interface::instruction::{allocate, assign, create_account, transfer};
 
-    const VERIFIER_PROGRAM_ID: Pubkey = Pubkey::from_str_const(DEFAULT_STARKRAFT_VERIFIER_PROGRAM);
-    const REGISTRY_PROGRAM_ID: Pubkey = Pubkey::from_str_const(DEFAULT_STARKRAFT_REGISTRY_PROGRAM);
+    const STREAMING_SESSION_LEN: usize = 19_052;
+    const VERIFIER_PROGRAM_ID: Pubkey = Pubkey::from_str_const(DEFAULT_VERIFIER_PROGRAM);
+    const REGISTRY_PROGRAM_ID: Pubkey = Pubkey::from_str_const(DEFAULT_REGISTRY_PROGRAM);
     const CURRENT_SLOT: u64 = 1_000;
     const DEVNET_SESSION_RENT: u64 = 49_388_500;
 
@@ -989,41 +985,6 @@ mod tests {
                 "case {index}: expected only {expected:?}, got {errors:?} {warnings:?}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn validate_config_onchain_compares_max_allowed_lamports_with_cluster_rent() {
-        let mut config = sponsoring_config();
-        config.kora.plugins.enabled = vec![TransactionPluginType::Starkraft];
-        let onchain_warnings = |config: Config| async move {
-            let rpc_client = RpcMockBuilder::new()
-                .with_custom_mock(
-                    RpcRequest::GetMinimumBalanceForRentExemption,
-                    serde_json::json!(DEVNET_SESSION_RENT),
-                )
-                .build();
-            TransactionPluginRunner::validate_config_onchain(&config, &rpc_client).await
-        };
-
-        assert_eq!(onchain_warnings(config.clone()).await, Vec::<String>::new());
-
-        config.validation.max_allowed_lamports -= 1;
-        let warnings = onchain_warnings(config.clone()).await;
-        assert!(
-            warnings.len() == 1
-                && warnings[0].contains(&format!(
-                    "below the cluster rent of a streaming session ({DEVNET_SESSION_RENT} lamports)"
-                ))
-                && !warnings[0].contains("buffered"),
-            "{warnings:?}"
-        );
-
-        config.kora.plugins.starkraft.allow_buffered = true;
-        let warnings = onchain_warnings(config).await;
-        assert!(
-            warnings.len() == 1 && warnings[0].contains("buffered sessions are larger"),
-            "{warnings:?}"
-        );
     }
 
     #[test]
