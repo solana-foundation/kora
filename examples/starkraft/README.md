@@ -75,14 +75,14 @@ cargo run --release                    # register through Kora on devnet
 cargo run --release -- --prove-only    # prove, verify and build every transaction offline
 ```
 
-Environment variables: `KORA_URL` (default `http://127.0.0.1:8080`), `RPC_URL` (default `https://api.devnet.solana.com`) and `KORA_USER_ID` (default `demo-user`). `--ttl-slots` sets the session lifetime (default 4,500). The client writes both new key pairs to `keys/<old pubkey>/`. The ML-DSA-44 key comes from the pure-Rust [`fips204`](https://crates.io/crates/fips204) crate. Its 1,312-byte raw public key is the FIPS 204 encoding that the registry hashes.
+Environment variables: `KORA_URL` (default `http://127.0.0.1:8080`), `RPC_URL` (default `https://api.devnet.solana.com`) and `KORA_USER_ID` (default `demo-user`). `--ttl-slots` sets the session lifetime (default 4,500). Before registering, the client writes both new key pairs to `keys/<old pubkey>/`. The ML-DSA-44 key comes from the pure-Rust [`fips204`](https://crates.io/crates/fips204) crate. Its 1,312-byte raw public key is the FIPS 204 encoding that the registry hashes.
 
 The client depends on Starkraft by git, pinned to commit `447769e3bcf8faa72374bd6f17f6032a1df48454`, and targets the devnet verifier `CRo58HKbghnHac1v1wdTLkC5sEYgw6mzcTF1bGfbTkc5` and registry `89fZb7X3Aeh6Wrafw21iPsUCxvrfcTz5yK3Qu4gwSZe8`.
 
 Sample `--prove-only` output:
 
 ```text
-old key:     CukyujEdHbZ8pjg2eD2yAFMqa9ydxWWNVvVf7qvLGEpg (keys in keys/CukyujEdHbZ8pjg2eD2yAFMqa9ydxWWNVvVf7qvLGEpg)
+old key:     CukyujEdHbZ8pjg2eD2yAFMqa9ydxWWNVvVf7qvLGEpg
 pq key:      ml-dsa-44 c79979b84cb1103ae80d39d2756d6b3df8274c554f223330109c2092a4ceac9b
 context:     650262f0300d19fc5d4ab6db09a79f273db767d1af3e9327bbd76f8fc5c32556
 proof:       109480 bytes, config 33, proved in 3.4s
