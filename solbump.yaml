@@ -1,0 +1,7 @@
+packages:
+  - group: kit
+  - group: litesvm
+  - group: solana
+policy:
+  breaking: always-attempt
+  cooldownDays: 3
