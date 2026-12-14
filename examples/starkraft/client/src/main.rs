@@ -42,6 +42,7 @@ const ALG: PqAlg = PqAlg::MlDsa44;
 const FINISH_CU_LIMIT: u32 = 140_000;
 const LOADED_ACCOUNTS_DATA_LIMIT: u32 = 2 << 20;
 const MAX_ATTEMPTS: usize = 4;
+const KORA_UPSTREAM_RPC_ERROR: i64 = -32093;
 
 #[derive(Parser)]
 #[command(
@@ -287,8 +288,25 @@ struct Kora {
     user_id: String,
 }
 
+struct KoraFailure {
+    retryable: bool,
+    message: String,
+}
+
+impl KoraFailure {
+    fn local(message: impl ToString) -> Self {
+        Self { retryable: false, message: message.to_string() }
+    }
+}
+
+impl From<KoraFailure> for String {
+    fn from(failure: KoraFailure) -> Self {
+        failure.message
+    }
+}
+
 impl Kora {
-    fn call(&self, method: &str, params: Option<Value>) -> Result<Value, String> {
+    fn call(&self, method: &str, params: Option<Value>) -> Result<Value, KoraFailure> {
         let mut body = json!({ "jsonrpc": "2.0", "id": 1, "method": method });
         if let Some(p) = params {
             body["params"] = p;
@@ -299,15 +317,22 @@ impl Kora {
             .json(&body)
             .send()
             .and_then(|r| r.json())
-            .map_err(|e| format!("{method}: {e}"))?;
+            .map_err(|e| KoraFailure { retryable: true, message: format!("{method}: {e}") })?;
         if let Some(err) = resp.get("error") {
-            return Err(format!("{method}: {err}"));
+            let code = err.get("code").and_then(Value::as_i64);
+            return Err(KoraFailure {
+                retryable: code.is_none_or(|code| code == KORA_UPSTREAM_RPC_ERROR),
+                message: format!("{method}: {err}"),
+            });
         }
-        resp.get("result").cloned().ok_or_else(|| format!("{method}: no result"))
+        resp.get("result")
+            .cloned()
+            .ok_or_else(|| KoraFailure::local(format!("{method}: no result")))
     }
 
     fn field(&self, method: &str, key: &str) -> Result<String, String> {
-        self.call(method, None)?
+        self.call(method, None)
+            .map_err(String::from)?
             .get(key)
             .and_then(Value::as_str)
             .map(str::to_owned)
@@ -324,19 +349,25 @@ impl Kora {
         ixs: &[Instruction],
         payer: &Pubkey,
         session: Option<&Keypair>,
-    ) -> Result<Signature, String> {
-        let blockhash =
-            Hash::from_str(&self.field("getBlockhash", "blockhash")?).map_err(|e| e.to_string())?;
-        let tx = STANDARD.encode(encode(&build_tx(ixs, payer, session, blockhash)?)?);
+    ) -> Result<Signature, KoraFailure> {
+        let blockhash = self
+            .call("getBlockhash", None)?
+            .get("blockhash")
+            .and_then(Value::as_str)
+            .and_then(|hash| Hash::from_str(hash).ok())
+            .ok_or_else(|| KoraFailure::local("getBlockhash: no blockhash"))?;
+        let tx = build_tx(ixs, payer, session, blockhash)
+            .and_then(|tx| encode(&tx))
+            .map_err(KoraFailure::local)?;
         let result = self.call(
             "signAndSendTransaction",
-            Some(json!({ "transaction": tx, "user_id": self.user_id })),
+            Some(json!({ "transaction": STANDARD.encode(tx), "user_id": self.user_id })),
         )?;
-        let sig = result
+        result
             .get("signature")
             .and_then(Value::as_str)
-            .ok_or("signAndSendTransaction: no signature")?;
-        Signature::from_str(sig).map_err(|e| e.to_string())
+            .and_then(|sig| Signature::from_str(sig).ok())
+            .ok_or_else(|| KoraFailure::local("signAndSendTransaction: no signature"))
     }
 }
 
@@ -381,14 +412,13 @@ fn register(args: &Args, reg: &Registration) -> Result<(), String> {
     );
 
     let mut total_cu = 0;
-    let mut sent = |label: String, sig: Signature| -> Result<(), String> {
+    let mut sent = |label: String, sig: Signature| {
         let cu = compute_units(&rpc, &sig).unwrap_or_else(|e| {
             eprintln!("{label}: landed, compute units unavailable: {e}");
             0
         });
         total_cu += cu;
         println!("{label:<12} {sig} {cu:>8} CU");
-        Ok(())
     };
 
     let sig = kora
@@ -397,15 +427,15 @@ fn register(args: &Args, reg: &Registration) -> Result<(), String> {
             &payer,
             Some(&session),
         )
-        .map_err(|e| decode_error(&e, false))?;
-    sent("create".into(), sig)?;
+        .map_err(|e| decode_error(&e.message, false))?;
+    sent("create".into(), sig);
 
     let mut i = 1;
     let mut attempts = 0;
     while i < reg.chunks.len() {
         match kora
             .sign_and_send(&reg.chunk_ixs(&session.pubkey(), i), &payer, None)
-            .and_then(|sig| sent(format!("verify {i}"), sig))
+            .map(|sig| sent(format!("verify {i}"), sig))
         {
             Ok(()) => {
                 i += 1;
@@ -419,21 +449,21 @@ fn register(args: &Args, reg: &Registration) -> Result<(), String> {
                     continue;
                 }
                 attempts += 1;
-                if attempts >= MAX_ATTEMPTS {
-                    return Err(format!("verify {i}: {}", decode_error(&e, false)));
+                if !e.retryable || attempts >= MAX_ATTEMPTS {
+                    return Err(format!("verify {i}: {}", decode_error(&e.message, false)));
                 }
-                eprintln!("verify {i} failed, retrying: {e}");
+                eprintln!("verify {i} failed, retrying: {}", e.message);
                 sleep(Duration::from_secs(2));
             }
         }
     }
     if read_session(&rpc, &VERIFIER, &session.pubkey())?.header.status != STATUS_VERIFIED {
         let sig = kora.sign_and_send(&finalize_ixs(&VERIFIER, &session.pubkey()), &payer, None)?;
-        sent("finalize".into(), sig)?;
+        sent("finalize".into(), sig);
     }
 
     let sig = kora.sign_and_send(&reg.finish_ixs(&payer, &session.pubkey()), &payer, None)?;
-    sent("register".into(), sig)?;
+    sent("register".into(), sig);
 
     let balance_after = rpc.get_balance(&payer).map_err(|e| e.to_string())?;
     println!("total:       {total_cu} CU");
