@@ -1,0 +1,47 @@
+[kora]
+rate_limit = 20
+
+[kora.enabled_methods]
+liveness = false
+estimate_transaction_fee = false
+get_supported_tokens = false
+get_payer_signer = true
+sign_transaction = false
+sign_and_send_transaction = true
+get_blockhash = true
+get_config = true
+get_version = true
+
+[kora.usage_limit]
+enabled = true
+fallback_if_unavailable = false
+
+[[kora.usage_limit.rules]]
+type = "transaction"
+max = 1
+
+[kora.plugins]
+enabled = ["pq_key_registry"]
+
+[kora.plugins.pq_key_registry]
+program_id = "785QEW6bQVTwo68VEtnZFQkZgTSoUuoQ4uv5C7AxFh3g"
+
+[validation]
+max_allowed_lamports = 1700000
+max_priority_fee_lamports = 0
+max_signatures = 2
+price_source = "Mock"
+allowed_transaction_versions = ["legacy"]
+allowed_programs = [
+    "11111111111111111111111111111111",             # System
+    "785QEW6bQVTwo68VEtnZFQkZgTSoUuoQ4uv5C7AxFh3g", # PQ Key Registry (local build, replace with yours)
+]
+allowed_tokens = []
+allowed_spl_paid_tokens = []
+disallowed_accounts = []
+
+[validation.fee_payer_policy.system]
+allow_transfer = true
+
+[validation.price]
+type = "free"
