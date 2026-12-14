@@ -147,6 +147,16 @@ impl ConfigValidator {
             );
         }
 
+        if config.kora.plugins.pq_key_registry.is_some()
+            && !config.kora.plugins.enabled.contains(&TransactionPluginType::PqKeyRegistry)
+        {
+            errors.push(
+                "[kora.plugins.pq_key_registry] is set but pq_key_registry is not in \
+                 [kora.plugins] enabled, so registrations are not checked"
+                    .to_string(),
+            );
+        }
+
         let (plugin_errors, plugin_warnings) = TransactionPluginRunner::validate_config(config);
         errors.extend(plugin_errors);
         warnings.extend(plugin_warnings);

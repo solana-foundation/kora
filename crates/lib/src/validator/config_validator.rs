@@ -1099,6 +1099,24 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn test_validate_with_result_pq_key_registry_settings_without_plugin() {
+        let mut config = ConfigMockBuilder::new().build();
+        config.kora.cache.enabled = false;
+        config.kora.plugins.pq_key_registry = Some(Default::default());
+
+        let _ = update_config(config);
+
+        let rpc_client = RpcMockBuilder::new().build();
+        let errors = ConfigValidator::validate_with_result(&rpc_client, true).await.unwrap_err();
+
+        assert!(errors.iter().any(|e| e.contains(
+            "[kora.plugins.pq_key_registry] is set but pq_key_registry is not in [kora.plugins] \
+             enabled"
+        )));
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_validate_with_result_create_account_only_via_programs_checked_like_require_one_of(
     ) {
         let mut config = ConfigMockBuilder::new().build();
