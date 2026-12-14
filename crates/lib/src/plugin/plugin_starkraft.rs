@@ -472,6 +472,14 @@ mod tests {
             inner: &[(usize, Option<usize>, Instruction)],
         ) -> Result<(), KoraError> {
             let message = VersionedMessage::Legacy(Message::new(top_level, Some(&self.fee_payer)));
+            self.validate_message(message, inner).await
+        }
+
+        async fn validate_message(
+            &self,
+            message: VersionedMessage,
+            inner: &[(usize, Option<usize>, Instruction)],
+        ) -> Result<(), KoraError> {
             let mut transaction =
                 TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
             for (parent_index, caller_index, instruction) in inner {
@@ -985,6 +993,46 @@ mod tests {
                 "case {index}: expected only {expected:?}, got {errors:?} {warnings:?}"
             );
         }
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ClientFixture {
+        fee_payer: String,
+        create_transaction: String,
+        finish_transaction: String,
+    }
+
+    #[tokio::test]
+    async fn accepts_transactions_built_by_the_starkraft_client() {
+        let client: ClientFixture =
+            serde_json::from_str(include_str!("starkraft_fixture.json")).unwrap();
+        let message =
+            |encoded: &str| TransactionUtil::decode_b64_transaction(encoded).unwrap().message;
+        let entry_rent_transfer = |parent: usize, fee_payer: &Pubkey| {
+            vec![(parent, Some(parent), transfer(fee_payer, &Pubkey::new_unique(), 638_600))]
+        };
+
+        let mut sponsor = Fixture::new();
+        sponsor.fee_payer = Pubkey::from_str(&client.fee_payer).unwrap();
+        sponsor.validate_message(message(&client.create_transaction), &[]).await.unwrap();
+        sponsor
+            .validate_message(
+                message(&client.finish_transaction),
+                &entry_rent_transfer(0, &sponsor.fee_payer),
+            )
+            .await
+            .unwrap();
+
+        let mut other = Fixture::new();
+        other.fee_payer = Pubkey::new_unique();
+        assert_rejects(
+            other.validate_message(message(&client.create_transaction), &[]).await,
+            &format!("session authority {} is not the fee payer", client.fee_payer),
+        );
+        assert_rejects(
+            other.validate_message(message(&client.finish_transaction), &[]).await,
+            &format!("Close recipient {} is not the fee payer", client.fee_payer),
+        );
     }
 
     #[test]
