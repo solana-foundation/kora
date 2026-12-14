@@ -1,0 +1,787 @@
+use std::{collections::HashSet, fmt::Display};
+
+use async_trait::async_trait;
+use solana_client::nonblocking::rpc_client::RpcClient;
+use solana_sdk::{instruction::Instruction, pubkey, pubkey::Pubkey, rent::Rent};
+use solana_system_interface::{instruction::SystemInstruction, program::ID as SYSTEM_PROGRAM_ID};
+
+use crate::{
+    config::{Config, StarkraftConfig},
+    error::KoraError,
+    sanitize_error,
+    transaction::{InstructionOrigin, VersionedTransactionResolved},
+};
+
+use super::{PluginExecutionContext, TransactionPlugin};
+
+const VERIFIER_PROGRAM_ID: Pubkey = pubkey!("CRo58HKbghnHac1v1wdTLkC5sEYgw6mzcTF1bGfbTkc5");
+const REGISTRY_PROGRAM_ID: Pubkey = pubkey!("89fZb7X3Aeh6Wrafw21iPsUCxvrfcTz5yK3Qu4gwSZe8");
+
+const STREAMING_SESSION_LEN: usize = 19_052;
+
+const INITIALIZE: u8 = 0;
+const WRITE: u8 = 1;
+const VERIFY: u8 = 2;
+const FINALIZE: u8 = 3;
+const CONSUME: u8 = 4;
+const CLOSE: u8 = 5;
+const VERIFY_BUFFERED: u8 = 6;
+const INITIALIZE_BUFFERED: u8 = 7;
+const REGISTER: u8 = 0;
+
+const INITIALIZE_DATA_LEN: usize = 1 + 2 + 8 + 64 + 32 + 32;
+const INITIALIZE_BUFFERED_PREFIX_LEN: usize = 1 + 2 + 8 + 64 + 32 + 4 + 4;
+const CHUNK_HASH_LEN: usize = 32;
+const EXPIRATION_SLOT: std::ops::Range<usize> = 3..11;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    CreateSession { session: Pubkey },
+    Initialize { session: Pubkey, authority: Pubkey, expiration_slot: u64, buffered: bool },
+    Close { recipient: Pubkey },
+    BufferedOnly,
+    Unconstrained,
+}
+
+impl Step {
+    fn parse(instruction: &Instruction) -> Option<Self> {
+        let account = |index: usize| instruction.accounts.get(index).map(|meta| meta.pubkey);
+        let data = instruction.data.as_slice();
+        match instruction.program_id {
+            solana_compute_budget_interface::ID => Some(Self::Unconstrained),
+            SYSTEM_PROGRAM_ID => match bincode::deserialize(data).ok()? {
+                SystemInstruction::CreateAccount { owner: VERIFIER_PROGRAM_ID, .. } => {
+                    Some(Self::CreateSession { session: account(1)? })
+                }
+                _ => None,
+            },
+            VERIFIER_PROGRAM_ID => match *data.first()? {
+                INITIALIZE if data.len() == INITIALIZE_DATA_LEN => {
+                    Self::initialize(instruction, false)
+                }
+                INITIALIZE_BUFFERED
+                    if data.len() >= INITIALIZE_BUFFERED_PREFIX_LEN
+                        && (data.len() - INITIALIZE_BUFFERED_PREFIX_LEN)
+                            .is_multiple_of(CHUNK_HASH_LEN) =>
+                {
+                    Self::initialize(instruction, true)
+                }
+                CLOSE => Some(Self::Close { recipient: account(1)? }),
+                WRITE | VERIFY_BUFFERED => Some(Self::BufferedOnly),
+                VERIFY | FINALIZE | CONSUME => Some(Self::Unconstrained),
+                _ => None,
+            },
+            REGISTRY_PROGRAM_ID => (data.first() == Some(&REGISTER)).then_some(Self::Unconstrained),
+            _ => None,
+        }
+    }
+
+    fn initialize(instruction: &Instruction, buffered: bool) -> Option<Self> {
+        let [session, authority, ..] = instruction.accounts.as_slice() else {
+            return None;
+        };
+        Some(Self::Initialize {
+            session: session.pubkey,
+            authority: authority.pubkey,
+            expiration_slot: u64::from_le_bytes(
+                instruction.data.get(EXPIRATION_SLOT)?.try_into().ok()?,
+            ),
+            buffered,
+        })
+    }
+}
+
+fn reject(index: usize, reason: impl Display) -> KoraError {
+    KoraError::InvalidTransaction(format!("Plugin starkraft rejects instruction {index}: {reason}"))
+}
+
+pub(super) struct StarkraftPlugin;
+
+impl StarkraftPlugin {
+    fn parse_steps(transaction: &VersionedTransactionResolved) -> Result<Vec<Step>, KoraError> {
+        transaction
+            .instructions_with_origins()
+            .filter(|(_, origin)| **origin == InstructionOrigin::TopLevel)
+            .enumerate()
+            .map(|(index, (instruction, _))| {
+                Step::parse(instruction).ok_or_else(|| {
+                    reject(
+                        index,
+                        format!(
+                            "this {} instruction is not part of the Starkraft session flow",
+                            instruction.program_id
+                        ),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    fn judge_steps(
+        steps: &[Step],
+        fee_payer: &Pubkey,
+        settings: &StarkraftConfig,
+        max_expiration_slot: Option<u64>,
+    ) -> Result<(), KoraError> {
+        let initialized: HashSet<Pubkey> = steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Initialize { session, .. } => Some(*session),
+                _ => None,
+            })
+            .collect();
+
+        for (index, step) in steps.iter().enumerate() {
+            match *step {
+                Step::CreateSession { session } if !initialized.contains(&session) => {
+                    return Err(reject(
+                        index,
+                        format!(
+                            "verifier account {session} is created without an Initialize in \
+                             the same transaction"
+                        ),
+                    ));
+                }
+                Step::Initialize { authority, .. } if authority != *fee_payer => {
+                    return Err(reject(
+                        index,
+                        format!(
+                            "session authority {authority} is not the fee payer, so the session \
+                             rent would refund to it"
+                        ),
+                    ));
+                }
+                Step::Initialize { expiration_slot, .. }
+                    if max_expiration_slot.is_none_or(|max| expiration_slot > max) =>
+                {
+                    return Err(reject(
+                        index,
+                        format!(
+                            "session expires at slot {expiration_slot}, more than \
+                             max_session_slots ({}) after the current slot",
+                            settings.max_session_slots
+                        ),
+                    ));
+                }
+                Step::Initialize { buffered: true, .. } | Step::BufferedOnly
+                    if !settings.allow_buffered =>
+                {
+                    return Err(reject(index, "buffered sessions need allow_buffered = true"));
+                }
+                Step::Close { recipient } if recipient != *fee_payer => {
+                    return Err(reject(
+                        index,
+                        format!("Close recipient {recipient} is not the fee payer"),
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        Ok(())
+    }
+
+    fn judge_inner_instructions(
+        transaction: &VersionedTransactionResolved,
+    ) -> Result<(), KoraError> {
+        let all_instructions = transaction.all_instructions();
+        for (index, (instruction, origin)) in transaction.instructions_with_origins().enumerate() {
+            let InstructionOrigin::Inner { caller_index, .. } = origin else {
+                continue;
+            };
+            let caller = caller_index.map(|caller| all_instructions[caller].program_id);
+            if instruction.program_id != SYSTEM_PROGRAM_ID || caller != Some(REGISTRY_PROGRAM_ID) {
+                let caller = caller.map_or("an unknown caller".to_string(), |c| c.to_string());
+                return Err(reject(
+                    index,
+                    format!(
+                        "CPI into {} from {caller}; only System CPIs from the registry are allowed",
+                        instruction.program_id
+                    ),
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn current_slot(rpc_client: &RpcClient) -> Result<u64, KoraError> {
+        rpc_client.get_slot().await.map_err(|e| {
+            KoraError::RpcError(format!(
+                "Plugin starkraft failed to get the current slot: {}",
+                sanitize_error!(e)
+            ))
+        })
+    }
+}
+
+#[async_trait]
+impl TransactionPlugin for StarkraftPlugin {
+    async fn validate(
+        &self,
+        transaction: &VersionedTransactionResolved,
+        config: &Config,
+        rpc_client: &RpcClient,
+        fee_payer: &Pubkey,
+        _context: PluginExecutionContext,
+    ) -> Result<(), KoraError> {
+        let settings = &config.kora.plugins.starkraft;
+        let steps = Self::parse_steps(transaction)?;
+        Self::judge_inner_instructions(transaction)?;
+
+        let max_expiration_slot = if steps
+            .iter()
+            .any(|step| matches!(step, Step::Initialize { .. }))
+        {
+            Some(Self::current_slot(rpc_client).await?.saturating_add(settings.max_session_slots))
+        } else {
+            None
+        };
+        Self::judge_steps(&steps, fee_payer, settings, max_expiration_slot)
+    }
+
+    fn validate_config(&self, config: &Config) -> (Vec<String>, Vec<String>) {
+        let errors = [("verifier", VERIFIER_PROGRAM_ID), ("registry", REGISTRY_PROGRAM_ID)]
+            .into_iter()
+            .filter(|(_, program)| !config.validation.allowed_programs.contains(&program.to_string()))
+            .map(|(name, program)| {
+                format!("Starkraft plugin requires the Starkraft {name} ({program}) in allowed_programs")
+            })
+            .collect();
+
+        let mut warnings = Vec::new();
+        let usage_limit = &config.kora.usage_limit;
+        if !usage_limit.enabled || usage_limit.rules.is_empty() {
+            warnings.push(
+                "Starkraft plugin without [kora.usage_limit] rules lets one client lock fee payer \
+                 SOL in any number of sessions and registry entries"
+                    .to_string(),
+            );
+        }
+
+        let session_rent = Rent::default().minimum_balance(STREAMING_SESSION_LEN);
+        if config.validation.max_allowed_lamports < session_rent {
+            let buffered_note = if config.kora.plugins.starkraft.allow_buffered {
+                "; buffered sessions are larger and cost more"
+            } else {
+                ""
+            };
+            warnings.push(format!(
+                "Starkraft plugin: [validation] max_allowed_lamports ({}) is below the rent of a \
+                 streaming session ({session_rent} lamports), so session creation fails{buffered_note}",
+                config.validation.max_allowed_lamports
+            ));
+        }
+
+        let system = &config.validation.fee_payer_policy.system;
+        if !system.allow_create_account {
+            warnings.push(
+                "Starkraft plugin: [validation.fee_payer_policy.system] allow_create_account=false, \
+                 so the fee payer cannot fund a session account"
+                    .to_string(),
+            );
+        }
+        if !system.allow_transfer {
+            warnings.push(
+                "Starkraft plugin: [validation.fee_payer_policy.system] allow_transfer=false, so \
+                 Register cannot pay the registry entry rent from the fee payer"
+                    .to_string(),
+            );
+        }
+        if config.validation.is_payment_required() {
+            warnings.push(
+                "Starkraft plugin admits only Starkraft, System CreateAccount and ComputeBudget \
+                 instructions, so the payment a non-free [validation.price] model requires is rejected"
+                    .to_string(),
+            );
+        }
+
+        (errors, warnings)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::TransactionPluginRunner, *};
+    use crate::{
+        config::{PluginsConfig, ProgramsConfig, TransactionPluginType},
+        fee::price::{PriceConfig, PriceModel},
+        tests::{common::RpcMockBuilder, config_mock::ConfigMockBuilder},
+        transaction::TransactionUtil,
+        usage_limit::UsageLimitRuleConfig,
+    };
+    use solana_client::rpc_request::RpcRequest;
+    use solana_compute_budget_interface::ComputeBudgetInstruction;
+    use solana_message::{Message, VersionedMessage};
+    use solana_sdk::instruction::AccountMeta;
+    use solana_system_interface::instruction::{allocate, assign, create_account, transfer};
+
+    const CURRENT_SLOT: u64 = 1_000;
+    const STREAMING_SESSION_RENT: u64 = 133_492_800;
+
+    struct Fixture {
+        config: Config,
+        fee_payer: Pubkey,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let mut config = ConfigMockBuilder::new()
+                .with_allowed_programs(vec![
+                    SYSTEM_PROGRAM_ID.to_string(),
+                    solana_compute_budget_interface::ID.to_string(),
+                    VERIFIER_PROGRAM_ID.to_string(),
+                    REGISTRY_PROGRAM_ID.to_string(),
+                ])
+                .build();
+            config.kora.plugins.enabled = vec![TransactionPluginType::Starkraft];
+            Self { config, fee_payer: Pubkey::new_unique() }
+        }
+
+        fn with_buffered(mut self) -> Self {
+            self.config.kora.plugins.starkraft.allow_buffered = true;
+            self
+        }
+
+        async fn validate(&self, top_level: &[Instruction]) -> Result<(), KoraError> {
+            self.validate_with_inner(top_level, &[]).await
+        }
+
+        async fn validate_with_inner(
+            &self,
+            top_level: &[Instruction],
+            inner: &[(usize, Option<usize>, Instruction)],
+        ) -> Result<(), KoraError> {
+            let message = VersionedMessage::Legacy(Message::new(top_level, Some(&self.fee_payer)));
+            let mut transaction =
+                TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+            for (parent_index, caller_index, instruction) in inner {
+                transaction
+                    .push_inner_instruction(*parent_index, *caller_index, instruction.clone())
+                    .unwrap();
+            }
+            let rpc_client = RpcMockBuilder::new()
+                .with_custom_mock(RpcRequest::GetSlot, serde_json::json!(CURRENT_SLOT))
+                .build();
+            TransactionPluginRunner::from_config(&self.config)
+                .run(
+                    &transaction,
+                    &self.config,
+                    &rpc_client,
+                    &self.fee_payer,
+                    PluginExecutionContext::SignAndSendTransaction,
+                )
+                .await
+        }
+
+        fn create_session(&self, session: &Pubkey) -> Instruction {
+            create_session_funded_by(&self.fee_payer, session, &VERIFIER_PROGRAM_ID)
+        }
+
+        fn streaming_session(&self, session: &Pubkey, expiration_slot: u64) -> Vec<Instruction> {
+            vec![
+                ComputeBudgetInstruction::set_compute_unit_limit(600_000),
+                self.create_session(session),
+                initialize(session, &self.fee_payer, expiration_slot),
+                verifier(VERIFY, vec![AccountMeta::new(*session, false)], vec![0; 39 + 64]),
+            ]
+        }
+    }
+
+    fn create_session_funded_by(payer: &Pubkey, session: &Pubkey, owner: &Pubkey) -> Instruction {
+        create_account(payer, session, STREAMING_SESSION_RENT, STREAMING_SESSION_LEN as u64, owner)
+    }
+
+    fn verifier(tag: u8, accounts: Vec<AccountMeta>, rest: Vec<u8>) -> Instruction {
+        let mut data = vec![tag];
+        data.extend(rest);
+        Instruction { program_id: VERIFIER_PROGRAM_ID, accounts, data }
+    }
+
+    fn initialize_args(expiration_slot: u64) -> Vec<u8> {
+        let mut data = 33u16.to_le_bytes().to_vec();
+        data.extend(expiration_slot.to_le_bytes());
+        data.extend([7; 64]);
+        data.extend([8; 32]);
+        data
+    }
+
+    fn session_accounts(session: &Pubkey, authority: &Pubkey) -> Vec<AccountMeta> {
+        vec![AccountMeta::new(*session, true), AccountMeta::new_readonly(*authority, false)]
+    }
+
+    fn initialize(session: &Pubkey, authority: &Pubkey, expiration_slot: u64) -> Instruction {
+        let mut rest = initialize_args(expiration_slot);
+        rest.extend([9; 32]);
+        verifier(INITIALIZE, session_accounts(session, authority), rest)
+    }
+
+    fn initialize_buffered(
+        session: &Pubkey,
+        authority: &Pubkey,
+        expiration_slot: u64,
+    ) -> Instruction {
+        let mut rest = initialize_args(expiration_slot);
+        rest.extend(512u32.to_le_bytes());
+        rest.extend(1_024u32.to_le_bytes());
+        rest.extend([1; 2 * 32]);
+        verifier(INITIALIZE_BUFFERED, session_accounts(session, authority), rest)
+    }
+
+    fn close(session: &Pubkey, recipient: &Pubkey) -> Instruction {
+        verifier(
+            CLOSE,
+            vec![AccountMeta::new(*session, false), AccountMeta::new(*recipient, false)],
+            vec![],
+        )
+    }
+
+    fn consume(session: &Pubkey, authority: &Pubkey) -> Instruction {
+        verifier(
+            CONSUME,
+            vec![AccountMeta::new(*session, false), AccountMeta::new_readonly(*authority, true)],
+            vec![8; 32],
+        )
+    }
+
+    fn register(entry: &Pubkey, session: &Pubkey, payer: &Pubkey) -> Instruction {
+        let mut data = vec![REGISTER];
+        data.extend(1u16.to_le_bytes());
+        data.extend([5; 32]);
+        Instruction {
+            program_id: REGISTRY_PROGRAM_ID,
+            accounts: vec![
+                AccountMeta::new(*entry, false),
+                AccountMeta::new_readonly(*session, false),
+                AccountMeta::new(*payer, true),
+                AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+            ],
+            data,
+        }
+    }
+
+    fn assert_rejects(result: Result<(), KoraError>, expected: &str) {
+        let message = result.expect_err("plugin starkraft should reject").to_string();
+        assert!(
+            message.contains("Plugin starkraft rejects instruction") && message.contains(expected),
+            "unexpected error: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn accepts_streaming_session_creation() {
+        let fixture = Fixture::new();
+        let session = Pubkey::new_unique();
+
+        fixture
+            .validate(&fixture.streaming_session(&session, CURRENT_SLOT + 100))
+            .await
+            .expect("a streaming session refunding to the fee payer is sponsored");
+    }
+
+    #[tokio::test]
+    async fn rejects_session_authority_other_than_fee_payer() {
+        let fixture = Fixture::new();
+        let session = Pubkey::new_unique();
+        let attacker = Pubkey::new_unique();
+        let mut transaction = fixture.streaming_session(&session, CURRENT_SLOT + 1);
+        transaction[2] = initialize(&session, &attacker, CURRENT_SLOT + 1);
+
+        assert_rejects(
+            fixture.validate(&transaction).await,
+            &format!("instruction 2: session authority {attacker} is not the fee payer"),
+        );
+    }
+
+    #[tokio::test]
+    async fn caps_session_expiration_at_max_session_slots() {
+        let fixture = Fixture::new();
+        let session = Pubkey::new_unique();
+        let cap = CURRENT_SLOT + fixture.config.kora.plugins.starkraft.max_session_slots;
+
+        fixture
+            .validate(&fixture.streaming_session(&session, cap))
+            .await
+            .expect("expiring exactly max_session_slots ahead is allowed");
+        assert_rejects(
+            fixture.validate(&fixture.streaming_session(&session, cap + 1)).await,
+            &format!("instruction 2: session expires at slot {}", cap + 1),
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_verifier_account_created_without_initialize() {
+        let fixture = Fixture::new();
+        let created = Pubkey::new_unique();
+        let initialized = Pubkey::new_unique();
+
+        assert_rejects(
+            fixture.validate(&[fixture.create_session(&created)]).await,
+            &format!("instruction 0: verifier account {created} is created without an Initialize"),
+        );
+        assert_rejects(
+            fixture
+                .validate(&[
+                    fixture.create_session(&created),
+                    initialize(&initialized, &fixture.fee_payer, CURRENT_SLOT + 1),
+                ])
+                .await,
+            &format!("instruction 0: verifier account {created} is created without an Initialize"),
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_create_account_owned_by_another_program() {
+        let fixture = Fixture::new();
+        let session = Pubkey::new_unique();
+
+        for owner in [SYSTEM_PROGRAM_ID, REGISTRY_PROGRAM_ID, Pubkey::new_unique()] {
+            assert_rejects(
+                fixture
+                    .validate(&[
+                        create_session_funded_by(&fixture.fee_payer, &session, &owner),
+                        initialize(&session, &fixture.fee_payer, CURRENT_SLOT + 1),
+                    ])
+                    .await,
+                &format!("instruction 0: this {SYSTEM_PROGRAM_ID} instruction is not part"),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_top_level_fee_payer_transfer() {
+        let fixture = Fixture::new();
+        let session = Pubkey::new_unique();
+        let mut transaction = fixture.streaming_session(&session, CURRENT_SLOT + 1);
+        transaction.push(transfer(&fixture.fee_payer, &Pubkey::new_unique(), 1));
+
+        assert_rejects(
+            fixture.validate(&transaction).await,
+            &format!("instruction 4: this {SYSTEM_PROGRAM_ID} instruction is not part"),
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_unknown_or_malformed_verifier_instructions() {
+        let fixture = Fixture::new();
+        let session = Pubkey::new_unique();
+        let mut short_initialize = initialize(&session, &fixture.fee_payer, CURRENT_SLOT + 1);
+        short_initialize.data.pop();
+        let mut missing_authority = initialize(&session, &fixture.fee_payer, CURRENT_SLOT + 1);
+        missing_authority.accounts.pop();
+        let session_only = vec![AccountMeta::new(session, false)];
+
+        for instruction in [
+            verifier(8, session_only.clone(), vec![]),
+            Instruction { program_id: VERIFIER_PROGRAM_ID, accounts: session_only, data: vec![] },
+            short_initialize,
+            missing_authority,
+            verifier(CLOSE, vec![AccountMeta::new(session, false)], vec![]),
+        ] {
+            assert_rejects(
+                fixture.validate(&[instruction]).await,
+                &format!("instruction 0: this {VERIFIER_PROGRAM_ID} instruction is not part"),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_foreign_program_and_unknown_registry_tag() {
+        let fixture = Fixture::new();
+        let foreign = Pubkey::new_unique();
+        let session = Pubkey::new_unique();
+        let mut unknown_register = register(&Pubkey::new_unique(), &session, &fixture.fee_payer);
+        unknown_register.data[0] = 1;
+
+        assert_rejects(
+            fixture
+                .validate(&[Instruction { program_id: foreign, accounts: vec![], data: vec![0] }])
+                .await,
+            &format!("instruction 0: this {foreign} instruction is not part"),
+        );
+        assert_rejects(
+            fixture.validate(&[unknown_register]).await,
+            &format!("instruction 0: this {REGISTRY_PROGRAM_ID} instruction is not part"),
+        );
+    }
+
+    #[tokio::test]
+    async fn buffered_sessions_need_allow_buffered() {
+        let session = Pubkey::new_unique();
+        let transactions = |fee_payer: &Pubkey| {
+            [
+                vec![
+                    create_session_funded_by(fee_payer, &session, &VERIFIER_PROGRAM_ID),
+                    initialize_buffered(&session, fee_payer, CURRENT_SLOT + 1),
+                ],
+                vec![verifier(WRITE, vec![AccountMeta::new(session, false)], vec![0; 7 + 512])],
+                vec![verifier(VERIFY_BUFFERED, vec![AccountMeta::new(session, false)], vec![])],
+            ]
+        };
+
+        let fixture = Fixture::new();
+        for (transaction, index) in transactions(&fixture.fee_payer).iter().zip([1, 0, 0]) {
+            assert_rejects(
+                fixture.validate(transaction).await,
+                &format!("instruction {index}: buffered sessions need allow_buffered = true"),
+            );
+        }
+
+        let fixture = Fixture::new().with_buffered();
+        for transaction in transactions(&fixture.fee_payer) {
+            fixture.validate(&transaction).await.expect("allow_buffered admits buffered sessions");
+        }
+    }
+
+    #[tokio::test]
+    async fn close_refunds_only_to_fee_payer() {
+        let fixture = Fixture::new();
+        let session = Pubkey::new_unique();
+        let attacker = Pubkey::new_unique();
+
+        fixture
+            .validate(&[close(&session, &fixture.fee_payer)])
+            .await
+            .expect("closing a session to the fee payer is allowed");
+        assert_rejects(
+            fixture.validate(&[close(&session, &attacker)]).await,
+            &format!("instruction 0: Close recipient {attacker} is not the fee payer"),
+        );
+    }
+
+    #[tokio::test]
+    async fn accepts_consume_register_and_close_with_registry_system_cpis() {
+        let fixture = Fixture::new();
+        let session = Pubkey::new_unique();
+        let entry = Pubkey::new_unique();
+
+        fixture
+            .validate_with_inner(
+                &[
+                    ComputeBudgetInstruction::set_compute_unit_limit(100_000),
+                    consume(&session, &fixture.fee_payer),
+                    register(&entry, &session, &fixture.fee_payer),
+                    close(&session, &fixture.fee_payer),
+                ],
+                &[
+                    (2, Some(2), transfer(&fixture.fee_payer, &entry, 1_726_080)),
+                    (2, Some(2), allocate(&entry, 120)),
+                    (2, Some(2), assign(&entry, &REGISTRY_PROGRAM_ID)),
+                ],
+            )
+            .await
+            .expect("Register may pay the entry rent from the fee payer through System");
+    }
+
+    #[tokio::test]
+    async fn rejects_inner_instructions_outside_registry_system_cpis() {
+        let fixture = Fixture::new();
+        let session = Pubkey::new_unique();
+        let entry = Pubkey::new_unique();
+        let top_level =
+            [consume(&session, &fixture.fee_payer), register(&entry, &session, &fixture.fee_payer)];
+        let drain = transfer(&fixture.fee_payer, &Pubkey::new_unique(), 1);
+
+        assert_rejects(
+            fixture.validate_with_inner(&top_level, &[(0, Some(0), drain.clone())]).await,
+            &format!("instruction 2: CPI into {SYSTEM_PROGRAM_ID} from {VERIFIER_PROGRAM_ID}"),
+        );
+        assert_rejects(
+            fixture.validate_with_inner(&top_level, &[(1, None, drain)]).await,
+            &format!("instruction 2: CPI into {SYSTEM_PROGRAM_ID} from an unknown caller"),
+        );
+        assert_rejects(
+            fixture
+                .validate_with_inner(&top_level, &[(1, Some(1), consume(&session, &entry))])
+                .await,
+            &format!("instruction 2: CPI into {VERIFIER_PROGRAM_ID} from {REGISTRY_PROGRAM_ID}"),
+        );
+    }
+
+    fn allowlist(program: Pubkey) -> ProgramsConfig {
+        ProgramsConfig::Allowlist(vec![program.to_string()])
+    }
+
+    fn sponsoring_config() -> Config {
+        let mut config = ConfigMockBuilder::new()
+            .with_allowed_programs(vec![
+                VERIFIER_PROGRAM_ID.to_string(),
+                REGISTRY_PROGRAM_ID.to_string(),
+            ])
+            .with_price_model(PriceModel::Free)
+            .with_max_allowed_lamports(STREAMING_SESSION_RENT)
+            .with_usage_limit_enabled(true)
+            .build();
+        config.kora.usage_limit.rules =
+            vec![UsageLimitRuleConfig::Transaction { max: 10, window_seconds: None }];
+        config.validation.fee_payer_policy.system.allow_create_account = true;
+        config.validation.fee_payer_policy.system.allow_transfer = true;
+        config
+    }
+
+    #[test]
+    fn validate_config_reports_errors_and_warnings() {
+        assert_eq!(STREAMING_SESSION_RENT, Rent::default().minimum_balance(STREAMING_SESSION_LEN));
+        assert_eq!(StarkraftPlugin.validate_config(&sponsoring_config()), (vec![], vec![]));
+
+        type Breakage = fn(&mut Config);
+        let cases: [(Breakage, bool, &str); 9] = [
+            (
+                |c| c.validation.allowed_programs = allowlist(REGISTRY_PROGRAM_ID),
+                true,
+                "Starkraft verifier",
+            ),
+            (
+                |c| c.validation.allowed_programs = allowlist(VERIFIER_PROGRAM_ID),
+                true,
+                "Starkraft registry",
+            ),
+            (|c| c.kora.usage_limit.enabled = false, false, "[kora.usage_limit]"),
+            (|c| c.kora.usage_limit.rules.clear(), false, "[kora.usage_limit]"),
+            (|c| c.validation.max_allowed_lamports -= 1, false, "below the rent"),
+            (
+                |c| {
+                    c.validation.max_allowed_lamports -= 1;
+                    c.kora.plugins.starkraft.allow_buffered = true;
+                },
+                false,
+                "buffered sessions are larger",
+            ),
+            (
+                |c| c.validation.fee_payer_policy.system.allow_create_account = false,
+                false,
+                "allow_create_account=false",
+            ),
+            (
+                |c| c.validation.fee_payer_policy.system.allow_transfer = false,
+                false,
+                "allow_transfer=false",
+            ),
+            (|c| c.validation.price = PriceConfig::default(), false, "non-free [validation.price]"),
+        ];
+        for (index, (breakage, is_error, expected)) in cases.into_iter().enumerate() {
+            let mut config = sponsoring_config();
+            breakage(&mut config);
+
+            let (errors, warnings) = StarkraftPlugin.validate_config(&config);
+
+            let (hit, other) = if is_error { (&errors, &warnings) } else { (&warnings, &errors) };
+            assert!(
+                hit.len() == 1 && hit[0].contains(expected) && other.is_empty(),
+                "case {index}: expected only {expected:?}, got {errors:?} {warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_parses_with_defaults_and_rejects_unknown_fields() {
+        let plugins: PluginsConfig =
+            toml::from_str("enabled = [\"starkraft\"]\n[starkraft]\nallow_buffered = true\n")
+                .unwrap();
+        assert_eq!(plugins.enabled, vec![TransactionPluginType::Starkraft]);
+        assert_eq!(plugins.starkraft.max_session_slots, 9_000);
+        assert!(plugins.starkraft.allow_buffered);
+
+        assert!(toml::from_str::<PluginsConfig>("[starkraft]\nmax_slots = 1\n").is_err());
+    }
+}

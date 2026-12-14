@@ -14,7 +14,7 @@ use crate::{
         DEFAULT_FEE_PAYER_BALANCE_METRICS_EXPIRY_SECONDS, DEFAULT_MAX_REQUEST_BODY_SIZE,
         DEFAULT_MAX_TIMESTAMP_AGE, DEFAULT_METRICS_ENDPOINT, DEFAULT_METRICS_PORT,
         DEFAULT_METRICS_SCRAPE_INTERVAL, DEFAULT_PROTECTED_METHODS,
-        DEFAULT_RECAPTCHA_SCORE_THRESHOLD,
+        DEFAULT_RECAPTCHA_SCORE_THRESHOLD, DEFAULT_STARKRAFT_MAX_SESSION_SLOTS,
     },
     error::KoraError,
     fee::price::{PriceConfig, PriceModel},
@@ -779,6 +779,7 @@ pub enum TransactionPluginType {
     GasSwap,
     DeployAuthority,
     CreateAccountOnlyVia,
+    Starkraft,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -788,6 +789,7 @@ pub struct PluginsConfig {
     pub enabled: Vec<TransactionPluginType>,
     /// Settings for the `create_account_only_via` plugin
     pub create_account_only_via: CreateAccountOnlyViaConfig,
+    pub starkraft: StarkraftConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -795,6 +797,19 @@ pub struct PluginsConfig {
 pub struct CreateAccountOnlyViaConfig {
     /// Programs whose CPIs are the only place the fee payer may fund account creation
     pub programs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StarkraftConfig {
+    pub max_session_slots: u64,
+    pub allow_buffered: bool,
+}
+
+impl Default for StarkraftConfig {
+    fn default() -> Self {
+        Self { max_session_slots: DEFAULT_STARKRAFT_MAX_SESSION_SLOTS, allow_buffered: false }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
