@@ -15,6 +15,7 @@ use crate::{
         DEFAULT_MAX_TIMESTAMP_AGE, DEFAULT_METRICS_ENDPOINT, DEFAULT_METRICS_PORT,
         DEFAULT_METRICS_SCRAPE_INTERVAL, DEFAULT_PROTECTED_METHODS,
         DEFAULT_RECAPTCHA_SCORE_THRESHOLD, DEFAULT_STARKRAFT_MAX_SESSION_SLOTS,
+        DEFAULT_STARKRAFT_REGISTRY_PROGRAM, DEFAULT_STARKRAFT_VERIFIER_PROGRAM,
     },
     error::KoraError,
     fee::price::{PriceConfig, PriceModel},
@@ -804,11 +805,18 @@ pub struct CreateAccountOnlyViaConfig {
 pub struct StarkraftConfig {
     pub max_session_slots: u64,
     pub allow_buffered: bool,
+    pub verifier_program: String,
+    pub registry_program: String,
 }
 
 impl Default for StarkraftConfig {
     fn default() -> Self {
-        Self { max_session_slots: DEFAULT_STARKRAFT_MAX_SESSION_SLOTS, allow_buffered: false }
+        Self {
+            max_session_slots: DEFAULT_STARKRAFT_MAX_SESSION_SLOTS,
+            allow_buffered: false,
+            verifier_program: DEFAULT_STARKRAFT_VERIFIER_PROGRAM.to_string(),
+            registry_program: DEFAULT_STARKRAFT_REGISTRY_PROGRAM.to_string(),
+        }
     }
 }
 

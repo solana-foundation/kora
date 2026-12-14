@@ -1,11 +1,12 @@
 use std::{
     collections::{hash_map::Entry, HashMap, HashSet},
     fmt::Display,
+    str::FromStr,
 };
 
 use async_trait::async_trait;
 use solana_client::nonblocking::rpc_client::RpcClient;
-use solana_sdk::{instruction::Instruction, pubkey, pubkey::Pubkey};
+use solana_sdk::{instruction::Instruction, pubkey::Pubkey};
 use solana_system_interface::{instruction::SystemInstruction, program::ID as SYSTEM_PROGRAM_ID};
 
 use crate::{
@@ -16,9 +17,6 @@ use crate::{
 };
 
 use super::{PluginExecutionContext, TransactionPlugin};
-
-const VERIFIER_PROGRAM_ID: Pubkey = pubkey!("CRo58HKbghnHac1v1wdTLkC5sEYgw6mzcTF1bGfbTkc5");
-const REGISTRY_PROGRAM_ID: Pubkey = pubkey!("89fZb7X3Aeh6Wrafw21iPsUCxvrfcTz5yK3Qu4gwSZe8");
 
 const STREAMING_SESSION_LEN: usize = 19_052;
 
@@ -37,6 +35,27 @@ const INITIALIZE_BUFFERED_PREFIX_LEN: usize = 1 + 2 + 8 + 64 + 32 + 4 + 4;
 const CHUNK_HASH_LEN: usize = 32;
 const EXPIRATION_SLOT: std::ops::Range<usize> = 3..11;
 
+struct StarkraftPrograms {
+    verifier: Pubkey,
+    registry: Pubkey,
+}
+
+impl StarkraftPrograms {
+    fn parse(settings: &StarkraftConfig) -> Result<Self, KoraError> {
+        let parse = |program: &str| {
+            Pubkey::from_str(program).map_err(|e| {
+                KoraError::InternalServerError(format!(
+                    "Invalid public key `{program}` in config: {e}"
+                ))
+            })
+        };
+        Ok(Self {
+            verifier: parse(&settings.verifier_program)?,
+            registry: parse(&settings.registry_program)?,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
     CreateSession { session: Pubkey, payer: Pubkey, lamports: u64, space: u64 },
@@ -47,25 +66,25 @@ enum Step {
 }
 
 impl Step {
-    fn parse(instruction: &Instruction) -> Option<Self> {
+    fn parse(instruction: &Instruction, programs: &StarkraftPrograms) -> Option<Self> {
         let account = |index: usize| instruction.accounts.get(index).map(|meta| meta.pubkey);
         let data = instruction.data.as_slice();
         match instruction.program_id {
             solana_compute_budget_interface::ID => Some(Self::Unconstrained),
             SYSTEM_PROGRAM_ID => match bincode::deserialize(data).ok()? {
-                SystemInstruction::CreateAccount {
-                    lamports,
-                    space,
-                    owner: VERIFIER_PROGRAM_ID,
-                } => Some(Self::CreateSession {
-                    session: account(1)?,
-                    payer: account(0)?,
-                    lamports,
-                    space,
-                }),
+                SystemInstruction::CreateAccount { lamports, space, owner }
+                    if owner == programs.verifier =>
+                {
+                    Some(Self::CreateSession {
+                        session: account(1)?,
+                        payer: account(0)?,
+                        lamports,
+                        space,
+                    })
+                }
                 _ => None,
             },
-            VERIFIER_PROGRAM_ID => match *data.first()? {
+            program if program == programs.verifier => match *data.first()? {
                 INITIALIZE if data.len() == INITIALIZE_DATA_LEN => {
                     Self::initialize(instruction, false)
                 }
@@ -81,7 +100,9 @@ impl Step {
                 VERIFY | FINALIZE | CONSUME => Some(Self::Unconstrained),
                 _ => None,
             },
-            REGISTRY_PROGRAM_ID => (data.first() == Some(&REGISTER)).then_some(Self::Unconstrained),
+            program if program == programs.registry => {
+                (data.first() == Some(&REGISTER)).then_some(Self::Unconstrained)
+            }
             _ => None,
         }
     }
@@ -163,13 +184,16 @@ fn reject(index: usize, reason: impl Display) -> KoraError {
 pub(super) struct StarkraftPlugin;
 
 impl StarkraftPlugin {
-    fn parse_steps(transaction: &VersionedTransactionResolved) -> Result<Vec<Step>, KoraError> {
+    fn parse_steps(
+        transaction: &VersionedTransactionResolved,
+        programs: &StarkraftPrograms,
+    ) -> Result<Vec<Step>, KoraError> {
         transaction
             .instructions_with_origins()
             .filter(|(_, origin)| **origin == InstructionOrigin::TopLevel)
             .enumerate()
             .map(|(index, (instruction, _))| {
-                Step::parse(instruction).ok_or_else(|| {
+                Step::parse(instruction, programs).ok_or_else(|| {
                     reject(
                         index,
                         format!(
@@ -263,6 +287,7 @@ impl StarkraftPlugin {
 
     fn judge_inner_instructions(
         transaction: &VersionedTransactionResolved,
+        programs: &StarkraftPrograms,
     ) -> Result<(), KoraError> {
         let all_instructions = transaction.all_instructions();
         for (index, (instruction, origin)) in transaction.instructions_with_origins().enumerate() {
@@ -270,7 +295,7 @@ impl StarkraftPlugin {
                 continue;
             };
             let caller = caller_index.map(|caller| all_instructions[caller].program_id);
-            if instruction.program_id != SYSTEM_PROGRAM_ID || caller != Some(REGISTRY_PROGRAM_ID) {
+            if instruction.program_id != SYSTEM_PROGRAM_ID || caller != Some(programs.registry) {
                 let caller = caller.map_or("an unknown caller".to_string(), |c| c.to_string());
                 return Err(reject(
                     index,
@@ -297,21 +322,39 @@ impl TransactionPlugin for StarkraftPlugin {
         _context: PluginExecutionContext,
     ) -> Result<(), KoraError> {
         let settings = &config.kora.plugins.starkraft;
-        let steps = Self::parse_steps(transaction)?;
-        Self::judge_inner_instructions(transaction)?;
+        let programs = StarkraftPrograms::parse(settings)?;
+        let steps = Self::parse_steps(transaction, &programs)?;
+        Self::judge_inner_instructions(transaction, &programs)?;
 
         let cluster = ClusterState::fetch(&steps, fee_payer, settings, rpc_client).await?;
         Self::judge_steps(&steps, fee_payer, settings, &cluster)
     }
 
     fn validate_config(&self, config: &Config) -> (Vec<String>, Vec<String>) {
-        let errors = [("verifier", VERIFIER_PROGRAM_ID), ("registry", REGISTRY_PROGRAM_ID)]
-            .into_iter()
-            .filter(|(_, program)| !config.validation.allowed_programs.contains(&program.to_string()))
-            .map(|(name, program)| {
-                format!("Starkraft plugin requires the Starkraft {name} ({program}) in allowed_programs")
-            })
-            .collect();
+        let settings = &config.kora.plugins.starkraft;
+        let mut errors = Vec::new();
+        for (name, program) in
+            [("verifier", &settings.verifier_program), ("registry", &settings.registry_program)]
+        {
+            if Pubkey::from_str(program).is_err() {
+                errors.push(format!(
+                    "Invalid base58 pubkey format in [kora.plugins.starkraft] {name}_program: \
+                     '{program}'"
+                ));
+            } else if !config.validation.allowed_programs.contains(program) {
+                errors.push(format!(
+                    "Starkraft plugin requires the Starkraft {name} ({program}) in allowed_programs"
+                ));
+            }
+        }
+        if let Ok(programs) = StarkraftPrograms::parse(settings) {
+            if programs.verifier == programs.registry {
+                errors.push(format!(
+                    "Starkraft plugin needs distinct verifier and registry programs, both are {}",
+                    programs.verifier
+                ));
+            }
+        }
 
         let mut warnings = Vec::new();
         let usage_limit = &config.kora.usage_limit;
@@ -382,6 +425,7 @@ mod tests {
     use super::{super::TransactionPluginRunner, *};
     use crate::{
         config::{PluginsConfig, ProgramsConfig, TransactionPluginType},
+        constant::{DEFAULT_STARKRAFT_REGISTRY_PROGRAM, DEFAULT_STARKRAFT_VERIFIER_PROGRAM},
         fee::price::{PriceConfig, PriceModel},
         tests::{common::RpcMockBuilder, config_mock::ConfigMockBuilder},
         transaction::TransactionUtil,
@@ -393,6 +437,8 @@ mod tests {
     use solana_sdk::instruction::AccountMeta;
     use solana_system_interface::instruction::{allocate, assign, create_account, transfer};
 
+    const VERIFIER_PROGRAM_ID: Pubkey = Pubkey::from_str_const(DEFAULT_STARKRAFT_VERIFIER_PROGRAM);
+    const REGISTRY_PROGRAM_ID: Pubkey = Pubkey::from_str_const(DEFAULT_STARKRAFT_REGISTRY_PROGRAM);
     const CURRENT_SLOT: u64 = 1_000;
     const DEVNET_SESSION_RENT: u64 = 49_388_500;
 
@@ -813,6 +859,55 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn honors_configured_program_ids() {
+        let mut fixture = Fixture::new();
+        let verifier = Pubkey::new_unique();
+        let registry = Pubkey::new_unique();
+        fixture.config.kora.plugins.starkraft.verifier_program = verifier.to_string();
+        fixture.config.kora.plugins.starkraft.registry_program = registry.to_string();
+        let session = Pubkey::new_unique();
+        let entry = Pubkey::new_unique();
+        let retarget = |mut instruction: Instruction| {
+            instruction.program_id = match instruction.program_id {
+                VERIFIER_PROGRAM_ID => verifier,
+                REGISTRY_PROGRAM_ID => registry,
+                program => program,
+            };
+            instruction
+        };
+        let create = |owner| create_session_funded_by(&fixture.fee_payer, &session, owner);
+        let initialize = initialize(&session, &fixture.fee_payer, CURRENT_SLOT + 1);
+        let register = register(&entry, &session, &fixture.fee_payer);
+        let rent = [(0, Some(0), transfer(&fixture.fee_payer, &entry, 1_726_080))];
+
+        assert_rejects(
+            fixture.validate(&[create(&VERIFIER_PROGRAM_ID), initialize.clone()]).await,
+            &format!("instruction 0: this {SYSTEM_PROGRAM_ID} instruction is not part"),
+        );
+        assert_rejects(
+            fixture.validate(&[create(&verifier), initialize.clone()]).await,
+            &format!("instruction 1: this {VERIFIER_PROGRAM_ID} instruction is not part"),
+        );
+        fixture
+            .validate(&[create(&verifier), retarget(initialize)])
+            .await
+            .expect("a session on the configured verifier is sponsored");
+
+        assert_rejects(
+            fixture.validate_with_inner(std::slice::from_ref(&register), &rent).await,
+            &format!("instruction 0: this {REGISTRY_PROGRAM_ID} instruction is not part"),
+        );
+        fixture
+            .validate_with_inner(&[retarget(register)], &rent)
+            .await
+            .expect("the configured registry may pay the entry rent through System");
+
+        fixture.config.kora.plugins.starkraft.registry_program = "not-a-pubkey".to_string();
+        let message = fixture.validate(&[]).await.expect_err("fails closed").to_string();
+        assert!(message.contains("Invalid public key `not-a-pubkey`"), "{message}");
+    }
+
     fn allowlist(program: Pubkey) -> ProgramsConfig {
         ProgramsConfig::Allowlist(vec![program.to_string()])
     }
@@ -839,7 +934,7 @@ mod tests {
         assert_eq!(StarkraftPlugin.validate_config(&sponsoring_config()), (vec![], vec![]));
 
         type Breakage = fn(&mut Config);
-        let cases: [(Breakage, bool, &str); 7] = [
+        let cases: [(Breakage, bool, &str); 10] = [
             (
                 |c| c.validation.allowed_programs = allowlist(REGISTRY_PROGRAM_ID),
                 true,
@@ -849,6 +944,24 @@ mod tests {
                 |c| c.validation.allowed_programs = allowlist(VERIFIER_PROGRAM_ID),
                 true,
                 "Starkraft registry",
+            ),
+            (
+                |c| c.kora.plugins.starkraft.verifier_program = Pubkey::new_unique().to_string(),
+                true,
+                "Starkraft verifier",
+            ),
+            (
+                |c| c.kora.plugins.starkraft.registry_program = "not-a-pubkey".to_string(),
+                true,
+                "registry_program: 'not-a-pubkey'",
+            ),
+            (
+                |c| {
+                    c.kora.plugins.starkraft.registry_program =
+                        c.kora.plugins.starkraft.verifier_program.clone()
+                },
+                true,
+                "distinct verifier and registry",
             ),
             (|c| c.kora.usage_limit.enabled = false, false, "[kora.usage_limit]"),
             (|c| c.kora.usage_limit.rules.clear(), false, "[kora.usage_limit]"),
@@ -921,6 +1034,14 @@ mod tests {
         assert_eq!(plugins.enabled, vec![TransactionPluginType::Starkraft]);
         assert_eq!(plugins.starkraft.max_session_slots, 9_000);
         assert!(plugins.starkraft.allow_buffered);
+        assert_eq!(plugins.starkraft.verifier_program, VERIFIER_PROGRAM_ID.to_string());
+        assert_eq!(plugins.starkraft.registry_program, REGISTRY_PROGRAM_ID.to_string());
+
+        let verifier = Pubkey::new_unique().to_string();
+        let plugins: PluginsConfig =
+            toml::from_str(&format!("[starkraft]\nverifier_program = \"{verifier}\"\n")).unwrap();
+        assert_eq!(plugins.starkraft.verifier_program, verifier);
+        assert_eq!(plugins.starkraft.registry_program, REGISTRY_PROGRAM_ID.to_string());
 
         assert!(toml::from_str::<PluginsConfig>("[starkraft]\nmax_slots = 1\n").is_err());
     }

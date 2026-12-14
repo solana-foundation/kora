@@ -221,6 +221,8 @@ enabled = []
 # Rejects every transaction outside the Starkraft session flow, payment instructions included, so use the free price model.
 # max_session_slots = 9000  # Latest a sponsored Starkraft session may expire, in slots after the current one (about one hour).
 # allow_buffered = false  # Also sponsor buffered sessions (InitializeBuffered, Write, VerifyBuffered), which hold the whole proof and cost more rent.
+# verifier_program = "CRo58HKbghnHac1v1wdTLkC5sEYgw6mzcTF1bGfbTkc5"  # Starkraft verifier program (devnet default). Must also appear in allowed_programs.
+# registry_program = "89fZb7X3Aeh6Wrafw21iPsUCxvrfcTz5yK3Qu4gwSZe8"  # Starkraft registry program (devnet default). Must also appear in allowed_programs.
 
 [kora.bundle]
 enabled = false
