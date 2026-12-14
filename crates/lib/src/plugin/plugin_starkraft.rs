@@ -237,7 +237,6 @@ impl StarkraftPlugin {
         steps: &[Step],
         fee_payer: &Pubkey,
         settings: &StarkraftConfig,
-        cluster: &ClusterState,
     ) -> Result<(), KoraError> {
         let initialized: HashSet<Pubkey> = steps
             .iter()
@@ -265,39 +264,12 @@ impl StarkraftPlugin {
                         ),
                     ));
                 }
-                Step::CreateSession { payer, lamports, space, .. }
-                    if payer == *fee_payer
-                        && cluster
-                            .rent_by_space
-                            .get(&space)
-                            .is_none_or(|rent| lamports > *rent) =>
-                {
-                    return Err(reject(
-                        index,
-                        format!(
-                            "session funded with {lamports} lamports, more than the rent-exempt \
-                             minimum for {space} bytes"
-                        ),
-                    ));
-                }
                 Step::Initialize { authority, .. } if authority != *fee_payer => {
                     return Err(reject(
                         index,
                         format!(
                             "session authority {authority} is not the fee payer, so the session \
                              rent would refund to it"
-                        ),
-                    ));
-                }
-                Step::Initialize { expiration_slot, .. }
-                    if cluster.max_expiration_slot.is_none_or(|max| expiration_slot > max) =>
-                {
-                    return Err(reject(
-                        index,
-                        format!(
-                            "session expires at slot {expiration_slot}, more than \
-                             max_session_slots ({}) after the current slot",
-                            settings.max_session_slots
                         ),
                     ));
                 }
@@ -319,6 +291,48 @@ impl StarkraftPlugin {
                     return Err(reject(
                         index,
                         format!("Close recipient {recipient} is not the fee payer"),
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        Ok(())
+    }
+
+    fn judge_against_cluster(
+        steps: &[Step],
+        fee_payer: &Pubkey,
+        settings: &StarkraftConfig,
+        cluster: &ClusterState,
+    ) -> Result<(), KoraError> {
+        for (index, step) in steps.iter().enumerate() {
+            match *step {
+                Step::CreateSession { payer, lamports, space, .. }
+                    if payer == *fee_payer
+                        && cluster
+                            .rent_by_space
+                            .get(&space)
+                            .is_none_or(|rent| lamports > *rent) =>
+                {
+                    return Err(reject(
+                        index,
+                        format!(
+                            "session funded with {lamports} lamports, more than the rent-exempt \
+                             minimum for {space} bytes"
+                        ),
+                    ));
+                }
+                Step::Initialize { expiration_slot, .. }
+                    if cluster.max_expiration_slot.is_none_or(|max| expiration_slot > max) =>
+                {
+                    return Err(reject(
+                        index,
+                        format!(
+                            "session expires at slot {expiration_slot}, more than \
+                             max_session_slots ({}) after the current slot",
+                            settings.max_session_slots
+                        ),
                     ));
                 }
                 _ => {}
@@ -369,8 +383,10 @@ impl TransactionPlugin for StarkraftPlugin {
         let steps = Self::parse_steps(transaction, &programs)?;
         Self::judge_inner_instructions(transaction, &programs)?;
 
+        Self::judge_steps(&steps, fee_payer, settings)?;
+
         let cluster = ClusterState::fetch(&steps, fee_payer, settings, rpc_client).await?;
-        Self::judge_steps(&steps, fee_payer, settings, &cluster)
+        Self::judge_against_cluster(&steps, fee_payer, settings, &cluster)
     }
 
     fn validate_config(&self, config: &Config) -> (Vec<String>, Vec<String>) {
@@ -461,6 +477,7 @@ mod tests {
     struct Fixture {
         config: Config,
         fee_payer: Pubkey,
+        cluster_reachable: bool,
     }
 
     impl Fixture {
@@ -474,7 +491,7 @@ mod tests {
                 ])
                 .build();
             config.kora.plugins.enabled = vec![TransactionPluginType::Starkraft];
-            Self { config, fee_payer: Pubkey::new_unique() }
+            Self { config, fee_payer: Pubkey::new_unique(), cluster_reachable: true }
         }
 
         fn with_buffered(mut self) -> Self {
@@ -507,12 +524,14 @@ mod tests {
                     .push_inner_instruction(*parent_index, *caller_index, instruction.clone())
                     .unwrap();
             }
+            let (slot, rent) = if self.cluster_reachable {
+                (serde_json::json!(CURRENT_SLOT), serde_json::json!(DEVNET_SESSION_RENT))
+            } else {
+                (serde_json::json!("unreachable"), serde_json::json!("unreachable"))
+            };
             let rpc_client = RpcMockBuilder::new()
-                .with_custom_mock(RpcRequest::GetSlot, serde_json::json!(CURRENT_SLOT))
-                .with_custom_mock(
-                    RpcRequest::GetMinimumBalanceForRentExemption,
-                    serde_json::json!(DEVNET_SESSION_RENT),
-                )
+                .with_custom_mock(RpcRequest::GetSlot, slot)
+                .with_custom_mock(RpcRequest::GetMinimumBalanceForRentExemption, rent)
                 .build();
             TransactionPluginRunner::from_config(&self.config)
                 .run(
@@ -650,6 +669,25 @@ mod tests {
         assert_rejects(
             fixture.validate(&transaction).await,
             &format!("instruction 2: session authority {attacker} is not the fee payer"),
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_bad_sessions_before_querying_the_cluster() {
+        let mut fixture = Fixture::new();
+        let session = Pubkey::new_unique();
+        let mut transaction = fixture.streaming_session(&session, CURRENT_SLOT + 1);
+        fixture.cluster_reachable = false;
+
+        let message =
+            fixture.validate(&transaction).await.expect_err("cluster is down").to_string();
+        assert!(message.contains("failed to get the rent"), "{message}");
+
+        let attacker = Pubkey::new_unique();
+        transaction[2] = initialize(&session, &attacker, CURRENT_SLOT + 1);
+        assert_rejects(
+            fixture.validate(&transaction).await,
+            &format!("session authority {attacker} is not the fee payer"),
         );
     }
 
