@@ -134,9 +134,20 @@ fn prepare(keys_dir: &Path) -> Result<Registration, String> {
     );
 
     let dir = keys_dir.join(old.pubkey().to_string());
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut dir_builder = std::fs::DirBuilder::new();
+    dir_builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut dir_builder, 0o700);
+    dir_builder.create(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let write = |name: &str, bytes: &[u8]| {
-        std::fs::write(dir.join(name), bytes).map_err(|e| format!("{name}: {e}"))
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options
+            .open(dir.join(name))
+            .and_then(|mut file| std::io::Write::write_all(&mut file, bytes))
+            .map_err(|e| format!("{name}: {e}"))
     };
     write(
         "old-ed25519.json",
