@@ -481,6 +481,7 @@ mod tests {
     const REGISTRY_PROGRAM_ID: Pubkey = Pubkey::from_str_const(DEFAULT_REGISTRY_PROGRAM);
     const CURRENT_SLOT: u64 = 1_000;
     const DEVNET_SESSION_RENT: u64 = 49_388_500;
+    const DEVNET_ENTRY_RENT: u64 = 638_600;
 
     struct Fixture {
         config: Config,
@@ -895,7 +896,7 @@ mod tests {
                     close(&session, &fixture.fee_payer),
                 ],
                 &[
-                    (2, Some(2), transfer(&fixture.fee_payer, &entry, 1_726_080)),
+                    (2, Some(2), transfer(&fixture.fee_payer, &entry, DEVNET_ENTRY_RENT)),
                     (2, Some(2), allocate(&entry, 120)),
                     (2, Some(2), assign(&entry, &REGISTRY_PROGRAM_ID)),
                 ],
@@ -977,7 +978,7 @@ mod tests {
         let create = |owner| create_session_funded_by(&fixture.fee_payer, &session, owner);
         let initialize = initialize(&session, &fixture.fee_payer, CURRENT_SLOT + 1);
         let register = register(&entry, &session, &fixture.fee_payer);
-        let rent = [(0, Some(0), transfer(&fixture.fee_payer, &entry, 1_726_080))];
+        let rent = [(0, Some(0), transfer(&fixture.fee_payer, &entry, DEVNET_ENTRY_RENT))];
 
         assert_rejects(
             fixture.validate(&[create(&VERIFIER_PROGRAM_ID), initialize.clone()]).await,
@@ -1109,7 +1110,11 @@ mod tests {
         let message =
             |encoded: &str| TransactionUtil::decode_b64_transaction(encoded).unwrap().message;
         let entry_rent_transfer = |parent: usize, fee_payer: &Pubkey| {
-            vec![(parent, Some(parent), transfer(fee_payer, &Pubkey::new_unique(), 638_600))]
+            vec![(
+                parent,
+                Some(parent),
+                transfer(fee_payer, &Pubkey::new_unique(), DEVNET_ENTRY_RENT),
+            )]
         };
 
         let mut sponsor = Fixture::new();
