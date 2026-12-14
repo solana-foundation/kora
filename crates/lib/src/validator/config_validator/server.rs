@@ -2,7 +2,7 @@ use super::ConfigValidator;
 use crate::{
     config::{classify_cors_origins, Config, CorsOriginsClassification, TransactionPluginType},
     constant::{MAX_RECAPTCHA_SCORE, MIN_RECAPTCHA_SCORE},
-    plugin::TransactionPluginRunner,
+    plugin::{StarkraftConfig, TransactionPluginRunner},
     validator::cache_validator::CacheValidator,
 };
 use solana_sdk::pubkey::Pubkey;
@@ -133,6 +133,16 @@ impl ConfigValidator {
             errors.push(
                 "[kora.plugins.create_account_only_via] programs is set but create_account_only_via \
                  is not in [kora.plugins] enabled, so the rule is not enforced"
+                    .to_string(),
+            );
+        }
+
+        if config.kora.plugins.starkraft != StarkraftConfig::default()
+            && !config.kora.plugins.enabled.contains(&TransactionPluginType::Starkraft)
+        {
+            errors.push(
+                "[kora.plugins.starkraft] is set but starkraft is not in [kora.plugins] enabled, \
+                 so sessions are not checked"
                     .to_string(),
             );
         }

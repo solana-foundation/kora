@@ -1082,6 +1082,23 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn test_validate_with_result_starkraft_settings_without_plugin() {
+        let mut config = ConfigMockBuilder::new().build();
+        config.kora.cache.enabled = false;
+        config.kora.plugins.starkraft.allow_buffered = true;
+
+        let _ = update_config(config);
+
+        let rpc_client = RpcMockBuilder::new().build();
+        let errors = ConfigValidator::validate_with_result(&rpc_client, true).await.unwrap_err();
+
+        assert!(errors.iter().any(|e| e.contains(
+            "[kora.plugins.starkraft] is set but starkraft is not in [kora.plugins] enabled"
+        )));
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_validate_with_result_create_account_only_via_programs_checked_like_require_one_of(
     ) {
         let mut config = ConfigMockBuilder::new().build();

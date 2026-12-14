@@ -23,7 +23,7 @@ const DEFAULT_MAX_SESSION_SLOTS: u64 = 9_000;
 const DEFAULT_VERIFIER_PROGRAM: &str = "CRo58HKbghnHac1v1wdTLkC5sEYgw6mzcTF1bGfbTkc5";
 const DEFAULT_REGISTRY_PROGRAM: &str = "89fZb7X3Aeh6Wrafw21iPsUCxvrfcTz5yK3Qu4gwSZe8";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StarkraftConfig {
     pub max_session_slots: u64,
