@@ -1,6 +1,11 @@
 use std::collections::HashMap;
 
+use bytemuck::Pod;
 use solana_sdk::{instruction::Instruction, pubkey::Pubkey};
+use spl_token_2022_interface::{
+    extension::transfer_fee::instruction::TransferFeeInstruction,
+    instruction::decode_instruction_data,
+};
 
 use super::IxUtils;
 use crate::{
@@ -613,7 +618,7 @@ impl IxUtils {
             .push(instruction_data);
     }
 
-    fn decode_token2022_extension_type<T: TryFrom<u8>>(
+    pub(crate) fn decode_token2022_extension_type<T: TryFrom<u8>>(
         instruction: &Instruction,
         extension: &str,
     ) -> Result<T, KoraError> {
@@ -629,6 +634,34 @@ impl IxUtils {
                     sanitize_error!(e)
                 ))
             })
+    }
+
+    pub(crate) fn unpack_token2022_transfer_fee_instruction(
+        instruction: &Instruction,
+    ) -> Result<TransferFeeInstruction, KoraError> {
+        if instruction.data.len() < 2 {
+            return Err(KoraError::InvalidTransaction(
+                "Failed to parse Token-2022 TransferFee instruction".to_string(),
+            ));
+        }
+        TransferFeeInstruction::unpack(&instruction.data[1..]).map_err(|e| {
+            KoraError::InvalidTransaction(format!(
+                "Failed to parse Token-2022 TransferFee instruction: {}",
+                sanitize_error!(e)
+            ))
+        })
+    }
+
+    pub(crate) fn decode_token2022_extension_data<T: Pod>(
+        instruction: &Instruction,
+        name: &str,
+    ) -> Result<T, KoraError> {
+        decode_instruction_data::<T>(&instruction.data[1..]).copied().map_err(|e| {
+            KoraError::InvalidTransaction(format!(
+                "Failed to parse Token-2022 {name} instruction: {}",
+                sanitize_error!(e)
+            ))
+        })
     }
 
     fn push_parsed_token_transfer(
@@ -794,13 +827,12 @@ impl IxUtils {
                         pausable::instruction::{
                             InitializeInstructionData as PausableInitialize, PausableInstruction,
                         },
-                        transfer_fee::instruction::TransferFeeInstruction,
                         transfer_hook::instruction::{
                             InitializeInstructionData as TransferHookInitialize,
                             TransferHookInstruction, UpdateInstructionData as TransferHookUpdate,
                         },
                     },
-                    instruction::{decode_instruction_data, AuthorityType, TokenInstruction},
+                    instruction::{AuthorityType, TokenInstruction},
                 };
 
                 let spl_ix = match TokenInstruction::unpack(&instruction.data) {
@@ -848,18 +880,8 @@ impl IxUtils {
 
                 match_shared_token_instruction!(spl_ix, instruction, parsed_instructions, true, {
                     TokenInstruction::TransferFeeExtension => {
-                        if instruction.data.len() < 2 {
-                            return Err(KoraError::InvalidTransaction(
-                                "Failed to parse Token-2022 TransferFee instruction".to_string(),
-                            ));
-                        }
-                        let transfer_fee_ix = TransferFeeInstruction::unpack(&instruction.data[1..])
-                            .map_err(|e| {
-                                KoraError::InvalidTransaction(format!(
-                                    "Failed to parse Token-2022 TransferFee instruction: {}",
-                                    sanitize_error!(e)
-                                ))
-                            })?;
+                        let transfer_fee_ix =
+                            Self::unpack_token2022_transfer_fee_instruction(instruction)?;
 
                         match transfer_fee_ix {
                             TransferFeeInstruction::TransferCheckedWithFee { amount, .. } => {
@@ -910,15 +932,11 @@ impl IxUtils {
                         )? {
                             PausableInstruction::Initialize => {
                                 validate_number_accounts!(instruction, 1);
-                                let initialize = *decode_instruction_data::<PausableInitialize>(
-                                    &instruction.data[1..],
-                                )
-                                .map_err(|e| {
-                                    KoraError::InvalidTransaction(format!(
-                                        "Failed to parse Token-2022 Pausable initialize instruction: {}",
-                                        sanitize_error!(e)
-                                    ))
-                                })?;
+                                let initialize: PausableInitialize =
+                                    Self::decode_token2022_extension_data(
+                                        instruction,
+                                        "Pausable initialize",
+                                    )?;
                                 Self::push_parsed_spl_instruction(
                                     &mut parsed_instructions,
                                     ParsedSPLInstructionData::SplTokenInitializePausable {
@@ -961,15 +979,11 @@ impl IxUtils {
                         )? {
                             TransferHookInstruction::Initialize => {
                                 validate_number_accounts!(instruction, 1);
-                                let initialize = *decode_instruction_data::<TransferHookInitialize>(
-                                    &instruction.data[1..],
-                                )
-                                .map_err(|e| {
-                                    KoraError::InvalidTransaction(format!(
-                                        "Failed to parse Token-2022 TransferHook initialize instruction: {}",
-                                        sanitize_error!(e)
-                                    ))
-                                })?;
+                                let initialize: TransferHookInitialize =
+                                    Self::decode_token2022_extension_data(
+                                        instruction,
+                                        "TransferHook initialize",
+                                    )?;
                                 Self::push_parsed_spl_instruction(
                                     &mut parsed_instructions,
                                     ParsedSPLInstructionData::SplTokenInitializeTransferHook {
@@ -980,15 +994,11 @@ impl IxUtils {
                             }
                             TransferHookInstruction::Update => {
                                 validate_number_accounts!(instruction, 2);
-                                let update = *decode_instruction_data::<TransferHookUpdate>(
-                                    &instruction.data[1..],
-                                )
-                                .map_err(|e| {
-                                    KoraError::InvalidTransaction(format!(
-                                        "Failed to parse Token-2022 TransferHook update instruction: {}",
-                                        sanitize_error!(e)
-                                    ))
-                                })?;
+                                let update: TransferHookUpdate =
+                                    Self::decode_token2022_extension_data(
+                                        instruction,
+                                        "TransferHook update",
+                                    )?;
                                 Self::push_parsed_spl_instruction(
                                     &mut parsed_instructions,
                                     ParsedSPLInstructionData::SplTokenTransferHookUpdate {

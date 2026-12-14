@@ -281,21 +281,6 @@ impl Token2022SecurityParser {
         })
     }
 
-    fn extract_multisig_signers(
-        instruction: &Instruction,
-        start: usize,
-        end: Option<usize>,
-    ) -> Vec<Pubkey> {
-        let end = end.unwrap_or(instruction.accounts.len());
-        instruction
-            .accounts
-            .iter()
-            .skip(start)
-            .take(end.saturating_sub(start))
-            .map(|account| account.pubkey)
-            .collect()
-    }
-
     fn instruction_accounts(instruction: &Instruction) -> Vec<Pubkey> {
         instruction.accounts.iter().map(|account| account.pubkey).collect()
     }
