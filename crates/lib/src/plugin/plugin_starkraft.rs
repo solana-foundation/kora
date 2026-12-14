@@ -1005,7 +1005,7 @@ mod tests {
     #[tokio::test]
     async fn accepts_transactions_built_by_the_starkraft_client() {
         let client: ClientFixture =
-            serde_json::from_str(include_str!("starkraft_fixture.json")).unwrap();
+            serde_json::from_str(include_str!("../tests/starkraft_fixture.json")).unwrap();
         let message =
             |encoded: &str| TransactionUtil::decode_b64_transaction(encoded).unwrap().message;
         let entry_rent_transfer = |parent: usize, fee_payer: &Pubkey| {
