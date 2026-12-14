@@ -1,0 +1,446 @@
+use std::{
+    path::Path,
+    str::FromStr,
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use clap::Parser;
+use fips204::{ml_dsa_44, traits::SerDes};
+use serde_json::{Value, json};
+use solana_commitment_config::CommitmentConfig;
+use solana_hash::Hash;
+use solana_instruction::Instruction;
+use solana_keypair::Keypair;
+use solana_message::{
+    VersionedMessage,
+    v1::{MAX_TRANSACTION_SIZE, Message as V1Message, TransactionConfig},
+};
+use solana_pubkey::Pubkey;
+use solana_rpc_client::rpc_client::RpcClient;
+use solana_rpc_client_api::config::RpcTransactionConfig;
+use solana_signature::Signature;
+use solana_signer::{Signer, null_signer::NullSigner};
+use solana_transaction::versioned::VersionedTransaction;
+use stark_protocol::hash::HostSha256;
+use stark_solver::{
+    bundle::Bundle,
+    scheduler::{COMPUTE_BUDGET_ID, TxFormat, set_compute_unit_limit},
+    submit::{
+        chunk_ixs, close_ix, committed_plan, consume_ix, create_session_ixs, decode_error,
+        entry_address, finalize_ixs, lookup, read_session, register_ix, resume_index,
+        statement_key,
+    },
+};
+use starkraft_registry::PqAlg;
+use starkraft_verifier_interface::state::{SESSION_LEN, STATUS_VERIFIED};
+
+const VERIFIER: Pubkey = Pubkey::from_str_const("CRo58HKbghnHac1v1wdTLkC5sEYgw6mzcTF1bGfbTkc5");
+const REGISTRY: Pubkey = Pubkey::from_str_const("89fZb7X3Aeh6Wrafw21iPsUCxvrfcTz5yK3Qu4gwSZe8");
+const ALG: PqAlg = PqAlg::MlDsa44;
+const FINISH_CU_LIMIT: u32 = 140_000;
+const LOADED_ACCOUNTS_DATA_LIMIT: u32 = 2 << 20;
+const MAX_ATTEMPTS: usize = 4;
+
+#[derive(Parser)]
+#[command(
+    about = "Register a post-quantum key in the Starkraft registry, fees and rent paid by a Kora node"
+)]
+struct Args {
+    #[arg(long, env = "KORA_URL", default_value = "http://127.0.0.1:8080")]
+    kora_url: String,
+    #[arg(long, env = "RPC_URL", default_value = "https://api.devnet.solana.com")]
+    rpc_url: String,
+    /// Sent as `user_id` on every request; Kora keys its usage limits on it.
+    #[arg(long, env = "KORA_USER_ID", default_value = "demo-user")]
+    user_id: String,
+    /// Session lifetime in slots; the Kora plugin rejects more than its `max_session_slots`.
+    #[arg(long, default_value_t = 4_500)]
+    ttl_slots: u64,
+    /// Where the fresh Ed25519 keypair and ML-DSA-44 key pair are written.
+    #[arg(long, default_value = "keys")]
+    keys_dir: String,
+    /// Prove and verify locally, then build every transaction offline; contacts neither Kora nor an RPC.
+    #[arg(long)]
+    prove_only: bool,
+}
+
+struct Registration {
+    old: Keypair,
+    pq_key_hash: [u8; 32],
+    bundle: Bundle,
+    chunks: Vec<(usize, usize)>,
+    links: Vec<[u8; 32]>,
+}
+
+impl Registration {
+    fn old_pubkey(&self) -> [u8; 32] {
+        self.old.pubkey().to_bytes()
+    }
+
+    fn create_ixs(
+        &self,
+        payer: &Pubkey,
+        session: &Pubkey,
+        rent: u64,
+        expiration: u64,
+    ) -> Result<Vec<Instruction>, String> {
+        create_session_ixs(
+            &VERIFIER,
+            payer,
+            session,
+            payer,
+            &self.bundle,
+            rent,
+            SESSION_LEN,
+            expiration,
+            &self.chunks,
+            &self.links,
+        )
+    }
+
+    fn chunk_ixs(&self, session: &Pubkey, i: usize) -> Vec<Instruction> {
+        chunk_ixs(&VERIFIER, session, &self.bundle, &self.chunks, &self.links, i)
+    }
+
+    fn finish_ixs(&self, payer: &Pubkey, session: &Pubkey) -> Vec<Instruction> {
+        vec![
+            set_compute_unit_limit(FINISH_CU_LIMIT),
+            register_ix(
+                &REGISTRY,
+                session,
+                payer,
+                &self.old_pubkey(),
+                ALG as u16,
+                &self.pq_key_hash,
+            ),
+            consume_ix(&VERIFIER, session, payer, &self.bundle.context),
+            close_ix(&VERIFIER, session, payer),
+        ]
+    }
+}
+
+fn prepare(keys_dir: &Path) -> Result<Registration, String> {
+    let old = Keypair::new();
+    let (pq_pk, pq_sk) = ml_dsa_44::try_keygen().map_err(|e| format!("ML-DSA-44 keygen: {e}"))?;
+    let pq_raw = pq_pk.into_bytes();
+    let pq_key_hash = starkraft_registry::pq_key_hash::<HostSha256>(ALG, &pq_raw);
+    let context = starkraft_registry::migration_context::<HostSha256>(
+        &REGISTRY.to_bytes(),
+        &old.pubkey().to_bytes(),
+        ALG as u16,
+        &pq_key_hash,
+    );
+
+    let dir = keys_dir.join(old.pubkey().to_string());
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let write = |name: &str, bytes: &[u8]| {
+        std::fs::write(dir.join(name), bytes).map_err(|e| format!("{name}: {e}"))
+    };
+    write(
+        "old-ed25519.json",
+        serde_json::to_string(&old.to_bytes().to_vec()).map_err(|e| e.to_string())?.as_bytes(),
+    )?;
+    write("ml-dsa-44.pk", &pq_raw)?;
+    write("ml-dsa-44.sk", &pq_sk.into_bytes())?;
+
+    println!("old key:     {} (keys in {})", old.pubkey(), dir.display());
+    println!("pq key:      {} {}", ALG.name(), hex::encode(pq_key_hash));
+    println!("context:     {}", hex::encode(context));
+
+    let t = Instant::now();
+    let (digest, wire) =
+        stark_prover::stream::prove(&stark_verifier::CFG_KEY, old.secret_bytes(), &context)?;
+    let prove_time = t.elapsed();
+    if statement_key(&digest) != old.pubkey().to_bytes() {
+        return Err("the proof's statement is not the old public key".into());
+    }
+    let bundle = Bundle { digest, context, wire };
+    println!(
+        "proof:       {} bytes, config {}, proved in {prove_time:.1?}",
+        bundle.wire.len(),
+        bundle.config_id()?
+    );
+
+    let t = Instant::now();
+    let mut session = stark_verifier::Session::default_boxed();
+    session
+        .init(bundle.config_id()?, &bundle.digest, &bundle.context)
+        .map_err(|e| format!("{e:?}"))?;
+    let (_, result) = session
+        .step::<HostSha256>(&bundle.wire)
+        .map_err(|e| format!("local verification rejected the proof: {e:?}"))?;
+    if result != stark_verifier::StepResult::Complete {
+        return Err("local verification: proof incomplete".into());
+    }
+    println!("local check: VALID in {:.1?}", t.elapsed());
+
+    let (chunks, links) = committed_plan(&VERIFIER, &bundle, TxFormat::V1)?;
+    Ok(Registration { old, pq_key_hash, bundle, chunks, links })
+}
+
+fn build_tx(
+    ixs: &[Instruction],
+    payer: &Pubkey,
+    session: Option<&Keypair>,
+    blockhash: Hash,
+) -> Result<VersionedTransaction, String> {
+    let (budget, rest): (Vec<&Instruction>, Vec<&Instruction>) =
+        ixs.iter().partition(|ix| ix.program_id == COMPUTE_BUDGET_ID);
+    let [limit] = budget.as_slice() else {
+        return Err("expected exactly one compute-unit-limit instruction".into());
+    };
+    let units = limit
+        .data
+        .get(1..5)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+        .ok_or("malformed compute-unit-limit instruction")?;
+    let config = TransactionConfig::empty()
+        .with_compute_unit_limit(units)
+        .with_loaded_accounts_data_size_limit(LOADED_ACCOUNTS_DATA_LIMIT);
+    let rest: Vec<Instruction> = rest.into_iter().cloned().collect();
+    let message = V1Message::try_compile_with_config(payer, &rest, blockhash, config)
+        .map_err(|e| format!("compile: {e:?}"))?;
+    let fee_payer = NullSigner::new(payer);
+    let mut signers: Vec<&dyn Signer> = vec![&fee_payer];
+    if let Some(s) = session {
+        signers.push(s);
+    }
+    VersionedTransaction::try_new(VersionedMessage::V1(message), &signers)
+        .map_err(|e| format!("sign: {e}"))
+}
+
+fn encode(tx: &VersionedTransaction) -> Result<Vec<u8>, String> {
+    wincode::serialize(tx).map_err(|e| format!("serialize: {e}"))
+}
+
+fn dry_run(reg: &Registration) -> Result<(), String> {
+    let payer = Keypair::new().pubkey();
+    let session = Keypair::new();
+    let mut txs = vec![build_tx(
+        &reg.create_ixs(&payer, &session.pubkey(), 0, 0)?,
+        &payer,
+        Some(&session),
+        Hash::default(),
+    )?];
+    for i in 1..reg.chunks.len() {
+        txs.push(build_tx(&reg.chunk_ixs(&session.pubkey(), i), &payer, None, Hash::default())?);
+    }
+    txs.push(build_tx(&reg.finish_ixs(&payer, &session.pubkey()), &payer, None, Hash::default())?);
+    let sizes = txs
+        .iter()
+        .map(encode)
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .map(Vec::len)
+        .collect::<Vec<_>>();
+    let max = sizes.iter().copied().max().unwrap_or(0);
+    if max > MAX_TRANSACTION_SIZE {
+        return Err(format!(
+            "a transaction is {max} bytes, over the {MAX_TRANSACTION_SIZE}-byte V1 limit"
+        ));
+    }
+    println!(
+        "plan:        {} V1 transactions (1 create, {} verify, 1 register+consume+close), largest {max} bytes",
+        txs.len(),
+        reg.chunks.len() - 1
+    );
+    println!("session:     {SESSION_LEN} bytes");
+    Ok(())
+}
+
+struct Kora {
+    http: reqwest::blocking::Client,
+    url: String,
+    user_id: String,
+}
+
+impl Kora {
+    fn call(&self, method: &str, params: Option<Value>) -> Result<Value, String> {
+        let mut body = json!({ "jsonrpc": "2.0", "id": 1, "method": method });
+        if let Some(p) = params {
+            body["params"] = p;
+        }
+        let resp: Value = self
+            .http
+            .post(&self.url)
+            .json(&body)
+            .send()
+            .and_then(|r| r.json())
+            .map_err(|e| format!("{method}: {e}"))?;
+        if let Some(err) = resp.get("error") {
+            return Err(format!("{method}: {err}"));
+        }
+        resp.get("result").cloned().ok_or_else(|| format!("{method}: no result"))
+    }
+
+    fn field(&self, method: &str, key: &str) -> Result<String, String> {
+        self.call(method, None)?
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("{method}: no {key}"))
+    }
+
+    fn payer(&self) -> Result<Pubkey, String> {
+        Pubkey::from_str(&self.field("getPayerSigner", "signer_address")?)
+            .map_err(|e| e.to_string())
+    }
+
+    fn sign_and_send(
+        &self,
+        ixs: &[Instruction],
+        payer: &Pubkey,
+        session: Option<&Keypair>,
+    ) -> Result<Signature, String> {
+        let blockhash =
+            Hash::from_str(&self.field("getBlockhash", "blockhash")?).map_err(|e| e.to_string())?;
+        let tx = STANDARD.encode(encode(&build_tx(ixs, payer, session, blockhash)?)?);
+        let result = self.call(
+            "signAndSendTransaction",
+            Some(json!({ "transaction": tx, "user_id": self.user_id })),
+        )?;
+        let sig = result
+            .get("signature")
+            .and_then(Value::as_str)
+            .ok_or("signAndSendTransaction: no signature")?;
+        Signature::from_str(sig).map_err(|e| e.to_string())
+    }
+}
+
+fn confirm(rpc: &RpcClient, sig: &Signature) -> Result<u64, String> {
+    let cfg = RpcTransactionConfig {
+        commitment: Some(CommitmentConfig::confirmed()),
+        max_supported_transaction_version: Some(1),
+        ..Default::default()
+    };
+    for _ in 0..60 {
+        if let Some(meta) =
+            rpc.get_transaction_with_config(sig, cfg).ok().and_then(|t| t.transaction.meta)
+        {
+            if let Some(err) = meta.err {
+                return Err(format!("{sig} failed: {err:?}"));
+            }
+            return Ok(Option::<u64>::from(meta.compute_units_consumed).unwrap_or(0));
+        }
+        sleep(Duration::from_secs(1));
+    }
+    Err(format!("{sig} not confirmed after 60 s"))
+}
+
+fn sol(lamports: u64) -> String {
+    format!("{:.9} SOL", lamports as f64 / 1e9)
+}
+
+fn register(args: &Args, reg: &Registration) -> Result<(), String> {
+    let kora = Kora {
+        http: reqwest::blocking::Client::new(),
+        url: args.kora_url.clone(),
+        user_id: args.user_id.clone(),
+    };
+    let rpc = RpcClient::new_with_commitment(args.rpc_url.clone(), CommitmentConfig::confirmed());
+    let payer = kora.payer()?;
+    let balance_before = rpc.get_balance(&payer).map_err(|e| e.to_string())?;
+    let rent =
+        rpc.get_minimum_balance_for_rent_exemption(SESSION_LEN).map_err(|e| e.to_string())?;
+    let expiration = rpc.get_slot().map_err(|e| e.to_string())? + args.ttl_slots;
+    let session = Keypair::new();
+    println!("kora payer:  {payer} ({})", sol(balance_before));
+    println!(
+        "session:     {} (rent {}, expires at slot {expiration})",
+        session.pubkey(),
+        sol(rent)
+    );
+
+    let mut total_cu = 0;
+    let mut sent = |label: String, sig: Signature| -> Result<(), String> {
+        let cu = confirm(&rpc, &sig)?;
+        total_cu += cu;
+        println!("{label:<12} {sig} {cu:>8} CU");
+        Ok(())
+    };
+
+    let sig = kora
+        .sign_and_send(
+            &reg.create_ixs(&payer, &session.pubkey(), rent, expiration)?,
+            &payer,
+            Some(&session),
+        )
+        .map_err(|e| decode_error(&e, false))?;
+    sent("create".into(), sig)?;
+
+    let mut i = 1;
+    let mut attempts = 0;
+    while i < reg.chunks.len() {
+        match kora
+            .sign_and_send(&reg.chunk_ixs(&session.pubkey(), i), &payer, None)
+            .and_then(|sig| sent(format!("verify {i}"), sig))
+        {
+            Ok(()) => {
+                i += 1;
+                attempts = 0;
+            }
+            Err(e) => {
+                let view = read_session(&rpc, &VERIFIER, &session.pubkey())?;
+                let now = resume_index(&reg.chunks, view.accepted(), reg.bundle.wire.len())?;
+                if now > i {
+                    i = now;
+                    continue;
+                }
+                attempts += 1;
+                if attempts >= MAX_ATTEMPTS {
+                    return Err(format!("verify {i}: {}", decode_error(&e, false)));
+                }
+                eprintln!("verify {i} failed, retrying: {e}");
+                sleep(Duration::from_secs(2));
+            }
+        }
+    }
+    if read_session(&rpc, &VERIFIER, &session.pubkey())?.header.status != STATUS_VERIFIED {
+        let sig = kora.sign_and_send(&finalize_ixs(&VERIFIER, &session.pubkey()), &payer, None)?;
+        sent("finalize".into(), sig)?;
+    }
+
+    let sig = kora.sign_and_send(&reg.finish_ixs(&payer, &session.pubkey()), &payer, None)?;
+    sent("register".into(), sig)?;
+
+    let balance_after = rpc.get_balance(&payer).map_err(|e| e.to_string())?;
+    println!("total:       {total_cu} CU");
+    println!(
+        "kora payer:  {} -> {} (spent {})",
+        sol(balance_before),
+        sol(balance_after),
+        sol(balance_before.saturating_sub(balance_after))
+    );
+
+    let entry = lookup(&rpc, &REGISTRY, &reg.old_pubkey())?.ok_or("registry entry not found")?;
+    println!("entry:       {}", entry_address(&REGISTRY, &reg.old_pubkey()));
+    println!("  old key:   {}", Pubkey::new_from_array(entry.old_pubkey));
+    println!(
+        "  pq key:    {} {}",
+        PqAlg::from_id(entry.alg).map_or("unknown", |a| a.name()),
+        hex::encode(entry.pq_key_hash)
+    );
+    println!("  receipt:   {}", hex::encode(entry.receipt));
+    println!("  slot:      {}", entry.slot);
+    Ok(())
+}
+
+fn run() -> Result<(), String> {
+    let args = Args::parse();
+    let reg = prepare(Path::new(&args.keys_dir))?;
+    dry_run(&reg)?;
+    if args.prove_only {
+        return Ok(());
+    }
+    register(&args, &reg)
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}

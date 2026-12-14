@@ -1,0 +1,58 @@
+[kora]
+rate_limit = 20
+
+[kora.enabled_methods]
+liveness = false
+estimate_transaction_fee = false
+get_supported_tokens = false
+get_payer_signer = true
+sign_transaction = false
+sign_and_send_transaction = true
+get_blockhash = true
+get_config = true
+get_version = true
+
+[kora.usage_limit]
+enabled = true
+fallback_if_unavailable = false
+
+[[kora.usage_limit.rules]]
+type = "instruction"
+program = "11111111111111111111111111111111"
+instruction = "CreateAccount"
+max = 3
+window_seconds = 86400
+
+[[kora.usage_limit.rules]]
+type = "transaction"
+max = 100
+window_seconds = 86400
+
+[kora.plugins]
+enabled = ["starkraft"]
+
+[kora.plugins.starkraft]
+max_session_slots = 9000
+allow_buffered = false
+
+[validation]
+max_allowed_lamports = 55000000
+max_signatures = 2
+price_source = "Mock"
+allowed_transaction_versions = [1]
+allowed_programs = [
+    "11111111111111111111111111111111",            # System
+    "ComputeBudget111111111111111111111111111111", # Compute Budget
+    "CRo58HKbghnHac1v1wdTLkC5sEYgw6mzcTF1bGfbTkc5", # Starkraft verifier (devnet)
+    "89fZb7X3Aeh6Wrafw21iPsUCxvrfcTz5yK3Qu4gwSZe8", # Starkraft registry (devnet)
+]
+allowed_tokens = []
+allowed_spl_paid_tokens = []
+disallowed_accounts = []
+
+[validation.fee_payer_policy.system]
+allow_transfer = true
+allow_create_account = true
+
+[validation.price]
+type = "free"

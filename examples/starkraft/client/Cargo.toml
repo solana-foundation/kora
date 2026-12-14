@@ -1,0 +1,41 @@
+[package]
+name = "starkraft-kora-example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+clap = { version = "4.6", features = ["derive", "env"] }
+fips204 = { version = "0.5.1", default-features = false, features = ["default-rng", "ml-dsa-44"] }
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde_json = "1"
+base64 = "0.22"
+stark-protocol = { git = "https://github.com/blueshift-gg/starkraft", rev = "447769e3bcf8faa72374bd6f17f6032a1df48454", features = ["std"] }
+stark-prover = { git = "https://github.com/blueshift-gg/starkraft", rev = "447769e3bcf8faa72374bd6f17f6032a1df48454" }
+stark-verifier = { git = "https://github.com/blueshift-gg/starkraft", rev = "447769e3bcf8faa72374bd6f17f6032a1df48454", features = ["alloc"] }
+stark-solver = { git = "https://github.com/blueshift-gg/starkraft", rev = "447769e3bcf8faa72374bd6f17f6032a1df48454" }
+starkraft-registry = { git = "https://github.com/blueshift-gg/starkraft", rev = "447769e3bcf8faa72374bd6f17f6032a1df48454", features = ["no-entrypoint"] }
+starkraft-verifier-interface = { git = "https://github.com/blueshift-gg/starkraft", rev = "447769e3bcf8faa72374bd6f17f6032a1df48454", features = ["alloc"] }
+solana-commitment-config = "3.1"
+solana-hash = "4.7"
+solana-instruction = "4"
+solana-keypair = "4"
+solana-message = "5.1"
+solana-pubkey = "4"
+solana-rpc-client = "4.4.1"
+solana-rpc-client-api = "4.4.1"
+solana-signature = "3.5"
+solana-signer = "4"
+solana-transaction = { version = "5.1", features = ["wincode", "serde"] }
+wincode = "0.6"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+overflow-checks = true
+
+[profile.release.package.stark-field]
+overflow-checks = false
