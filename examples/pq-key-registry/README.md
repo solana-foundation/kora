@@ -77,6 +77,8 @@ In another shell, from the Kora repository, point `kora.toml` at your program ID
 cargo build --release -p kora-cli
 
 cd examples/pq-key-registry
+export PROGRAM_ID=$(solana-keygen pubkey /path/to/pq-key-registry/target/deploy/solana_pq_key_registry_program-keypair.json)
+: "${PROGRAM_ID:?set PROGRAM_ID first}"
 sed -i.bak "s/785QEW6bQVTwo68VEtnZFQkZgTSoUuoQ4uv5C7AxFh3g/$PROGRAM_ID/" kora.toml && rm kora.toml.bak
 solana-keygen new --no-bip39-passphrase -o ~/.config/solana/kora-local-fee-payer.json
 solana -u localhost airdrop 1 ~/.config/solana/kora-local-fee-payer.json
