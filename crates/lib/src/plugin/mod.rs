@@ -12,11 +12,14 @@ use crate::{
 mod plugin_create_account_only_via;
 mod plugin_deploy_authority;
 mod plugin_gas_swap;
+mod plugin_pq_key_registry;
 mod plugin_starkraft;
 
 use plugin_create_account_only_via::CreateAccountOnlyViaPlugin;
 use plugin_deploy_authority::DeployAuthorityPlugin;
 use plugin_gas_swap::GasSwapPlugin;
+pub use plugin_pq_key_registry::PqKeyRegistryConfig;
+use plugin_pq_key_registry::PqKeyRegistryPlugin;
 pub use plugin_starkraft::StarkraftConfig;
 use plugin_starkraft::StarkraftPlugin;
 
@@ -93,6 +96,9 @@ impl TransactionPluginRunner {
                 }
                 TransactionPluginType::Starkraft => {
                     plugins.push(Box::new(StarkraftPlugin));
+                }
+                TransactionPluginType::PqKeyRegistry => {
+                    plugins.push(Box::new(PqKeyRegistryPlugin));
                 }
             }
         }

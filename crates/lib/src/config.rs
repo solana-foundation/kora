@@ -780,6 +780,7 @@ pub enum TransactionPluginType {
     DeployAuthority,
     CreateAccountOnlyVia,
     Starkraft,
+    PqKeyRegistry,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -791,6 +792,8 @@ pub struct PluginsConfig {
     pub create_account_only_via: CreateAccountOnlyViaConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub starkraft: Option<crate::plugin::StarkraftConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pq_key_registry: Option<crate::plugin::PqKeyRegistryConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

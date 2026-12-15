@@ -211,7 +211,7 @@ rules = []
 
 [kora.plugins]
 # Enabled transaction plugins for sign/signAndSend flows.
-# Available values: "gas_swap", "create_account_only_via", "starkraft"
+# Available values: "gas_swap", "create_account_only_via", "starkraft", "pq_key_registry"
 enabled = []
 
 # [kora.plugins.create_account_only_via]
@@ -223,6 +223,10 @@ enabled = []
 # allow_buffered = false  # Also sponsor buffered sessions (InitializeBuffered, Write, VerifyBuffered), which hold the whole proof and cost more rent.
 # verifier_program = "CRo58HKbghnHac1v1wdTLkC5sEYgw6mzcTF1bGfbTkc5"  # Starkraft verifier program (devnet default). Must also appear in allowed_programs.
 # registry_program = "89fZb7X3Aeh6Wrafw21iPsUCxvrfcTz5yK3Qu4gwSZe8"  # Starkraft registry program (devnet default). Must also appear in allowed_programs.
+
+# [kora.plugins.pq_key_registry]
+# Sponsors only PQ Key Registry Create: an optional fee payer Transfer of at most the registry rent to the wallet's registry PDA, then Create. Rejects everything else, payment instructions included, so use the free price model.
+# program_id = ""  # PQ Key Registry program. Must also appear in allowed_programs, with the System program.
 
 [kora.bundle]
 enabled = false

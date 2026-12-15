@@ -411,6 +411,54 @@ Nothing in Kora closes expired sessions: run a sweeper that sends `Close` to rec
 `allowed_programs`, or when `[kora.plugins.starkraft]` is set without enabling the plugin, and warns
 about missing usage limits, policy flags, a missing priority fee cap and non-free pricing.
 
+### Sponsoring PQ Key Registry signups
+
+The `pq_key_registry` plugin lets the fee payer pay the account deposit for free post-quantum key
+registration in the [PQ Key Registry](https://github.com/solana-program/pq-key-registry). The
+program has no deployment yet, so `program_id` has no default. `examples/pq-key-registry/` is a
+working setup on a local validator.
+
+```toml
+[validation]
+allowed_programs = [
+    "11111111111111111111111111111111",
+    "<registry program id>",
+]
+max_allowed_lamports = 1700000  # registry rent plus fees
+max_priority_fee_lamports = 0
+
+[validation.price]
+type = "free"
+
+[validation.fee_payer_policy.system]
+allow_transfer = true  # the deposit into the wallet's registry account
+
+[kora.plugins]
+enabled = ["pq_key_registry"]
+
+[kora.plugins.pq_key_registry]
+program_id = "<registry program id>"  # required, no default
+```
+
+With the plugin enabled, a transaction must hold exactly one registry `Create`, and may hold one fee
+payer System `Transfer` placed before it. ComputeBudget, `Update`, `Close` and every other
+instruction are rejected, so `allow_transfer = true` is safe only with the plugin on. The plugin also
+rejects a transaction when:
+
+- the `Create` data or accounts are malformed, or its registry account is not the
+  `[b"registry", wallet]` PDA of the wallet;
+- the `Transfer` goes anywhere but that registry account, or moves more than the registry's
+  rent-exempt minimum, read from the cluster;
+- the signers are not exactly the fee payer and the wallet, or the wallet is the fee payer.
+
+The deposit never comes back to Kora: the wallet can `Close` its registry account and send the
+lamports anywhere. Use `free` pricing, and add `[kora.usage_limit]` rules with auth that binds
+`user_id`, or one client can collect deposits with fresh wallets. `kora config validate` fails when
+`program_id` is missing, invalid or the System program, when the registry or System program is
+missing from `allowed_programs`, or when `[kora.plugins.pq_key_registry]` is set without enabling the
+plugin, and warns about missing usage limits, `allow_transfer = false`, a missing priority fee cap
+and non-free pricing.
+
 ---
 
 ## Pricing
