@@ -789,7 +789,8 @@ pub struct PluginsConfig {
     pub enabled: Vec<TransactionPluginType>,
     /// Settings for the `create_account_only_via` plugin
     pub create_account_only_via: CreateAccountOnlyViaConfig,
-    pub starkraft: crate::plugin::StarkraftConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub starkraft: Option<crate::plugin::StarkraftConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

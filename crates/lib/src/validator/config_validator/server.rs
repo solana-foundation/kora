@@ -2,7 +2,7 @@ use super::ConfigValidator;
 use crate::{
     config::{classify_cors_origins, Config, CorsOriginsClassification, TransactionPluginType},
     constant::{MAX_RECAPTCHA_SCORE, MIN_RECAPTCHA_SCORE},
-    plugin::{StarkraftConfig, TransactionPluginRunner},
+    plugin::TransactionPluginRunner,
     validator::cache_validator::CacheValidator,
 };
 use solana_sdk::pubkey::Pubkey;
@@ -137,7 +137,7 @@ impl ConfigValidator {
             );
         }
 
-        if config.kora.plugins.starkraft != StarkraftConfig::default()
+        if config.kora.plugins.starkraft.is_some()
             && !config.kora.plugins.enabled.contains(&TransactionPluginType::Starkraft)
         {
             errors.push(

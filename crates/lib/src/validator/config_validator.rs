@@ -1085,7 +1085,7 @@ mod tests {
     async fn test_validate_with_result_starkraft_settings_without_plugin() {
         let mut config = ConfigMockBuilder::new().build();
         config.kora.cache.enabled = false;
-        config.kora.plugins.starkraft.allow_buffered = true;
+        config.kora.plugins.starkraft = Some(Default::default());
 
         let _ = update_config(config);
 

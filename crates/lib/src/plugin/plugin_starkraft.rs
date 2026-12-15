@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{hash_map::Entry, HashMap, HashSet},
     fmt::Display,
     str::FromStr,
@@ -23,7 +24,7 @@ const DEFAULT_MAX_SESSION_SLOTS: u64 = 9_000;
 const DEFAULT_VERIFIER_PROGRAM: &str = "CRo58HKbghnHac1v1wdTLkC5sEYgw6mzcTF1bGfbTkc5";
 const DEFAULT_REGISTRY_PROGRAM: &str = "89fZb7X3Aeh6Wrafw21iPsUCxvrfcTz5yK3Qu4gwSZe8";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StarkraftConfig {
     pub max_session_slots: u64,
@@ -40,6 +41,13 @@ impl Default for StarkraftConfig {
             verifier_program: DEFAULT_VERIFIER_PROGRAM.to_string(),
             registry_program: DEFAULT_REGISTRY_PROGRAM.to_string(),
         }
+    }
+}
+
+fn settings(config: &Config) -> Cow<'_, StarkraftConfig> {
+    match &config.kora.plugins.starkraft {
+        Some(settings) => Cow::Borrowed(settings),
+        None => Cow::Owned(StarkraftConfig::default()),
     }
 }
 
@@ -378,7 +386,7 @@ impl TransactionPlugin for StarkraftPlugin {
         fee_payer: &Pubkey,
         _context: PluginExecutionContext,
     ) -> Result<(), KoraError> {
-        let settings = &config.kora.plugins.starkraft;
+        let settings = &*settings(config);
         let programs = StarkraftPrograms::parse(settings)?;
         let steps = Self::parse_steps(transaction, &programs)?;
         Self::judge_inner_instructions(transaction, &programs)?;
@@ -390,7 +398,7 @@ impl TransactionPlugin for StarkraftPlugin {
     }
 
     fn validate_config(&self, config: &Config) -> (Vec<String>, Vec<String>) {
-        let settings = &config.kora.plugins.starkraft;
+        let settings = &*settings(config);
         let mut errors = Vec::new();
         for (name, program) in
             [("verifier", &settings.verifier_program), ("registry", &settings.registry_program)]
@@ -504,7 +512,7 @@ mod tests {
         }
 
         fn with_buffered(mut self) -> Self {
-            self.config.kora.plugins.starkraft.allow_buffered = true;
+            self.config.kora.plugins.starkraft.get_or_insert_default().allow_buffered = true;
             self
         }
 
@@ -704,7 +712,7 @@ mod tests {
     async fn caps_session_expiration_at_max_session_slots() {
         let fixture = Fixture::new();
         let session = Pubkey::new_unique();
-        let cap = CURRENT_SLOT + fixture.config.kora.plugins.starkraft.max_session_slots;
+        let cap = CURRENT_SLOT + settings(&fixture.config).max_session_slots;
 
         fixture
             .validate(&fixture.streaming_session(&session, cap))
@@ -963,8 +971,10 @@ mod tests {
         let mut fixture = Fixture::new();
         let verifier = Pubkey::new_unique();
         let registry = Pubkey::new_unique();
-        fixture.config.kora.plugins.starkraft.verifier_program = verifier.to_string();
-        fixture.config.kora.plugins.starkraft.registry_program = registry.to_string();
+        fixture.config.kora.plugins.starkraft.get_or_insert_default().verifier_program =
+            verifier.to_string();
+        fixture.config.kora.plugins.starkraft.get_or_insert_default().registry_program =
+            registry.to_string();
         let session = Pubkey::new_unique();
         let entry = Pubkey::new_unique();
         let retarget = |mut instruction: Instruction| {
@@ -1002,7 +1012,8 @@ mod tests {
             .await
             .expect("the configured registry may pay the entry rent through System");
 
-        fixture.config.kora.plugins.starkraft.registry_program = "not-a-pubkey".to_string();
+        fixture.config.kora.plugins.starkraft.get_or_insert_default().registry_program =
+            "not-a-pubkey".to_string();
         let message = fixture.validate(&[]).await.expect_err("fails closed").to_string();
         assert!(message.contains("Invalid public key `not-a-pubkey`"), "{message}");
     }
@@ -1046,19 +1057,25 @@ mod tests {
                 "Starkraft registry",
             ),
             (
-                |c| c.kora.plugins.starkraft.verifier_program = Pubkey::new_unique().to_string(),
+                |c| {
+                    c.kora.plugins.starkraft.get_or_insert_default().verifier_program =
+                        Pubkey::new_unique().to_string()
+                },
                 true,
                 "Starkraft verifier",
             ),
             (
-                |c| c.kora.plugins.starkraft.registry_program = "not-a-pubkey".to_string(),
+                |c| {
+                    c.kora.plugins.starkraft.get_or_insert_default().registry_program =
+                        "not-a-pubkey".to_string()
+                },
                 true,
                 "registry_program: 'not-a-pubkey'",
             ),
             (
                 |c| {
-                    c.kora.plugins.starkraft.registry_program =
-                        c.kora.plugins.starkraft.verifier_program.clone()
+                    let starkraft = c.kora.plugins.starkraft.get_or_insert_default();
+                    starkraft.registry_program = starkraft.verifier_program.clone()
                 },
                 true,
                 "distinct verifier and registry",
@@ -1142,20 +1159,23 @@ mod tests {
 
     #[test]
     fn config_parses_with_defaults_and_rejects_unknown_fields() {
-        let plugins: PluginsConfig =
-            toml::from_str("enabled = [\"starkraft\"]\n[starkraft]\nallow_buffered = true\n")
-                .unwrap();
+        let plugins: PluginsConfig = toml::from_str("enabled = [\"starkraft\"]\n").unwrap();
         assert_eq!(plugins.enabled, vec![TransactionPluginType::Starkraft]);
-        assert_eq!(plugins.starkraft.max_session_slots, 9_000);
-        assert!(plugins.starkraft.allow_buffered);
-        assert_eq!(plugins.starkraft.verifier_program, VERIFIER_PROGRAM_ID.to_string());
-        assert_eq!(plugins.starkraft.registry_program, REGISTRY_PROGRAM_ID.to_string());
+        assert!(plugins.starkraft.is_none());
+
+        let plugins: PluginsConfig = toml::from_str("[starkraft]\n").unwrap();
+        let starkraft = plugins.starkraft.expect("an empty section is still present");
+        assert_eq!(starkraft.max_session_slots, 9_000);
+        assert!(!starkraft.allow_buffered);
+        assert_eq!(starkraft.verifier_program, VERIFIER_PROGRAM_ID.to_string());
+        assert_eq!(starkraft.registry_program, REGISTRY_PROGRAM_ID.to_string());
 
         let verifier = Pubkey::new_unique().to_string();
         let plugins: PluginsConfig =
             toml::from_str(&format!("[starkraft]\nverifier_program = \"{verifier}\"\n")).unwrap();
-        assert_eq!(plugins.starkraft.verifier_program, verifier);
-        assert_eq!(plugins.starkraft.registry_program, REGISTRY_PROGRAM_ID.to_string());
+        let starkraft = plugins.starkraft.unwrap();
+        assert_eq!(starkraft.verifier_program, verifier);
+        assert_eq!(starkraft.registry_program, REGISTRY_PROGRAM_ID.to_string());
 
         assert!(toml::from_str::<PluginsConfig>("[starkraft]\nmax_slots = 1\n").is_err());
     }
