@@ -396,8 +396,7 @@ With the plugin enabled, every top-level instruction must be a ComputeBudget ins
 payer `Transfer` is rejected, so `allow_transfer = true` is safe only with the plugin on. The plugin
 also rejects a transaction when:
 
-- a verifier account is created without an `Initialize` in the same transaction, or funded by the
-  fee payer with more than its rent;
+- a verifier account is created without an `Initialize` in the same transaction;
 - the session authority (the rent refund address) is not the fee payer;
 - the session expires more than `max_session_slots` after the current slot;
 - it uses a buffered session while `allow_buffered = false`;
