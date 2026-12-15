@@ -90,7 +90,7 @@ export KORA_PRIVATE_KEY="$(cat ~/.config/solana/kora-local-fee-payer.json)"
 
 ## Try it with the client
 
-The client plays the user. It registers a fresh wallet so it can run unattended. To protect a wallet that holds funds, register that wallet with `--keypair`.
+The client plays the user. By default it registers a fresh wallet that lives only in memory and is never saved, so it writes no keys to disk. That registration can never be updated or closed, and its deposit stays in the registry account. To register a wallet you keep, pass its keypair file with `--keypair`.
 
 With the validator and the node running, in a third shell:
 
@@ -100,12 +100,12 @@ PROGRAM_ID=<program id> cargo run --release
 PROGRAM_ID=<program id> cargo run --release -- --keypair /path/to/wallet.json
 ```
 
-Environment variables: `PROGRAM_ID` (required, or `--program-id`), `KORA_URL` (default `http://127.0.0.1:8080`) and `RPC_URL` (default `http://127.0.0.1:8899`). A fresh wallet is written to `keys/<wallet>/wallet.json`. After the transaction lands, the client writes the PQ public keys and root to `keys/<wallet>/keys.json`, the key file the registry's tools read. Both files are owner-only.
+Environment variables: `PROGRAM_ID` (required, or `--program-id`), `KORA_URL` (default `http://127.0.0.1:8080`) and `RPC_URL` (default `http://127.0.0.1:8899`).
 
-Keep the wallet file: it is what opens the update lock, so it is what gets the deposit back. With the registry's CLI (`cargo install --path clients/cli` in the registry repository):
+Only a wallet passed with `--keypair` can get its deposit back, since the wallet opens the update lock. With the registry's CLI (`cargo install --path clients/cli` in the registry repository):
 
 ```bash
-solana-pq-key-registry close --keypair keys/<wallet>/wallet.json -u localhost \
+solana-pq-key-registry close --keypair /path/to/wallet.json -u localhost \
   --program-id "$PROGRAM_ID" --destination <any address>
 ```
 
@@ -118,7 +118,7 @@ The client depends on the registry's `solana-pq-key-registry-interface` and `sol
 Sample output:
 
 ```text
-wallet:      A57pUzhtZKr2Z9rz6jbPrtCuFkaqAkbxydLwZb58rEZD (keys/A57pUzhtZKr2Z9rz6jbPrtCuFkaqAkbxydLwZb58rEZD)
+wallet:      A57pUzhtZKr2Z9rz6jbPrtCuFkaqAkbxydLwZb58rEZD
 keys:        0x0101=1,0x0201=1,0x0301=1
 root:        nTfwYkJShlZ1f8+4rFo0hkk5YUsYNb7tinJnNTzEHcs=
 kora payer:  8FP2L6mpJNQGAUZNpMUZ2ctwazsazszRYGUu9Zx2Ypd6 (1.000000000 SOL)
@@ -126,5 +126,4 @@ registry:    7Aizf8dP1E4kxwuCUqdZ8R64xGX59GfqT1HkL25PLgX (deposit 0.001684320 SO
 registered:  2TMbmZp1wLmmTEPm1ees9XAoFkA8abyKPiQyE8YntdXuELM1nMnRthtP3DF8EGqUujeFS9riRxn9knibKaVHo1K6
 on chain:    root matches, 0.001684320 SOL held, account version 1
 kora payer:  spent 0.001694320 SOL (deposit plus fees)
-key file:    keys/A57pUzhtZKr2Z9rz6jbPrtCuFkaqAkbxydLwZb58rEZD/keys.json
 ```

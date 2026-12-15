@@ -1,4 +1,4 @@
-use std::{fs, io::Write as _, path::Path, str::FromStr};
+use std::{fs, str::FromStr};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clap::Parser;
@@ -17,7 +17,7 @@ use solana_pq_key_registry_keygen::{
     backend::RustCryptoBackend,
     derive::{WalletSeed, new_lock_nonce},
     kat,
-    keyfile::{KeyFile, encode_base64},
+    keyfile::encode_base64,
     keyset::KeySet,
     tree::{Commitment, checked_commitment},
 };
@@ -39,12 +39,9 @@ struct Args {
     kora_url: String,
     #[arg(long, env = "RPC_URL", default_value = "http://127.0.0.1:8899")]
     rpc_url: String,
-    /// Register this wallet instead of a fresh one.
+    /// Register this wallet instead of a fresh one that is never saved.
     #[arg(long)]
     keypair: Option<String>,
-    /// Where a fresh wallet and its key file are written.
-    #[arg(long, default_value = "keys")]
-    keys_dir: String,
     /// Write registration transactions, built offline, as the Kora plugin's test fixture, then exit.
     #[arg(long)]
     write_plugin_fixture: Option<String>,
@@ -95,32 +92,14 @@ impl Kora {
     }
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options
-        .open(path)
-        .and_then(|mut f| f.write_all(bytes))
-        .map_err(|e| format!("{}: {e}", path.display()))
-}
-
-fn load_or_create_wallet(args: &Args) -> Result<(Keypair, std::path::PathBuf), String> {
-    if let Some(path) = &args.keypair {
-        let bytes: Vec<u8> =
-            serde_json::from_str(&fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?)
-                .map_err(|e| format!("{path}: {e}"))?;
-        let wallet = Keypair::try_from(bytes.as_slice()).map_err(|e| format!("{path}: {e}"))?;
-        let dir = Path::new(&args.keys_dir).join(wallet.pubkey().to_string());
-        return Ok((wallet, dir));
-    }
-    let wallet = Keypair::new();
-    let dir = Path::new(&args.keys_dir).join(wallet.pubkey().to_string());
-    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let json = serde_json::to_string(&wallet.to_bytes().to_vec()).map_err(|e| e.to_string())?;
-    write_private(&dir.join("wallet.json"), json.as_bytes())?;
-    Ok((wallet, dir))
+fn load_wallet(args: &Args) -> Result<Keypair, String> {
+    let Some(path) = &args.keypair else {
+        return Ok(Keypair::new());
+    };
+    let bytes: Vec<u8> =
+        serde_json::from_str(&fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?)
+            .map_err(|e| format!("{path}: {e}"))?;
+    Keypair::try_from(bytes.as_slice()).map_err(|e| format!("{path}: {e}"))
 }
 
 fn commit(seed: &WalletSeed) -> Result<Commitment, String> {
@@ -215,9 +194,9 @@ fn run() -> Result<(), String> {
     let rpc = RpcClient::new_with_commitment(args.rpc_url.clone(), CommitmentConfig::confirmed());
     let kora = Kora { http: reqwest::blocking::Client::new(), url: args.kora_url.clone() };
 
-    let (wallet, dir) = load_or_create_wallet(&args)?;
+    let wallet = load_wallet(&args)?;
     let seed = WalletSeed::from_keypair(&wallet);
-    println!("wallet:      {} ({})", wallet.pubkey(), dir.display());
+    println!("wallet:      {}", wallet.pubkey());
 
     let (registry, held, existing) = fetch_registry(&rpc, &args.program_id, &wallet.pubkey())?;
     if let Some(reg) = existing {
@@ -265,12 +244,6 @@ fn run() -> Result<(), String> {
         sol(payer_before.saturating_sub(payer_after))
     );
 
-    let key_file = dir.join("keys.json");
-    if !key_file.exists() {
-        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        write_private(&key_file, KeyFile::from_commitment(&commitment).to_json().as_bytes())?;
-        println!("key file:    {}", key_file.display());
-    }
     Ok(())
 }
 
