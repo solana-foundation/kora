@@ -1,5 +1,4 @@
 use std::{
-    path::Path,
     str::FromStr,
     thread::sleep,
     time::{Duration, Instant},
@@ -59,9 +58,6 @@ struct Args {
     /// Session lifetime in slots; the Kora plugin rejects more than its `max_session_slots`.
     #[arg(long, default_value_t = 4_500)]
     ttl_slots: u64,
-    /// Where the fresh Ed25519 keypair and ML-DSA-44 key pair are written before registering.
-    #[arg(long, default_value = "keys")]
-    keys_dir: String,
     /// Prove and verify locally, then build every transaction offline; contacts neither Kora nor an RPC.
     #[arg(long)]
     prove_only: bool,
@@ -72,8 +68,6 @@ struct Args {
 
 struct Registration {
     old: Keypair,
-    pq_public_key: Vec<u8>,
-    pq_secret_key: Vec<u8>,
     pq_key_hash: [u8; 32],
     bundle: Bundle,
     chunks: Vec<(usize, usize)>,
@@ -83,35 +77,6 @@ struct Registration {
 impl Registration {
     fn old_pubkey(&self) -> [u8; 32] {
         self.old.pubkey().to_bytes()
-    }
-
-    fn save_keys(&self, keys_dir: &Path) -> Result<(), String> {
-        let dir = keys_dir.join(self.old.pubkey().to_string());
-        let mut dir_builder = std::fs::DirBuilder::new();
-        dir_builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut dir_builder, 0o700);
-        dir_builder.create(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let write = |name: &str, bytes: &[u8]| {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            options
-                .open(dir.join(name))
-                .and_then(|mut file| std::io::Write::write_all(&mut file, bytes))
-                .map_err(|e| format!("{name}: {e}"))
-        };
-        write(
-            "old-ed25519.json",
-            serde_json::to_string(&self.old.to_bytes().to_vec())
-                .map_err(|e| e.to_string())?
-                .as_bytes(),
-        )?;
-        write("ml-dsa-44.pk", &self.pq_public_key)?;
-        write("ml-dsa-44.sk", &self.pq_secret_key)?;
-        println!("keys:        {}", dir.display());
-        Ok(())
     }
 
     fn create_ixs(
@@ -158,7 +123,7 @@ impl Registration {
 
 fn prepare() -> Result<Registration, String> {
     let old = Keypair::new();
-    let (pq_pk, pq_sk) = ml_dsa_44::try_keygen().map_err(|e| format!("ML-DSA-44 keygen: {e}"))?;
+    let (pq_pk, _) = ml_dsa_44::try_keygen().map_err(|e| format!("ML-DSA-44 keygen: {e}"))?;
     let pq_raw = pq_pk.into_bytes();
     let pq_key_hash = starkraft_registry::pq_key_hash::<HostSha256>(ALG, &pq_raw);
     let context = starkraft_registry::migration_context::<HostSha256>(
@@ -200,15 +165,7 @@ fn prepare() -> Result<Registration, String> {
     println!("local check: VALID in {:.1?}", t.elapsed());
 
     let (chunks, links) = committed_plan(&VERIFIER, &bundle, TxFormat::V1)?;
-    Ok(Registration {
-        old,
-        pq_public_key: pq_raw.to_vec(),
-        pq_secret_key: pq_sk.into_bytes().to_vec(),
-        pq_key_hash,
-        bundle,
-        chunks,
-        links,
-    })
+    Ok(Registration { old, pq_key_hash, bundle, chunks, links })
 }
 
 fn build_tx(
@@ -397,7 +354,6 @@ fn register(args: &Args, reg: &Registration) -> Result<(), String> {
         user_id: args.user_id.clone(),
     };
     let rpc = RpcClient::new_with_commitment(args.rpc_url.clone(), CommitmentConfig::confirmed());
-    reg.save_keys(Path::new(&args.keys_dir))?;
     let payer = kora.payer()?;
     let balance_before = rpc.get_balance(&payer).map_err(|e| e.to_string())?;
     let rent =
