@@ -1179,7 +1179,13 @@ impl Scenario {
                 v0::Message::try_compile(&FEE_PAYER, instructions, &[], Hash::default()).ok()?,
             ),
             MessageVersion::V1 => VersionedMessage::V1(
-                v1::Message::try_compile(&FEE_PAYER, instructions, Hash::default()).ok()?,
+                v1::Message::try_compile_with_config(
+                    &FEE_PAYER,
+                    instructions,
+                    Hash::default(),
+                    v1::TransactionConfig::empty(),
+                )
+                .ok()?,
             ),
         };
         let signatures = usize::from(message.header().num_required_signatures);

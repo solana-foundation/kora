@@ -2878,9 +2878,13 @@ mod tests {
         let recipient = Pubkey::new_unique();
         let transfer_instruction = transfer(&fee_payer.pubkey(), &recipient, 50_000);
 
-        let v1_message =
-            v1::Message::try_compile(&fee_payer.pubkey(), &[transfer_instruction], Hash::default())
-                .expect("Failed to compile V1 message");
+        let v1_message = v1::Message::try_compile_with_config(
+            &fee_payer.pubkey(),
+            &[transfer_instruction],
+            Hash::default(),
+            v1::TransactionConfig::empty(),
+        )
+        .expect("Failed to compile V1 message");
 
         let versioned_message = VersionedMessage::V1(v1_message);
 
@@ -3164,13 +3168,14 @@ mod tests {
     fn test_get_requested_priority_fee_v1_ignores_compute_budget_instructions() {
         let payer = Keypair::new();
         let recipient = Pubkey::new_unique();
-        let message = v1::Message::try_compile(
+        let message = v1::Message::try_compile_with_config(
             &payer.pubkey(),
             &[
                 ComputeBudgetInstruction::set_compute_unit_price(50_000),
                 transfer(&payer.pubkey(), &recipient, 1_000),
             ],
             Hash::default(),
+            v1::TransactionConfig::empty(),
         )
         .expect("Failed to compile V1 message");
 
