@@ -8,6 +8,7 @@ use solana_system_interface::{instruction::SystemInstruction, program::ID as SYS
 
 use crate::{
     config::Config,
+    constant::instruction_indexes::system_create_account_allow_prefund,
     error::KoraError,
     sanitize_error,
     transaction::{InstructionOrigin, VersionedTransactionResolved},
@@ -217,6 +218,37 @@ impl PqKeyRegistryPlugin {
         Ok(())
     }
 
+    fn judge_inner_instructions(
+        transaction: &VersionedTransactionResolved,
+        program: &Pubkey,
+    ) -> Result<(), KoraError> {
+        let all_instructions = transaction.all_instructions();
+        for (instruction, origin) in transaction.instructions_with_origins() {
+            let InstructionOrigin::Inner { parent_index, caller_index } = origin else {
+                continue;
+            };
+            let caller = caller_index.map(|caller| all_instructions[caller].program_id);
+            let is_prefund = instruction.data.get(..4)
+                == Some(&system_create_account_allow_prefund::DISCRIMINATOR.to_le_bytes()[..]);
+            if instruction.program_id != SYSTEM_PROGRAM_ID
+                || !is_prefund
+                || caller != Some(*program)
+            {
+                let caller = caller.map_or("an unknown caller".to_string(), |c| c.to_string());
+                return Err(reject(
+                    *parent_index,
+                    format!(
+                        "CPI into {} from {caller}; only the registry's System \
+                         CreateAccountAllowPrefund is allowed",
+                        instruction.program_id
+                    ),
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
     async fn judge_deposit(
         deposit: Option<(usize, u64)>,
         rpc_client: &RpcClient,
@@ -258,6 +290,7 @@ impl TransactionPlugin for PqKeyRegistryPlugin {
     ) -> Result<(), KoraError> {
         let program = registry_program(config).map_err(KoraError::InternalServerError)?;
         let steps = Self::parse_steps(transaction, &program, fee_payer)?;
+        Self::judge_inner_instructions(transaction, &program)?;
         let registration = Self::judge_steps(&steps)?;
         Self::judge_signers(transaction, &registration.wallet, fee_payer)?;
         Self::judge_deposit(registration.deposit, rpc_client).await
@@ -802,6 +835,59 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("{form}: registration should pass validation: {e}"));
             assert_eq!(outflow, RENT, "{form}: only the deposit leaves the fee payer");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_inner_instructions_other_than_the_registry_prefund() {
+        let fixture = Fixture::new();
+        let registry = fixture.registry();
+        let decoded = |program: Pubkey, accounts: &[Pubkey], data: &[u8], height: Option<u32>| {
+            UiInstruction::Parsed(UiParsedInstruction::PartiallyDecoded(
+                UiPartiallyDecodedInstruction {
+                    program_id: program.to_string(),
+                    accounts: accounts.iter().map(Pubkey::to_string).collect(),
+                    data: bs58::encode(data).into_string(),
+                    stack_height: height,
+                },
+            ))
+        };
+        let prefund = create_account_allow_prefund(&registry, &fixture.program);
+        let transfer = transfer(&registry, &Pubkey::new_unique(), 1);
+
+        for (case, cpi, culprit, caller) in [
+            (
+                "System Transfer",
+                decoded(
+                    SYSTEM_PROGRAM_ID,
+                    &[registry, Pubkey::new_unique()],
+                    &transfer.data,
+                    Some(2),
+                ),
+                SYSTEM_PROGRAM_ID,
+                fixture.program.to_string(),
+            ),
+            (
+                "a registry CPI",
+                decoded(fixture.program, &[registry], &prefund.data, Some(2)),
+                fixture.program,
+                fixture.program.to_string(),
+            ),
+            (
+                "prefund with an unknown caller",
+                decoded(SYSTEM_PROGRAM_ID, &[registry], &prefund.data, None),
+                SYSTEM_PROGRAM_ID,
+                "an unknown caller".to_string(),
+            ),
+        ] {
+            let error = validate_simulated(&fixture, cpi).await.expect_err(case).to_string();
+            assert!(
+                error.contains(&format!(
+                    "instruction 1: CPI into {culprit} from {caller}; only the registry's System \
+                     CreateAccountAllowPrefund is allowed"
+                )),
+                "{case}: {error}"
+            );
         }
     }
 
