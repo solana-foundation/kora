@@ -17,7 +17,10 @@ use spl_token_2022_interface::{
 use spl_token_metadata_interface::{instruction as token_metadata, state::Field};
 
 use super::{spl_token::BATCH_DISCRIMINATOR, IxUtils};
-use crate::{error::KoraError, sanitize_error};
+use crate::{
+    constant::instruction_indexes::system_create_account_allow_prefund, error::KoraError,
+    sanitize_error,
+};
 
 pub const PARSED_DATA_FIELD_TYPE: &str = "type";
 pub const PARSED_DATA_FIELD_INFO: &str = "info";
@@ -31,6 +34,7 @@ pub const PARSED_DATA_FIELD_CREATE_ACCOUNT: &str = "createAccount";
 pub const PARSED_DATA_FIELD_ASSIGN: &str = "assign";
 pub const PARSED_DATA_FIELD_TRANSFER_WITH_SEED: &str = "transferWithSeed";
 pub const PARSED_DATA_FIELD_CREATE_ACCOUNT_WITH_SEED: &str = "createAccountWithSeed";
+pub const PARSED_DATA_FIELD_CREATE_ACCOUNT_ALLOW_PREFUND: &str = "createAccountAllowPrefund";
 pub const PARSED_DATA_FIELD_ASSIGN_WITH_SEED: &str = "assignWithSeed";
 pub const PARSED_DATA_FIELD_WITHDRAW_NONCE_ACCOUNT: &str = "withdrawFromNonce";
 pub const PARSED_DATA_FIELD_ALLOCATE: &str = "allocate";
@@ -536,6 +540,28 @@ impl IxUtils {
         };
         let number = |field: &str| Self::get_field_as_u64(info, field);
         let seed = |field: &str| Self::get_field_as_str(info, field).map(str::to_string);
+
+        if instruction_type == PARSED_DATA_FIELD_CREATE_ACCOUNT_ALLOW_PREFUND {
+            let mut accounts = vec![index(PARSED_DATA_FIELD_NEW_ACCOUNT)?];
+            let lamports = if info.get(PARSED_DATA_FIELD_SOURCE).is_some() {
+                accounts.push(index(PARSED_DATA_FIELD_SOURCE)?);
+                number(PARSED_DATA_FIELD_LAMPORTS)?
+            } else {
+                0
+            };
+            let data = bincode::serialize(&(
+                system_create_account_allow_prefund::DISCRIMINATOR,
+                lamports,
+                number(PARSED_DATA_FIELD_SPACE)?,
+                pubkey(PARSED_DATA_FIELD_OWNER)?,
+            ))
+            .map_err(|e| {
+                KoraError::SerializationError(format!(
+                    "Failed to serialize system instruction '{instruction_type}': {e}"
+                ))
+            })?;
+            return Ok(CompiledInstruction { program_id_index, accounts, data });
+        }
 
         let (system_instruction, accounts) = match instruction_type {
             PARSED_DATA_FIELD_TRANSFER => (
