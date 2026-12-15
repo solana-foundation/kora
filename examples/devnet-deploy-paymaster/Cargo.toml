@@ -24,7 +24,7 @@ kora-lib = { workspace = true }
 log = { workspace = true }
 reqwest = { workspace = true }
 serde_json = { workspace = true }
-solana-account-decoder-client-types = "4.1"
+solana-account-decoder-client-types = "4.3.2"
 solana-client = { workspace = true }
 solana-commitment-config = { workspace = true }
 solana-keychain = { version = "=2.1.0-beta.2", default-features = false, features = ["memory"] }

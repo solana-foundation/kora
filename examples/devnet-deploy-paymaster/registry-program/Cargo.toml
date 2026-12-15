@@ -14,5 +14,5 @@ no-entrypoint = []
 default = []
 
 [dependencies]
-solana-program = "3.0"
-solana-system-interface = { version = "2", features = ["bincode"] }
+solana-program = "6.0.0"
+solana-system-interface = { version = "3.3.0", features = ["bincode"] }

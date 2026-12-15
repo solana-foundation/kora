@@ -104,8 +104,13 @@ pub fn create_v1_message_with_instructions(
     instructions: &[Instruction],
     config: v1::TransactionConfig,
 ) -> VersionedMessage {
-    let mut message =
-        v1::Message::try_compile(fee_payer, instructions, Hash::new_unique()).unwrap();
+    let mut message = v1::Message::try_compile_with_config(
+        fee_payer,
+        instructions,
+        Hash::new_unique(),
+        v1::TransactionConfig::empty(),
+    )
+    .unwrap();
     message.config = config;
     VersionedMessage::V1(message)
 }
