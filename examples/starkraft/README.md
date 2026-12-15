@@ -1,8 +1,13 @@
-## Free post-quantum key registration with Starkraft and Kora
+# Free post-quantum key registration with Starkraft and Kora
 
 A Kora node pays every fee and all rent so a user can record, for free, which post-quantum key their Solana (Ed25519) key migrates to in the [Starkraft](https://github.com/blueshift-gg/starkraft) registry on devnet. The registration is authorized by a zero-knowledge proof, not by an Ed25519 signature.
 
-The client in `client/` creates a fresh Ed25519 key and an ML-DSA-44 key, proves the Ed25519 key, streams the proof into the Starkraft verifier through Kora's `signAndSendTransaction`, then registers the migration and gives the session rent back to Kora.
+This example has two halves:
+
+- **The node**, for operators: `kora.toml` and `signers.toml` configure a Kora node that sponsors Starkraft registrations and nothing else. See [Run the node](#run-the-node).
+- **The client**, for trying the node: `client/` stands in for a user's wallet or app. It creates a throwaway Ed25519 key and ML-DSA-44 key, proves the Ed25519 key, streams the proof into the Starkraft verifier through Kora's `signAndSendTransaction`, then registers the migration and gives the session rent back to Kora. See [Try it with the client](#try-it-with-the-client).
+
+Kora only signs as fee payer. The user's keys and the proving stay on the user's side, and Kora never sees a secret.
 
 ### What Starkraft proves
 
@@ -24,13 +29,7 @@ The proof uses only hashes (SHA-256 Merkle trees, FRI), with no discrete logarit
 
 Kora gets the session rent back in the last transaction. The fees and the entry rent are spent for good: about 0.0008 SOL per registration on devnet.
 
-### Why the usage limits are required
-
-A fresh Ed25519 key costs nothing, and a proof costs a few seconds of CPU. Without limits, one client can make Kora pay for any number of registrations and lock Kora's SOL in every session it abandons: `max_allowed_lamports` caps what the fee payer funds per transaction, so each abandoned session holds up to 0.055 SOL (this client funds exactly the 0.0494 SOL devnet rent) until it expires and someone closes it.
-
-`kora.toml` allows each `user_id` at most 3 session creations (System `CreateAccount` funded by Kora) and 100 Kora-signed transactions per day. That covers three registrations with retries. The counts live in Kora's memory and reset when it restarts; set `cache_url` (Redis) under `[kora.usage_limit]` to keep them.
-
-These limits are not per user in this example. With free pricing, Kora takes `user_id` from the request as given. The client here calls Kora directly, so a caller can pick a new `user_id` and get a new quota; `kora config validate` warns about exactly this. To make the limit hold per user, put an app backend in front of Kora: it authenticates the user, sets `user_id` to that user's id, and calls Kora with an API key or HMAC (`[kora.auth]`) that clients never see.
+## Run the node
 
 ### What the Kora node enforces
 
@@ -49,6 +48,14 @@ Kora's own checks add these limits: only the four programs are allowed, only V1 
 
 `allow_transfer` and `allow_create_account` are on only because the plugin narrows them to the session account and the registry entry rent. Without the plugin they let any caller move up to `max_allowed_lamports` out of the fee payer per transaction, so do not copy them into a node that does not run it.
 
+### Why the usage limits are required
+
+A fresh Ed25519 key costs nothing, and a proof costs a few seconds of CPU. Without limits, one client can make Kora pay for any number of registrations and lock Kora's SOL in every session it abandons: `max_allowed_lamports` caps what the fee payer funds per transaction, so each abandoned session holds up to 0.055 SOL (this client funds exactly the 0.0494 SOL devnet rent) until it expires and someone closes it.
+
+`kora.toml` allows each `user_id` at most 3 session creations (System `CreateAccount` funded by Kora) and 100 Kora-signed transactions per day. That covers three registrations with retries. The counts live in Kora's memory and reset when it restarts; set `cache_url` (Redis) under `[kora.usage_limit]` to keep them.
+
+These limits are not per user in this example. With free pricing, Kora takes `user_id` from the request as given. The client here calls Kora directly, so a caller can pick a new `user_id` and get a new quota; `kora config validate` warns about exactly this. To make the limit hold per user, put an app backend in front of Kora: it authenticates the user, sets `user_id` to that user's id, and calls Kora with an API key or HMAC (`[kora.auth]`) that clients never see.
+
 ### Residual risks
 
 - **Racing chunks.** `Verify` is permissionless. Anyone can land a committed chunk before Kora's transaction does, so Kora's transaction fails on-chain and Kora still pays its fee. The client re-reads the session and continues from there.
@@ -57,7 +64,7 @@ Kora's own checks add these limits: only the four programs are allowed, only V1 
 - **The registry records intent only.** SOL and tokens stay under Ed25519 control until a runtime rule or wallet program enforces the registry.
 - **Devnet only, not audited.** Starkraft is experimental and not externally audited, and neither is the plugin.
 
-### Run it
+### Start it
 
 You need a devnet fee payer with about 0.06 SOL, and a Kora build that includes the `starkraft` plugin.
 
@@ -70,7 +77,11 @@ cd examples/starkraft
   rpc start --signers-config signers.toml
 ```
 
-In another shell:
+## Try it with the client
+
+The client plays the user: it makes fresh keys for each run and keeps none of them. A real wallet would prove the user's existing Ed25519 key and store the new post-quantum key itself.
+
+With the node running, in another shell:
 
 ```bash
 cd examples/starkraft/client
@@ -78,7 +89,7 @@ cargo run --release                    # register through Kora on devnet
 cargo run --release -- --prove-only    # prove, verify and build every transaction offline
 ```
 
-Environment variables: `KORA_URL` (default `http://127.0.0.1:8080`), `RPC_URL` (default `https://api.devnet.solana.com`) and `KORA_USER_ID` (default `demo-user`). `--ttl-slots` sets the session lifetime (default 4,500). Before registering, the client writes both new key pairs to `keys/<old pubkey>/`. The ML-DSA-44 key comes from the pure-Rust [`fips204`](https://crates.io/crates/fips204) crate. Its 1,312-byte raw public key is the FIPS 204 encoding that the registry hashes.
+Environment variables: `KORA_URL` (default `http://127.0.0.1:8080`), `RPC_URL` (default `https://api.devnet.solana.com`) and `KORA_USER_ID` (default `demo-user`). `--ttl-slots` sets the session lifetime (default 4,500). The ML-DSA-44 key comes from the pure-Rust [`fips204`](https://crates.io/crates/fips204) crate. Its 1,312-byte raw public key is the FIPS 204 encoding that the registry hashes.
 
 `--write-plugin-fixture <path>` builds a create and a finish transaction offline and writes them as JSON. The Kora plugin tests run these transactions from `crates/lib/src/tests/starkraft_fixture.json`, so they catch a plugin that misreads what Starkraft builds. Regenerate that file with this flag when the pinned Starkraft commit changes.
 
