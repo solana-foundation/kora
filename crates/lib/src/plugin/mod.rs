@@ -12,10 +12,13 @@ use crate::{
 mod plugin_create_account_only_via;
 mod plugin_deploy_authority;
 mod plugin_gas_swap;
+mod plugin_starkraft;
 
 use plugin_create_account_only_via::CreateAccountOnlyViaPlugin;
 use plugin_deploy_authority::DeployAuthorityPlugin;
 use plugin_gas_swap::GasSwapPlugin;
+pub use plugin_starkraft::StarkraftConfig;
+use plugin_starkraft::StarkraftPlugin;
 
 #[derive(Debug, Clone, Copy)]
 pub enum PluginExecutionContext {
@@ -87,6 +90,9 @@ impl TransactionPluginRunner {
                 }
                 TransactionPluginType::CreateAccountOnlyVia => {
                     plugins.push(Box::new(CreateAccountOnlyViaPlugin));
+                }
+                TransactionPluginType::Starkraft => {
+                    plugins.push(Box::new(StarkraftPlugin));
                 }
             }
         }

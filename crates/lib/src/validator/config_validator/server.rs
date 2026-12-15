@@ -137,6 +137,16 @@ impl ConfigValidator {
             );
         }
 
+        if config.kora.plugins.starkraft.is_some()
+            && !config.kora.plugins.enabled.contains(&TransactionPluginType::Starkraft)
+        {
+            errors.push(
+                "[kora.plugins.starkraft] is set but starkraft is not in [kora.plugins] enabled, \
+                 so sessions are not checked"
+                    .to_string(),
+            );
+        }
+
         let (plugin_errors, plugin_warnings) = TransactionPluginRunner::validate_config(config);
         errors.extend(plugin_errors);
         warnings.extend(plugin_warnings);
