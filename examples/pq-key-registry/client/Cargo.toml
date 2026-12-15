@@ -1,0 +1,25 @@
+[package]
+name = "pq-key-registry-kora-example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+base64 = "0.22"
+clap = { version = "4.6", features = ["derive", "env"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde_json = "1"
+solana-commitment-config = "3.1"
+solana-hash = "4.7"
+solana-keypair = "4"
+solana-message = "5.1"
+solana-pq-key-registry-interface = { git = "https://github.com/solana-program/pq-key-registry", rev = "81b1258b17b29c2cea8450d0579200dac7a30ae8" }
+solana-pq-key-registry-keygen = { git = "https://github.com/solana-program/pq-key-registry", rev = "81b1258b17b29c2cea8450d0579200dac7a30ae8" }
+solana-pubkey = "4"
+solana-rpc-client = "4.4.1"
+solana-signature = "3.5"
+solana-signer = "4"
+solana-transaction = { version = "5.1", features = ["wincode", "serde"] }
+wincode = "0.6"
