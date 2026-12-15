@@ -79,10 +79,19 @@ impl Kora {
             .ok_or_else(|| format!("{method}: no {key}"))
     }
 
-    fn sign_and_send(&self, tx: &VersionedTransaction, user_id: &str) -> Result<Signature, String> {
+    fn sign_and_send(
+        &self,
+        tx: &VersionedTransaction,
+        payer: &Pubkey,
+        user_id: &str,
+    ) -> Result<Signature, String> {
         let result = self.call(
             "signAndSendTransaction",
-            Some(json!({ "transaction": encode(tx)?, "user_id": user_id })),
+            Some(json!({
+                "transaction": encode(tx)?,
+                "signer_key": payer.to_string(),
+                "user_id": user_id,
+            })),
         )?;
         let sig = result
             .get("signature")
@@ -225,7 +234,7 @@ fn run() -> Result<(), String> {
     let (tx, lock) =
         registration_tx(&args.program_id, &payer, &wallet, &seed, root, deposit, blockhash)?;
 
-    let sig = kora.sign_and_send(&tx, &wallet.pubkey().to_string())?;
+    let sig = kora.sign_and_send(&tx, &payer, &wallet.pubkey().to_string())?;
     println!("registered:  {sig}");
 
     let (_, lamports, reg) = fetch_registry(&rpc, &args.program_id, &wallet.pubkey())?;

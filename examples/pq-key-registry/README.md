@@ -33,7 +33,9 @@ The deposit does not come back to Kora. `Close` deletes the registry account and
 
 The `pq_key_registry` plugin (`[kora.plugins] enabled = ["pq_key_registry"]`, with the registry's `program_id`) narrows `allow_transfer`: a transaction may hold exactly one registry `Create` and at most one System transfer from Kora's fee payer, placed before it, into the registry account of the wallet that signs the `Create`, for at most the rent-exempt minimum. The signers must be exactly Kora's fee payer and that wallet. A larger transfer, a second transfer, a transfer to another account, a registry `Update` or `Close`, or any other instruction (Compute Budget included) is refused.
 
-Kora's own checks add: only the System and registry programs are allowed, only legacy transactions, at most 2 signatures, no priority fee (`max_priority_fee_lamports = 0`), and at most 1,700,000 lamports out of the fee payer per transaction (deposit plus fee). Raise `max_allowed_lamports` on a cluster whose rent is higher.
+Kora allows only legacy transactions with the System and registry programs, at most two signatures and no priority fee (`max_priority_fee_lamports = 0`).
+
+Kora checks the deposit and the transaction fee separately against `max_allowed_lamports` (1,700,000 lamports). Their sum can exceed that limit. If the registry's rent-exempt minimum exceeds the limit, raise it to cover the full deposit.
 
 `allow_transfer` is on only because the plugin narrows it to the deposit. Without the plugin it lets any caller move up to `max_allowed_lamports` out of the fee payer per transaction, so do not copy it into a node that does not run it.
 
