@@ -26,7 +26,7 @@ Kora gets the session rent back in the last transaction. The fees and the entry 
 
 ### Why the usage limits are required
 
-A fresh Ed25519 key costs nothing, and a proof costs a few seconds of CPU. Without limits, one client can make Kora pay for any number of registrations and lock Kora's SOL in every session it abandons: the plugin caps what the fee payer funds at the session rent, so each abandoned session holds 0.0494 SOL (devnet) until it expires and someone closes it.
+A fresh Ed25519 key costs nothing, and a proof costs a few seconds of CPU. Without limits, one client can make Kora pay for any number of registrations and lock Kora's SOL in every session it abandons: `max_allowed_lamports` caps what the fee payer funds per transaction, so each abandoned session holds up to 0.055 SOL (this client funds exactly the 0.0494 SOL devnet rent) until it expires and someone closes it.
 
 `kora.toml` allows each `user_id` at most 3 session creations (System `CreateAccount` funded by Kora) and 100 Kora-signed transactions per day. That covers three registrations with retries. The counts live in Kora's memory and reset when it restarts; set `cache_url` (Redis) under `[kora.usage_limit]` to keep them.
 
