@@ -379,7 +379,10 @@ impl CacheUtil {
         let (initialized, oracle) = PRICE_ORACLE
             .get_or_try_init(|| async {
                 let source = config.validation.price_source.clone();
-                let inner = get_price_oracle(source.clone())?;
+                let inner = get_price_oracle(
+                    source.clone(),
+                    config.validation.custom_price_source.as_ref(),
+                )?;
                 Ok::<_, KoraError>((
                     source,
                     Arc::new(RetryingPriceOracle::new(

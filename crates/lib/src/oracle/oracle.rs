@@ -1,6 +1,7 @@
 use crate::{
+    config::CustomPriceSourceConfig,
     error::KoraError,
-    oracle::{jupiter::JupiterPriceOracle, utils::OracleUtil},
+    oracle::{http::HttpPriceOracle, jupiter::JupiterPriceOracle, utils::OracleUtil},
     validator::math_validator,
 };
 #[cfg(test)]
@@ -23,6 +24,8 @@ pub struct TokenPrice {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum PriceSource {
     Jupiter,
+    CoinGecko,
+    Custom,
     Mock,
 }
 
@@ -32,6 +35,8 @@ impl PriceSource {
     pub fn as_cache_key(&self) -> &'static str {
         match self {
             PriceSource::Jupiter => "jupiter",
+            PriceSource::CoinGecko => "coingecko",
+            PriceSource::Custom => "custom",
             PriceSource::Mock => "mock",
         }
     }
@@ -97,9 +102,19 @@ const ORACLE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn get_price_oracle(
     source: PriceSource,
+    custom: Option<&CustomPriceSourceConfig>,
 ) -> Result<Arc<dyn PriceOracle + Send + Sync>, KoraError> {
     match source {
         PriceSource::Jupiter => Ok(Arc::new(JupiterPriceOracle::new()?)),
+        PriceSource::CoinGecko => Ok(Arc::new(HttpPriceOracle::coingecko()?)),
+        PriceSource::Custom => {
+            let config = custom.ok_or_else(|| {
+                KoraError::ConfigError(
+                    "price_source = Custom requires [validation.custom_price_source]".to_string(),
+                )
+            })?;
+            Ok(Arc::new(HttpPriceOracle::custom(config)?))
+        }
         PriceSource::Mock => Ok(OracleUtil::get_mock_oracle_price()),
     }
 }

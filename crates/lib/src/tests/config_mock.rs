@@ -95,6 +95,7 @@ impl ConfigMockBuilder {
                     require_one_of_programs: vec![],
                     cross_cluster_check: false,
                     cross_cluster_endpoints: vec![],
+                    custom_price_source: None,
                 },
                 kora: KoraConfig {
                     rate_limit: 100,
@@ -301,6 +302,7 @@ impl ValidationConfigBuilder {
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
         }
     }
