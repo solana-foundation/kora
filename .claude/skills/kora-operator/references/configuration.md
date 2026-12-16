@@ -225,7 +225,7 @@ max_allowed_lamports = 1000000     # Max transaction value in lamports
 # max_priority_fee_lamports = 100000 # Max priority fee in lamports (unset = unlimited, 0 = none).
                                      # Covers ComputeBudget instructions and the v1 transaction config.
 max_signatures = 10                # Max signatures per transaction
-price_source = "Mock"              # "Mock" or "Jupiter" (requires JUPITER_API_KEY)
+price_source = "Mock"              # "Mock", "Jupiter", "CoinGecko" or "Custom"
 allow_durable_transactions = false # Allow durable nonce transactions (security risk!)
 # allowed_transaction_versions = ["legacy", 0, 1] # Accepted transaction versions (default: all)
 
@@ -257,6 +257,24 @@ disallowed_accounts = []
 **`price_source`**:
 - `"Mock"`: Fixed 1:1 price ratio (testing/development)
 - `"Jupiter"`: Live Jupiter API prices (production). Requires `JUPITER_API_KEY` env var.
+- `"CoinGecko"`: Live CoinGecko prices. Requires `COINGECKO_API_KEY` (Pro plan) or `COINGECKO_DEMO_API_KEY` (Demo plan); Pro wins when both are set.
+- `"Custom"`: Any HTTP API that returns USD prices, described in `[validation.custom_price_source]`.
+
+CoinGecko and Custom prices carry no slot, so both require `max_price_staleness_slots = 0` (the default).
+
+**`[validation.custom_price_source]`** (place it after all `[validation]` keys). This example is the CoinGecko Demo API expressed as a custom source:
+
+```toml
+[validation.custom_price_source]
+url = "https://api.coingecko.com/api/v3/simple/token_price/solana?contract_addresses={mints}&vs_currencies=usd"
+price_pointer = "/{mint}/usd"         # RFC 6901 JSON pointer to the USD price
+api_key_header = "x-cg-demo-api-key"  # optional, set together with api_key_env
+api_key_env = "COINGECKO_DEMO_API_KEY" # name of the env var holding the key, not the key
+```
+
+- `url` contains exactly one of `{mints}` (one request with SOL and every mint, comma-separated) or `{mint}` (one request per mint). Use https: plain http to a non-loopback host only warns.
+- `price_pointer` must start with `/` and contain `{mint}`. The value may be a JSON number or a numeric string.
+- The table is not returned by `getConfig`, so a key in the URL query string stays private. Prefer `api_key_env` anyway.
 
 **`allow_durable_transactions`**: Allows nonce-based transactions. Security risk: transactions can be replayed after nonce advance.
 
