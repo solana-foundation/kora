@@ -60,6 +60,26 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn test_get_config_omits_custom_price_source() {
+        let mut validation = ValidationConfigBuilder::new().build();
+        validation.custom_price_source = Some(crate::config::CustomPriceSourceConfig {
+            url: "https://prices.example.com/?api-key=QUERYSECRET&ids={mints}".to_string(),
+            price_pointer: "/{mint}/usd".to_string(),
+            api_key_header: None,
+            api_key_env: None,
+        });
+        let config = ConfigMockBuilder::new().with_validation(validation).build();
+        state::update_config(config).expect("Failed to update config");
+        let _ = setup_or_get_test_signer();
+
+        let body = serde_json::to_string(&get_config().await.unwrap()).unwrap();
+
+        assert!(!body.contains("custom_price_source"));
+        assert!(!body.contains("SECRET"));
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_get_config_success() {
         let config = ConfigMockBuilder::new().build();
         state::update_config(config).expect("Failed to update config");

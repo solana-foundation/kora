@@ -897,6 +897,180 @@ mod tests {
         );
     }
 
+    const TEST_PRICE_KEY_ENV: &str = "KORA_TEST_CUSTOM_PRICE_API_KEY";
+
+    fn custom_price_source(
+        url: &str,
+        price_pointer: &str,
+    ) -> crate::config::CustomPriceSourceConfig {
+        crate::config::CustomPriceSourceConfig {
+            url: url.to_string(),
+            price_pointer: price_pointer.to_string(),
+            api_key_header: None,
+            api_key_env: None,
+        }
+    }
+
+    fn price_source_issues(
+        source: PriceSource,
+        custom: Option<crate::config::CustomPriceSourceConfig>,
+        max_price_staleness_slots: u64,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut config = ConfigMockBuilder::new().with_price_source(source).build();
+        config.validation.custom_price_source = custom;
+        config.validation.max_price_staleness_slots = max_price_staleness_slots;
+        let mut errors = Vec::new();
+        let mut warnings = Vec::new();
+        ConfigValidator::check_transaction_settings(&config, &mut errors, &mut warnings);
+        (errors, warnings)
+    }
+
+    fn custom_errors(custom: crate::config::CustomPriceSourceConfig) -> Vec<String> {
+        price_source_issues(PriceSource::Custom, Some(custom), 0).0
+    }
+
+    #[test]
+    #[serial]
+    fn test_coingecko_without_api_key_errors() {
+        std::env::remove_var("COINGECKO_API_KEY");
+        std::env::set_var("COINGECKO_DEMO_API_KEY", " ");
+
+        let (errors, _) = price_source_issues(PriceSource::CoinGecko, None, 0);
+        std::env::remove_var("COINGECKO_DEMO_API_KEY");
+
+        assert!(errors.iter().any(|e| e.contains("CoinGecko API key not found")), "{errors:?}");
+    }
+
+    #[test]
+    fn test_custom_without_config_table_errors() {
+        let (errors, _) = price_source_issues(PriceSource::Custom, None, 0);
+
+        assert!(errors.iter().any(|e| e.contains("requires [validation.custom_price_source]")));
+    }
+
+    #[test]
+    fn test_custom_config_table_with_other_source_warns() {
+        let custom = custom_price_source("https://prices.example.com/?ids={mints}", "/{mint}");
+
+        let (errors, warnings) = price_source_issues(PriceSource::Mock, Some(custom), 0);
+
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(warnings.iter().any(|w| w.contains("custom_price_source] is ignored")));
+    }
+
+    #[test]
+    fn test_custom_valid_config_has_no_errors_or_warnings() {
+        let custom =
+            custom_price_source("https://prices.example.com/v1?ids={mints}&key=abc", "/{mint}/usd");
+
+        let (errors, warnings) = price_source_issues(PriceSource::Custom, Some(custom), 0);
+
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(!warnings.iter().any(|w| w.contains("price")), "{warnings:?}");
+    }
+
+    #[test]
+    fn test_custom_url_needs_exactly_one_placeholder() {
+        for url in ["https://prices.example.com/", "https://prices.example.com/{mint}?ids={mints}"]
+        {
+            let errors = custom_errors(custom_price_source(url, "/{mint}"));
+
+            assert!(
+                errors.iter().any(|e| e.contains("exactly one of {mints} or {mint}")),
+                "{url}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_custom_url_must_be_http() {
+        for url in ["ftp://prices.example.com/{mint}", "not a url {mint}"] {
+            let errors = custom_errors(custom_price_source(url, "/{mint}"));
+
+            assert!(
+                errors.iter().any(|e| e.contains("custom_price_source.url")),
+                "{url}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_custom_plaintext_url_to_remote_host_warns() {
+        let remote =
+            custom_price_source("http://prices.example.com/?key=SECRET&ids={mints}", "/{mint}");
+        let loopback = custom_price_source("http://127.0.0.1:8080/{mint}", "/{mint}");
+
+        let (_, remote_warnings) = price_source_issues(PriceSource::Custom, Some(remote), 0);
+        let (_, loopback_warnings) = price_source_issues(PriceSource::Custom, Some(loopback), 0);
+
+        let warning = remote_warnings
+            .iter()
+            .find(|w| w.contains("without https"))
+            .expect("plaintext remote URL should warn");
+        assert!(warning.contains("prices.example.com"));
+        assert!(!warning.contains("SECRET"));
+        assert!(!loopback_warnings.iter().any(|w| w.contains("without https")));
+    }
+
+    #[test]
+    fn test_custom_price_pointer_must_be_rooted_and_use_mint() {
+        for pointer in ["{mint}/usd", "/data/usd"] {
+            let errors =
+                custom_errors(custom_price_source("https://prices.example.com/{mint}", pointer));
+
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains("price_pointer must start with / and contain {mint}")),
+                "{pointer}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_custom_api_key_header_and_env_must_be_paired() {
+        let mut custom = custom_price_source("https://prices.example.com/{mint}", "/{mint}");
+        custom.api_key_header = Some("x-api-key".to_string());
+
+        let errors = custom_errors(custom);
+
+        assert!(errors.iter().any(|e| e.contains("must be set together")), "{errors:?}");
+    }
+
+    #[test]
+    #[serial]
+    fn test_custom_api_key_env_must_be_set() {
+        std::env::remove_var(TEST_PRICE_KEY_ENV);
+        let mut custom = custom_price_source("https://prices.example.com/{mint}", "/{mint}");
+        custom.api_key_header = Some("x-api-key".to_string());
+        custom.api_key_env = Some(TEST_PRICE_KEY_ENV.to_string());
+
+        let errors = custom_errors(custom);
+
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains(&format!("{TEST_PRICE_KEY_ENV} environment variable not set"))),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn test_http_price_sources_reject_staleness_check() {
+        std::env::set_var("COINGECKO_API_KEY", "test-key");
+        let custom = custom_price_source("https://prices.example.com/{mint}", "/{mint}");
+
+        let (coingecko_errors, _) = price_source_issues(PriceSource::CoinGecko, None, 10);
+        let (custom_errors, _) = price_source_issues(PriceSource::Custom, Some(custom), 10);
+        std::env::remove_var("COINGECKO_API_KEY");
+
+        for errors in [coingecko_errors, custom_errors] {
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].contains("max_price_staleness_slots must be 0"));
+        }
+    }
+
     #[tokio::test]
     #[serial]
     async fn test_validate_with_result_empty_allowed_tokens_ok_when_free() {

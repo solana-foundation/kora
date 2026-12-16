@@ -1318,6 +1318,35 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_custom_price_source_table() {
+        let config = crate::tests::toml_mock::create_invalid_config(&validation_toml_with(
+            r#"
+            [validation.custom_price_source]
+            url = "https://prices.example.com/v1?ids={mints}"
+            price_pointer = "/{mint}/usd"
+            api_key_header = "x-api-key"
+            api_key_env = "PRICE_API_KEY"
+            "#,
+        ))
+        .expect("TOML with [validation.custom_price_source] should parse");
+
+        assert_eq!(
+            config.validation.custom_price_source,
+            Some(CustomPriceSourceConfig {
+                url: "https://prices.example.com/v1?ids={mints}".to_string(),
+                price_pointer: "/{mint}/usd".to_string(),
+                api_key_header: Some("x-api-key".to_string()),
+                api_key_env: Some("PRICE_API_KEY".to_string()),
+            })
+        );
+        assert!(crate::tests::toml_mock::create_invalid_config(&validation_toml_with(""))
+            .unwrap()
+            .validation
+            .custom_price_source
+            .is_none());
+    }
+
+    #[test]
     fn test_sponsor_only_programs_defaults_to_empty_and_parses_all() {
         let config = crate::tests::toml_mock::create_invalid_config(&validation_toml_with(""))
             .expect("TOML without sponsor_only_programs should parse");

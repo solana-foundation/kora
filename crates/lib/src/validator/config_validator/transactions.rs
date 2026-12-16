@@ -5,7 +5,7 @@ use crate::{
         BPF_LOADER_UPGRADEABLE_PROGRAM_ID, LIGHTHOUSE_PROGRAM_ID, LOADER_V4_PROGRAM_ID,
         STAKE_PROGRAM_ID, VOTE_PROGRAM_ID,
     },
-    oracle::PriceSource,
+    oracle::{http::HttpPriceOracle, PriceSource},
 };
 use solana_sdk::pubkey::Pubkey;
 use solana_system_interface::program::ID as SYSTEM_PROGRAM_ID;
@@ -58,6 +58,47 @@ impl ConfigValidator {
             errors.push(
                 "JUPITER_API_KEY environment variable not set. Required when price_source = Jupiter".to_string()
             );
+        }
+
+        match config.validation.price_source {
+            PriceSource::CoinGecko => {
+                if let Err(e) = HttpPriceOracle::coingecko() {
+                    errors.push(e.to_string());
+                }
+            }
+            PriceSource::Custom => match &config.validation.custom_price_source {
+                None => errors.push(
+                    "price_source = Custom requires [validation.custom_price_source]".to_string(),
+                ),
+                Some(custom) => match HttpPriceOracle::custom(custom) {
+                    Ok(oracle) => {
+                        if let Some(host) = oracle.plaintext_remote_host() {
+                            warnings.push(format!(
+                                "custom_price_source.url sends price requests to {host} without https"
+                            ));
+                        }
+                    }
+                    Err(e) => errors.push(e.to_string()),
+                },
+            },
+            PriceSource::Jupiter | PriceSource::Mock => {
+                if config.validation.custom_price_source.is_some() {
+                    warnings.push(
+                        "[validation.custom_price_source] is ignored unless price_source = Custom"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+
+        if matches!(config.validation.price_source, PriceSource::CoinGecko | PriceSource::Custom)
+            && config.validation.max_price_staleness_slots > 0
+        {
+            errors.push(format!(
+                "max_price_staleness_slots must be 0 when price_source = {:?}: it returns prices \
+                 without a block id, so every price would be rejected as stale",
+                config.validation.price_source
+            ));
         }
 
         if config.validation.allow_durable_transactions {

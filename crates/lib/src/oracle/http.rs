@@ -9,7 +9,7 @@ use reqwest::{
 use rust_decimal::Decimal;
 use serde_json::Value;
 use std::collections::HashMap;
-use url::Url;
+use url::{Host, Url};
 
 const HTTP_ORACLE_DEFAULT_CONFIDENCE: f64 = 0.95;
 
@@ -137,6 +137,17 @@ impl HttpPriceOracle {
         Url::parse(&sample).map_err(|_| {
             KoraError::ConfigError("custom_price_source.url is not a valid URL".to_string())
         })
+    }
+
+    pub(crate) fn plaintext_remote_host(&self) -> Option<String> {
+        let url = Self::sample_url(&self.url).ok()?;
+        let loopback = match url.host()? {
+            Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+            Host::Ipv4(ip) => ip.is_loopback(),
+            Host::Ipv6(ip) => ip.is_loopback(),
+        };
+        (url.scheme() != "https" && !loopback)
+            .then(|| url.host_str().unwrap_or_default().to_string())
     }
 
     async fn fetch_json(&self, client: &Client, url: &str) -> Result<Value, KoraError> {
