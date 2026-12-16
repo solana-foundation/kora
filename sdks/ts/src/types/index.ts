@@ -256,7 +256,7 @@ export interface GetPaymentInstructionResponse {
     signer_address: string;
 }
 
-export type PriceSource = 'Jupiter' | 'Mock';
+export type PriceSource = 'Jupiter' | 'CoinGecko' | 'Custom' | 'Mock';
 
 /**
  * Validation configuration for the Kora server.
