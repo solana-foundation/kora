@@ -1,9 +1,8 @@
-use super::{PriceOracle, PriceSource, TokenPrice};
+use super::{validate_usd_price, PriceOracle, PriceSource, TokenPrice};
 use crate::{
     constant::{JUPITER_API_URL, SOL_MINT},
     error::KoraError,
     sanitize_error,
-    validator::math_validator,
 };
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
@@ -15,9 +14,6 @@ use std::{collections::HashMap, sync::Arc};
 const JUPITER_AUTH_HEADER: &str = "x-api-key";
 
 const JUPITER_DEFAULT_CONFIDENCE: f64 = 0.95;
-
-const MAX_REASONABLE_PRICE: f64 = 1_000_000.0;
-const MIN_REASONABLE_PRICE: f64 = 0.000_000_001;
 
 static GLOBAL_JUPITER_API_KEY: Lazy<Arc<RwLock<Option<String>>>> =
     Lazy::new(|| Arc::new(RwLock::new(None)));
@@ -96,41 +92,6 @@ impl PriceOracle for JupiterPriceOracle {
 }
 
 impl JupiterPriceOracle {
-    fn validate_price_data(price_data: &JupiterPriceData, mint: &str) -> Result<(), KoraError> {
-        let price = price_data.usd_price;
-
-        math_validator::validate_division(price)?;
-
-        // Sanity check: price should be within reasonable bounds
-        if price > MAX_REASONABLE_PRICE {
-            log::error!(
-                "Price data for mint {} exceeds reasonable bounds: {} > {}",
-                mint,
-                price,
-                MAX_REASONABLE_PRICE
-            );
-            return Err(KoraError::RpcError(format!(
-                "Price data for mint {} exceeds reasonable bounds",
-                mint
-            )));
-        }
-
-        if price < MIN_REASONABLE_PRICE {
-            log::error!(
-                "Price data for mint {} below reasonable bounds: {} < {}",
-                mint,
-                price,
-                MIN_REASONABLE_PRICE
-            );
-            return Err(KoraError::RpcError(format!(
-                "Price data for mint {} below reasonable bounds",
-                mint
-            )));
-        }
-
-        Ok(())
-    }
-
     async fn fetch_prices_from_url(
         &self,
         client: &Client,
@@ -177,12 +138,12 @@ impl JupiterPriceOracle {
             .get(SOL_MINT)
             .ok_or_else(|| KoraError::RpcError("No SOL price data from Jupiter".to_string()))?;
 
-        Self::validate_price_data(sol_price, SOL_MINT)?;
+        validate_usd_price(sol_price.usd_price, SOL_MINT)?;
 
         let mut result = HashMap::new();
         for mint_address in mint_addresses {
             if let Some(price_data) = jupiter_response.get(mint_address.as_str()) {
-                Self::validate_price_data(price_data, mint_address)?;
+                validate_usd_price(price_data.usd_price, mint_address)?;
 
                 // Convert f64 USD prices to Decimal at API boundary
                 let token_usd =

@@ -1,6 +1,7 @@
 use crate::{
     error::KoraError,
     oracle::{jupiter::JupiterPriceOracle, utils::OracleUtil},
+    validator::math_validator,
 };
 #[cfg(test)]
 use mockall::automock;
@@ -54,6 +55,41 @@ pub struct RetryingPriceOracle {
     max_retries: u32,
     base_delay: Duration,
     oracle: Arc<dyn PriceOracle + Send + Sync>,
+}
+
+const MAX_REASONABLE_PRICE: f64 = 1_000_000.0;
+const MIN_REASONABLE_PRICE: f64 = 0.000_000_001;
+
+pub(crate) fn validate_usd_price(price: f64, mint: &str) -> Result<(), KoraError> {
+    math_validator::validate_division(price)?;
+
+    if price > MAX_REASONABLE_PRICE {
+        log::error!(
+            "Price data for mint {} exceeds reasonable bounds: {} > {}",
+            mint,
+            price,
+            MAX_REASONABLE_PRICE
+        );
+        return Err(KoraError::RpcError(format!(
+            "Price data for mint {} exceeds reasonable bounds",
+            mint
+        )));
+    }
+
+    if price < MIN_REASONABLE_PRICE {
+        log::error!(
+            "Price data for mint {} below reasonable bounds: {} < {}",
+            mint,
+            price,
+            MIN_REASONABLE_PRICE
+        );
+        return Err(KoraError::RpcError(format!(
+            "Price data for mint {} below reasonable bounds",
+            mint
+        )));
+    }
+
+    Ok(())
 }
 
 const ORACLE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
