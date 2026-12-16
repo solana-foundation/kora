@@ -1120,7 +1120,6 @@ mod tests {
         assert_eq!(result[0].lamports, acc1.lamports);
         assert_eq!(result[1].lamports, acc2.lamports);
 
-        // A payment read must bypass warm entries and write the new snapshot through.
         let mut changed = acc1.clone();
         changed.lamports += 1;
         let rpc_client = RpcMockBuilder::new()

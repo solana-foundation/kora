@@ -459,7 +459,6 @@ mod tests {
             .with_blockhash()
             .with_simulation()
             .with_epoch_info_mock()
-            // Fee estimation and payment validation each read the pre-bundle accounts.
             .with_multiple_accounts_info(vec![Some(sender_ata_account.clone()), None])
             .with_multiple_accounts_info(vec![Some(sender_ata_account.clone()), None])
             .build_with_sequential_accounts(vec![

@@ -1477,7 +1477,6 @@ mod tests_token {
                 TokenAccountMockBuilder::new().with_mint(&mint).with_owner(&owner).build(),
             ));
         }
-        // The shared destination appears once, immediately after the first source.
         accounts.insert(
             1,
             Some(TokenAccountMockBuilder::new().with_mint(&mint).with_owner(&payer).build()),

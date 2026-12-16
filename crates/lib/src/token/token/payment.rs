@@ -21,8 +21,12 @@ use std::collections::{HashMap, HashSet};
 
 use super::{PaymentLamportTotals, TokenUtil};
 
-/// Owner, mint, whether the account already exists, and close authority.
-type TokenAccountInfo = (Pubkey, Pubkey, bool, Option<Pubkey>);
+struct TokenAccountInfo {
+    owner: Pubkey,
+    mint: Pubkey,
+    exists: bool,
+    close_authority: Option<Pubkey>,
+}
 
 pub(crate) struct KoraTokenTransfer {
     pub source_address: Pubkey,
@@ -174,12 +178,22 @@ impl TokenUtil {
     ) -> Result<Option<TokenAccountInfo>, KoraError> {
         let Some(account) = account else {
             return Ok(Self::find_ata_creation_for_destination(all_instructions, account_address)
-                .map(|(wallet_owner, ata_mint)| (wallet_owner, ata_mint, false, None)));
+                .map(|(owner, mint)| TokenAccountInfo {
+                    owner,
+                    mint,
+                    exists: false,
+                    close_authority: None,
+                }));
         };
         let token_state = token_program
             .unpack_token_account(&account.data)
             .map_err(|e| KoraError::InvalidTransaction(format!("Invalid token account: {e}")))?;
-        Ok(Some((token_state.owner(), token_state.mint(), true, token_state.close_authority())))
+        Ok(Some(TokenAccountInfo {
+            owner: token_state.owner(),
+            mint: token_state.mint(),
+            exists: true,
+            close_authority: token_state.close_authority(),
+        }))
     }
 
     async fn resolve_token_account_owner_and_mint(
@@ -313,7 +327,6 @@ impl TokenUtil {
         let mut vetted_transfers = Self::vetted_token_transfers(config, transaction_resolved)?;
         let mut transfers = Vec::new();
 
-        // Fetch each address once per pass, but evaluate every transfer in instruction order.
         let mut keys = Vec::new();
         let mut indices = HashMap::new();
         for instruction in instructions {
@@ -362,9 +375,12 @@ impl TokenUtil {
                 let destination_account_info = resolve(destination_address)?;
 
                 let is_inflow = match &destination_account_info {
-                    Some((account_owner, destination_mint, _, close_authority))
-                        if account_owner == kora_owner =>
-                    {
+                    Some(TokenAccountInfo {
+                        owner: account_owner,
+                        mint: destination_mint,
+                        close_authority,
+                        ..
+                    }) if account_owner == kora_owner => {
                         let stable = Self::is_stable_payment_destination(
                             config,
                             destination_address,
@@ -399,15 +415,18 @@ impl TokenUtil {
                 };
                 let is_outflow = source_account_info
                     .as_ref()
-                    .map(|(account_owner, _, _, _)| account_owner == kora_owner)
+                    .map(|info| info.owner == *kora_owner)
                     .unwrap_or(false);
 
                 if !is_inflow && !is_outflow {
                     continue;
                 }
 
-                if let (None, Some((_, source_mint, _, _)), Some((_, destination_mint, _, _))) =
-                    (mint, &source_account_info, &destination_account_info)
+                if let (
+                    None,
+                    Some(TokenAccountInfo { mint: source_mint, .. }),
+                    Some(TokenAccountInfo { mint: destination_mint, .. }),
+                ) = (mint, &source_account_info, &destination_account_info)
                 {
                     if source_mint != destination_mint {
                         return Err(KoraError::InvalidTransaction(format!(
@@ -418,8 +437,8 @@ impl TokenUtil {
                 }
 
                 let token_mint = mint
-                    .or(source_account_info.as_ref().map(|(_, token_mint, _, _)| *token_mint))
-                    .or(destination_account_info.as_ref().map(|(_, token_mint, _, _)| *token_mint))
+                    .or(source_account_info.as_ref().map(|info| info.mint))
+                    .or(destination_account_info.as_ref().map(|info| info.mint))
                     .ok_or_else(|| {
                         KoraError::InvalidTransaction(
                             "Unable to resolve token mint for payment transfer".to_string(),
@@ -435,10 +454,10 @@ impl TokenUtil {
                     source_address: *source_address,
                     destination_address: *destination_address,
                     existing_source_owner: source_account_info
-                        .filter(|(_, _, exists, _)| *exists)
-                        .map(|(source_owner, _, _, _)| source_owner),
+                        .filter(|info| info.exists)
+                        .map(|info| info.owner),
                     destination_exists: destination_account_info
-                        .map(|(_, _, exists, _)| exists)
+                        .map(|info| info.exists)
                         .unwrap_or(false),
                     authority: *owner,
                     multisig_signers: multisig_signers.clone(),
@@ -546,9 +565,8 @@ impl TokenUtil {
             });
         }
 
-        let all_instructions = bundle_instructions
-            .map(|instructions| instructions.to_vec())
-            .unwrap_or_else(|| transaction_resolved.all_instructions().to_vec());
+        let all_instructions =
+            bundle_instructions.unwrap_or_else(|| transaction_resolved.all_instructions());
         for instruction in transaction_resolved
             .get_or_parse_spl_instructions()?
             .get(&ParsedSPLInstructionType::SplTokenBurn)
@@ -567,14 +585,15 @@ impl TokenUtil {
                 } else {
                     Box::new(TokenProgram::new())
                 };
-                let Some((owner, source_mint, _, _)) = Self::resolve_token_account_owner_and_mint(
-                    config,
-                    rpc_client,
-                    token_program.as_ref(),
-                    source_address,
-                    &all_instructions,
-                )
-                .await?
+                let Some(TokenAccountInfo { owner, mint: source_mint, .. }) =
+                    Self::resolve_token_account_owner_and_mint(
+                        config,
+                        rpc_client,
+                        token_program.as_ref(),
+                        source_address,
+                        all_instructions,
+                    )
+                    .await?
                 else {
                     continue;
                 };
@@ -607,10 +626,10 @@ impl TokenUtil {
                 rpc_client,
                 &Token2022Program::new(),
                 &source,
-                &all_instructions,
+                all_instructions,
             )
             .await?
-            .map(|(owner, _, _, _)| owner);
+            .map(|info| info.owner);
             if source_owner == Some(*expected_destination_owner) {
                 return Err(KoraError::InvalidTransaction(format!(
                     "Permissioned burn from Kora token account {source} is not supported"
