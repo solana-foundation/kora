@@ -1,6 +1,7 @@
 use base64::{self, engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use solana_client::{nonblocking::rpc_client::RpcClient, rpc_request::RpcRequest};
+use solana_rpc_client::mock_sender::MocksMap;
 use solana_sdk::{account::Account, pubkey::Pubkey};
 use std::{collections::HashMap, sync::Arc};
 
@@ -10,7 +11,7 @@ pub const DEFAULT_LOCAL_RPC_URL: &str = "http://localhost:8899";
 
 /// Builder for creating mock RPC clients with different responses
 pub struct RpcMockBuilder {
-    mocks: HashMap<RpcRequest, Value>,
+    mocks: MocksMap,
 }
 
 impl Default for RpcMockBuilder {
@@ -21,7 +22,7 @@ impl Default for RpcMockBuilder {
 
 impl RpcMockBuilder {
     pub fn new() -> Self {
-        Self { mocks: HashMap::new() }
+        Self { mocks: MocksMap::default() }
     }
 
     pub fn with_account_info(mut self, account: &Account) -> Self {
@@ -109,7 +110,9 @@ impl RpcMockBuilder {
     }
 
     pub fn with_custom_mocks(mut self, extra_mocks: HashMap<RpcRequest, Value>) -> Self {
-        self.mocks.extend(extra_mocks);
+        for (request, response) in extra_mocks {
+            self.mocks.insert(request, response);
+        }
         self
     }
 
@@ -181,11 +184,9 @@ impl RpcMockBuilder {
     }
 
     pub fn build_with_sequential_account_responses(
-        self,
+        mut self,
         accounts: Vec<Option<&Account>>,
     ) -> Arc<RpcClient> {
-        let mut entries: Vec<(RpcRequest, Value)> = self.mocks.into_iter().collect();
-
         for account in accounts {
             let value = account.map(|account| {
                 json!({
@@ -196,20 +197,17 @@ impl RpcMockBuilder {
                     "rentEpoch": account.rent_epoch
                 })
             });
-            entries.push((
+            self.mocks.insert(
                 RpcRequest::GetAccountInfo,
                 json!({ "context": { "slot": 1 }, "value": value }),
-            ));
+            );
         }
 
-        Arc::new(RpcClient::new_mock_with_mocks_map(
-            DEFAULT_LOCAL_RPC_URL.to_string(),
-            entries.into_iter().collect(),
-        ))
+        self.build()
     }
 
     pub fn build(self) -> Arc<RpcClient> {
-        Arc::new(RpcClient::new_mock_with_mocks(DEFAULT_LOCAL_RPC_URL.to_string(), self.mocks))
+        Arc::new(RpcClient::new_mock_with_mocks_map(DEFAULT_LOCAL_RPC_URL, self.mocks))
     }
 }
 

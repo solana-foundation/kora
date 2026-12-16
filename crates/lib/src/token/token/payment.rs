@@ -15,11 +15,14 @@ use crate::{
     CacheUtil,
 };
 use solana_client::nonblocking::rpc_client::RpcClient;
-use solana_sdk::{instruction::Instruction, pubkey::Pubkey};
+use solana_sdk::{account::Account, instruction::Instruction, pubkey::Pubkey};
 use spl_associated_token_account_interface::address::get_associated_token_address_with_program_id;
 use std::collections::{HashMap, HashSet};
 
 use super::{PaymentLamportTotals, TokenUtil};
+
+/// Owner, mint, whether the account already exists, and close authority.
+type TokenAccountInfo = (Pubkey, Pubkey, bool, Option<Pubkey>);
 
 pub(crate) struct KoraTokenTransfer {
     pub source_address: Pubkey,
@@ -163,36 +166,36 @@ impl TokenUtil {
         Ok(())
     }
 
-    pub(crate) async fn resolve_token_account_owner_and_mint(
+    fn token_account_info(
+        token_program: &dyn TokenInterface,
+        account_address: &Pubkey,
+        account: Option<&Account>,
+        all_instructions: &[Instruction],
+    ) -> Result<Option<TokenAccountInfo>, KoraError> {
+        let Some(account) = account else {
+            return Ok(Self::find_ata_creation_for_destination(all_instructions, account_address)
+                .map(|(wallet_owner, ata_mint)| (wallet_owner, ata_mint, false, None)));
+        };
+        let token_state = token_program
+            .unpack_token_account(&account.data)
+            .map_err(|e| KoraError::InvalidTransaction(format!("Invalid token account: {e}")))?;
+        Ok(Some((token_state.owner(), token_state.mint(), true, token_state.close_authority())))
+    }
+
+    async fn resolve_token_account_owner_and_mint(
         config: &Config,
         rpc_client: &RpcClient,
         token_program: &dyn TokenInterface,
         account_address: &Pubkey,
         all_instructions: &[Instruction],
-    ) -> Result<Option<(Pubkey, Pubkey, bool, Option<Pubkey>)>, KoraError> {
-        match CacheUtil::get_account(config, rpc_client, account_address, true).await {
-            Ok(account) => {
-                let token_state =
-                    token_program.unpack_token_account(&account.data).map_err(|e| {
-                        KoraError::InvalidTransaction(format!("Invalid token account: {e}"))
-                    })?;
-
-                Ok(Some((
-                    token_state.owner(),
-                    token_state.mint(),
-                    true,
-                    token_state.close_authority(),
-                )))
-            }
-            Err(e) => {
-                if matches!(e, KoraError::AccountNotFound(_)) {
-                    Ok(Self::find_ata_creation_for_destination(all_instructions, account_address)
-                        .map(|(wallet_owner, ata_mint)| (wallet_owner, ata_mint, false, None)))
-                } else {
-                    Err(KoraError::RpcError(e.to_string()))
-                }
-            }
-        }
+    ) -> Result<Option<TokenAccountInfo>, KoraError> {
+        let account = match CacheUtil::get_account(config, rpc_client, account_address, true).await
+        {
+            Ok(account) => Some(account),
+            Err(KoraError::AccountNotFound(_)) => None,
+            Err(e) => return Err(KoraError::RpcError(e.to_string())),
+        };
+        Self::token_account_info(token_program, account_address, account.as_ref(), all_instructions)
     }
 
     /// Whether a payment into `destination` counts: nobody but a separate payment address may be
@@ -299,17 +302,38 @@ impl TokenUtil {
         fee_payer: &Pubkey,
         bundle_instructions: Option<&[Instruction]>,
     ) -> Result<Vec<KoraTokenTransfer>, KoraError> {
-        let all_instructions = bundle_instructions
-            .map(|instructions| instructions.to_vec())
-            .unwrap_or_else(|| transaction_resolved.all_instructions().to_vec());
+        let Some(instructions) = transaction_resolved
+            .get_or_parse_spl_instructions()?
+            .get(&ParsedSPLInstructionType::SplTokenTransfer)
+        else {
+            return Ok(Vec::new());
+        };
+        let all_instructions =
+            bundle_instructions.unwrap_or_else(|| transaction_resolved.all_instructions());
         let mut vetted_transfers = Self::vetted_token_transfers(config, transaction_resolved)?;
         let mut transfers = Vec::new();
 
-        for instruction in transaction_resolved
-            .get_or_parse_spl_instructions()?
-            .get(&ParsedSPLInstructionType::SplTokenTransfer)
-            .unwrap_or(&vec![])
-        {
+        // Fetch each address once per pass, but evaluate every transfer in instruction order.
+        let mut keys = Vec::new();
+        let mut indices = HashMap::new();
+        for instruction in instructions {
+            if let ParsedSPLInstructionData::SplTokenTransfer {
+                source_address,
+                destination_address,
+                ..
+            } = instruction
+            {
+                for key in [source_address, destination_address] {
+                    indices.entry(*key).or_insert_with(|| {
+                        keys.push(*key);
+                        keys.len() - 1
+                    });
+                }
+            }
+        }
+        let accounts = CacheUtil::refresh_multiple_accounts(config, rpc_client, &keys).await?;
+
+        for instruction in instructions {
             if let ParsedSPLInstructionData::SplTokenTransfer {
                 source_address,
                 destination_address,
@@ -326,22 +350,16 @@ impl TokenUtil {
                     Box::new(TokenProgram::new())
                 };
 
-                let source_account_info = Self::resolve_token_account_owner_and_mint(
-                    config,
-                    rpc_client,
-                    token_program.as_ref(),
-                    source_address,
-                    &all_instructions,
-                )
-                .await?;
-                let destination_account_info = Self::resolve_token_account_owner_and_mint(
-                    config,
-                    rpc_client,
-                    token_program.as_ref(),
-                    destination_address,
-                    &all_instructions,
-                )
-                .await?;
+                let resolve = |address: &Pubkey| {
+                    Self::token_account_info(
+                        token_program.as_ref(),
+                        address,
+                        accounts[indices[address]].as_ref(),
+                        all_instructions,
+                    )
+                };
+                let source_account_info = resolve(source_address)?;
+                let destination_account_info = resolve(destination_address)?;
 
                 let is_inflow = match &destination_account_info {
                     Some((account_owner, destination_mint, _, close_authority))
