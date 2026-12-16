@@ -81,14 +81,16 @@ impl ConfigValidator {
                     Err(e) => errors.push(e.to_string()),
                 },
             },
-            PriceSource::Jupiter | PriceSource::Mock => {
-                if config.validation.custom_price_source.is_some() {
-                    warnings.push(
-                        "[validation.custom_price_source] is ignored unless price_source = Custom"
-                            .to_string(),
-                    );
-                }
-            }
+            PriceSource::Jupiter | PriceSource::Mock => {}
+        }
+
+        if config.validation.price_source != PriceSource::Custom
+            && config.validation.custom_price_source.is_some()
+        {
+            warnings.push(
+                "[validation.custom_price_source] is ignored unless price_source = Custom"
+                    .to_string(),
+            );
         }
 
         if matches!(config.validation.price_source, PriceSource::CoinGecko | PriceSource::Custom)

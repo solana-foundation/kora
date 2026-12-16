@@ -949,13 +949,20 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn test_custom_config_table_with_other_source_warns() {
-        let custom = custom_price_source("https://prices.example.com/?ids={mints}", "/{mint}");
+        std::env::set_var("COINGECKO_API_KEY", "test-key");
+        for source in [PriceSource::Mock, PriceSource::Jupiter, PriceSource::CoinGecko] {
+            let custom = custom_price_source("https://prices.example.com/?ids={mints}", "/{mint}");
 
-        let (errors, warnings) = price_source_issues(PriceSource::Mock, Some(custom), 0);
+            let (_, warnings) = price_source_issues(source.clone(), Some(custom), 0);
 
-        assert!(errors.is_empty(), "{errors:?}");
-        assert!(warnings.iter().any(|w| w.contains("custom_price_source] is ignored")));
+            assert!(
+                warnings.iter().any(|w| w.contains("custom_price_source] is ignored")),
+                "{source:?}: {warnings:?}"
+            );
+        }
+        std::env::remove_var("COINGECKO_API_KEY");
     }
 
     #[test]
