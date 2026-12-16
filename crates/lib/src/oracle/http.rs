@@ -318,6 +318,29 @@ mod tests {
             .await
     }
 
+    #[tokio::test]
+    async fn test_shared_client_sends_kora_user_agent() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("GET", "/prices")
+            .match_query(Matcher::Any)
+            .match_header("user-agent", Matcher::Regex("^kora/".into()))
+            .with_body(batch_body("100.0", "1.0"))
+            .create_async()
+            .await;
+        let oracle = crate::oracle::RetryingPriceOracle::new(
+            1,
+            std::time::Duration::from_millis(1),
+            std::sync::Arc::new(custom_oracle(
+                format!("{}/prices?ids={{mints}}", server.url()),
+                "/{mint}/usd",
+            )),
+        );
+
+        oracle.get_token_price(TOKEN_MINT).await.unwrap();
+        mock.assert_async().await;
+    }
+
     async fn fetch_token_price(
         server: &Server,
         oracle_auth: Option<(&str, &str)>,

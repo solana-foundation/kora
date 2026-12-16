@@ -128,6 +128,7 @@ impl RetryingPriceOracle {
         let client = Client::builder()
             .connect_timeout(ORACLE_CONNECT_TIMEOUT)
             .timeout(ORACLE_REQUEST_TIMEOUT)
+            .user_agent(concat!("kora/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("Failed to build reqwest client");
         Self { client, max_retries, base_delay, oracle }
