@@ -4040,7 +4040,7 @@ dependencies = [
  "litesvm",
  "serde",
  "serde_json",
- "solana-address-lookup-table-interface",
+ "solana-address-lookup-table-interface 4.0.0",
  "solana-client",
  "solana-loader-v3-interface 6.1.1",
  "solana-loader-v4-interface",
@@ -4094,7 +4094,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
- "solana-address-lookup-table-interface",
+ "solana-address-lookup-table-interface 4.0.0",
  "solana-client",
  "solana-commitment-config",
  "solana-compute-budget",
@@ -4253,7 +4253,7 @@ dependencies = [
  "log",
  "solana-account 4.7.0",
  "solana-address 2.7.0",
- "solana-address-lookup-table-interface",
+ "solana-address-lookup-table-interface 3.2.0",
  "solana-builtins",
  "solana-clock 3.2.1",
  "solana-compute-budget",
@@ -4950,7 +4950,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.12.1",
+ "itertools 0.14.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -6140,7 +6140,7 @@ dependencies = [
  "serde_json",
  "solana-account 4.7.0",
  "solana-account-decoder-client-types",
- "solana-address-lookup-table-interface",
+ "solana-address-lookup-table-interface 3.2.0",
  "solana-clock 3.2.1",
  "solana-config-interface",
  "solana-epoch-schedule",
@@ -6248,6 +6248,24 @@ dependencies = [
  "solana-pubkey 4.3.0",
  "solana-sdk-ids",
  "solana-slot-hashes 3.2.0",
+]
+
+[[package]]
+name = "solana-address-lookup-table-interface"
+version = "4.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29c09d0da218d985406ed11c1c84169fc9e02e61a5a0012398026b329b9af608"
+dependencies = [
+ "bincode",
+ "bytemuck",
+ "serde",
+ "serde_derive",
+ "solana-clock 4.0.0",
+ "solana-instruction 4.0.0",
+ "solana-instruction-error 3.1.0",
+ "solana-pubkey 4.3.0",
+ "solana-sdk-ids",
+ "solana-slot-hashes 4.0.0",
 ]
 
 [[package]]
@@ -8599,7 +8617,7 @@ dependencies = [
  "serde",
  "serde_json",
  "solana-account-decoder",
- "solana-address-lookup-table-interface",
+ "solana-address-lookup-table-interface 3.2.0",
  "solana-clock 3.2.1",
  "solana-entry",
  "solana-hash 4.6.0",

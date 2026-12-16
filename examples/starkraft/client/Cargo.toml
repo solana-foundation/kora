@@ -19,15 +19,15 @@ stark-verifier = { git = "https://github.com/blueshift-gg/starkraft", rev = "447
 stark-solver = { git = "https://github.com/blueshift-gg/starkraft", rev = "447769e3bcf8faa72374bd6f17f6032a1df48454" }
 starkraft-registry = { git = "https://github.com/blueshift-gg/starkraft", rev = "447769e3bcf8faa72374bd6f17f6032a1df48454", features = ["no-entrypoint"] }
 starkraft-verifier-interface = { git = "https://github.com/blueshift-gg/starkraft", rev = "447769e3bcf8faa72374bd6f17f6032a1df48454", features = ["alloc"] }
-solana-commitment-config = "3.1"
+solana-commitment-config = "3.1.1"
 solana-hash = "4.7"
 solana-instruction = "4"
-solana-keypair = "4"
+solana-keypair = "4.0.1"
 solana-message = "5.1"
-solana-pubkey = "4"
+solana-pubkey = "4.4.0"
 solana-rpc-client = "4.4.1"
 solana-rpc-client-api = "4.4.1"
-solana-signature = "3.5"
+solana-signature = "3.6.0"
 solana-signer = "4"
 solana-transaction = { version = "5.1", features = ["wincode", "serde"] }
 wincode = "0.6"
