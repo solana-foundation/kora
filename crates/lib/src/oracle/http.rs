@@ -216,11 +216,9 @@ impl HttpPriceOracle {
             }
             PriceUrl::PerMint(url) => {
                 for mint in mints {
-                    if !prices.contains_key(*mint) {
-                        let body =
-                            self.fetch_json(client, &url.replace(MINT_PLACEHOLDER, mint)).await?;
-                        prices.insert(mint.to_string(), self.read_usd_price(&body, mint)?);
-                    }
+                    let body =
+                        self.fetch_json(client, &url.replace(MINT_PLACEHOLDER, mint)).await?;
+                    prices.insert(mint.to_string(), self.read_usd_price(&body, mint)?);
                 }
             }
         }
@@ -255,7 +253,11 @@ impl PriceOracle for HttpPriceOracle {
         }
 
         let mut mints = vec![SOL_MINT];
-        mints.extend(mint_addresses.iter().map(String::as_str));
+        for mint in mint_addresses {
+            if !mints.contains(&mint.as_str()) {
+                mints.push(mint);
+            }
+        }
         let usd_prices = self.fetch_usd_prices(client, &mints).await?;
 
         let sol_usd = Decimal::from_f64_retain(usd_prices[SOL_MINT]).ok_or_else(|| {
@@ -374,6 +376,24 @@ mod tests {
         sol.assert_async().await;
         token.assert_async().await;
         assert_eq!(price.price, Decimal::new(25, 3));
+    }
+
+    #[tokio::test]
+    async fn test_sol_is_requested_once() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("GET", "/prices")
+            .match_query(Matcher::UrlEncoded("ids".into(), SOL_MINT.into()))
+            .with_body(format!(r#"{{"{SOL_MINT}":{{"usd":100}}}}"#))
+            .expect(1)
+            .create_async()
+            .await;
+        let oracle = custom_oracle(format!("{}/prices?ids={{mints}}", server.url()), "/{mint}/usd");
+
+        let price = oracle.get_price(&Client::new(), SOL_MINT).await.unwrap();
+
+        mock.assert_async().await;
+        assert_eq!(price.price, Decimal::ONE);
     }
 
     #[tokio::test]
