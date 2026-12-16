@@ -1080,12 +1080,12 @@ mod tests_token {
         let mut transaction_resolved =
             TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
 
-        let rpc_client = RpcMockBuilder::new().build_with_sequential_accounts(vec![
-            &source_account,
-            &destination_account,
-            &mint_account,
-            &source_account,
-        ]);
+        let rpc_client = RpcMockBuilder::new()
+            .with_multiple_accounts_info(vec![
+                Some(source_account.clone()),
+                Some(destination_account),
+            ])
+            .build_with_sequential_accounts(vec![&mint_account, &source_account]);
 
         let result = TokenUtil::calculate_payment_lamport_totals(
             &config,
@@ -1448,6 +1448,56 @@ mod tests_token {
     }
 
     #[tokio::test]
+    async fn test_payment_transfers_share_one_batch_and_keep_source_owners_in_order() {
+        let config = ConfigMockBuilder::new().with_cache_enabled(false).build();
+        let payer = Pubkey::new_unique();
+        let destination = Pubkey::new_unique();
+        let mint = Pubkey::from_str(USDC_DEVNET_MINT).unwrap();
+        let mut instructions = Vec::new();
+        let mut accounts = Vec::new();
+        let mut owners = Vec::new();
+
+        for amount in 1..=5 {
+            let owner = Pubkey::new_unique();
+            owners.push(owner);
+            instructions.push(
+                spl_token_interface::instruction::transfer_checked(
+                    &spl_token_interface::id(),
+                    &Pubkey::new_unique(),
+                    &mint,
+                    &destination,
+                    &owner,
+                    &[],
+                    amount,
+                    6,
+                )
+                .unwrap(),
+            );
+            accounts.push(Some(
+                TokenAccountMockBuilder::new().with_mint(&mint).with_owner(&owner).build(),
+            ));
+        }
+        accounts.insert(
+            1,
+            Some(TokenAccountMockBuilder::new().with_mint(&mint).with_owner(&payer).build()),
+        );
+        let client = RpcMockBuilder::new().with_multiple_accounts_info(accounts).build();
+        let message = VersionedMessage::Legacy(Message::new(&instructions, Some(&payer)));
+        let mut tx = TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+
+        let transfers =
+            TokenUtil::find_kora_token_transfers(&config, &mut tx, &client, &payer, &payer, None)
+                .await
+                .unwrap();
+        assert_eq!(transfers.len(), owners.len());
+        for (index, (transfer, owner)) in transfers.iter().zip(owners).enumerate() {
+            assert_eq!(transfer.existing_source_owner, Some(owner));
+            assert_eq!(transfer.amount, index as u64 + 1);
+            assert!(transfer.is_inflow && !transfer.is_outflow);
+        }
+    }
+
+    #[tokio::test]
     async fn test_calculate_payment_lamport_totals_batches_duplicate_mints() {
         let _lock = ConfigMockBuilder::new().with_cache_enabled(false).build_and_setup();
 
@@ -1497,13 +1547,10 @@ mod tests_token {
         let mut transaction_resolved =
             TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
 
-        let rpc_client = RpcMockBuilder::new().build_with_sequential_accounts(vec![
-            &source_account,
-            &destination_account,
-            &source_account,
-            &destination_account,
-            &mint_account,
-        ]);
+        let rpc_client = RpcMockBuilder::new()
+            .with_multiple_accounts_info(vec![Some(source_account), Some(destination_account)])
+            .with_account_info(&mint_account)
+            .build();
 
         let mut mock_oracle = crate::oracle::MockPriceOracle::new();
         mock_oracle.expect_get_prices().times(1).returning(|_, mint_addresses| {
@@ -1661,12 +1708,12 @@ mod tests_token {
         let mut transaction_resolved =
             TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
 
-        let rpc_client = RpcMockBuilder::new().build_with_sequential_accounts(vec![
-            &source_account,
-            &destination_account,
-            &destination_account,
-            &mint_account,
-        ]);
+        let rpc_client = RpcMockBuilder::new()
+            .with_multiple_accounts_info(vec![
+                Some(source_account),
+                Some(destination_account.clone()),
+            ])
+            .build_with_sequential_accounts(vec![&destination_account, &mint_account]);
 
         let mut mock_oracle = crate::oracle::MockPriceOracle::new();
         mock_oracle.expect_get_prices().times(1).returning(|_, mint_addresses| {
@@ -1752,7 +1799,8 @@ mod tests_token {
             TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
 
         let rpc_client = RpcMockBuilder::new()
-            .build_with_sequential_accounts(vec![&source_account, &destination_account]);
+            .with_multiple_accounts_info(vec![Some(source_account), Some(destination_account)])
+            .build();
 
         let mut config = get_config().unwrap();
         config.kora.cache.enabled = false;
@@ -1845,7 +1893,8 @@ mod tests_token {
         let mut transaction_resolved =
             TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
         let rpc_client = RpcMockBuilder::new()
-            .build_with_sequential_accounts(vec![&source_account, &destination_account]);
+            .with_multiple_accounts_info(vec![Some(source_account), Some(destination_account)])
+            .build();
 
         let mut config = get_config().unwrap();
         config.kora.cache.enabled = false;
@@ -1905,7 +1954,8 @@ mod tests_token {
         transaction_resolved.push_inner_instruction(0, Some(0), payment).unwrap();
 
         let rpc_client = RpcMockBuilder::new()
-            .build_with_sequential_accounts(vec![&source_account, &destination_account]);
+            .with_multiple_accounts_info(vec![Some(source_account), Some(destination_account)])
+            .build();
         let mut config = get_config().unwrap();
         config.kora.cache.enabled = false;
         if caller_allowed {

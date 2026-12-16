@@ -1,7 +1,7 @@
 use deadpool_redis::{Pool, Runtime};
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
-use solana_client::nonblocking::rpc_client::RpcClient;
+use solana_client::{nonblocking::rpc_client::RpcClient, rpc_request::MAX_MULTIPLE_ACCOUNTS};
 use solana_commitment_config::CommitmentConfig;
 use solana_sdk::{account::Account, hash::Hash, pubkey::Pubkey};
 use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
@@ -647,19 +647,62 @@ impl CacheUtil {
         })
     }
 
-    /// Get multiple accounts directly from RPC (bypassing cache)
-    async fn get_multiple_accounts_from_rpc(
+    /// Always read current account state. A missing account is distinct from a failed
+    /// request, since payment accounts may be created by the transaction itself.
+    pub(crate) async fn refresh_multiple_accounts(
+        config: &Config,
         rpc_client: &RpcClient,
         pubkeys: &[Pubkey],
-    ) -> Result<Vec<Account>, KoraError> {
-        let accounts_opt = rpc_client.get_multiple_accounts(pubkeys).await?;
-        accounts_opt
-            .into_iter()
-            .zip(pubkeys)
-            .map(|(acc_opt, pubkey)| {
-                acc_opt.ok_or_else(|| KoraError::AccountNotFound(pubkey.to_string()))
-            })
-            .collect()
+    ) -> Result<Vec<Option<Account>>, KoraError> {
+        let mut results = Vec::with_capacity(pubkeys.len());
+        for batch in pubkeys.chunks(MAX_MULTIPLE_ACCOUNTS) {
+            let accounts = rpc_client.get_multiple_accounts(batch).await?;
+            if accounts.len() != batch.len() {
+                return Err(KoraError::RpcError(format!(
+                    "getMultipleAccounts returned {} accounts for {} keys",
+                    accounts.len(),
+                    batch.len()
+                )));
+            }
+            if let Some(pool) = Self::pool(config) {
+                Self::cache_accounts(pool, batch, &accounts, config.kora.cache.account_ttl).await;
+            }
+            results.extend(accounts);
+        }
+        Ok(results)
+    }
+
+    async fn cache_accounts(
+        pool: &Pool,
+        pubkeys: &[Pubkey],
+        accounts: &[Option<Account>],
+        ttl: u64,
+    ) {
+        let mut pipe = redis::pipe();
+        let cached_at = chrono::Utc::now().timestamp();
+        for (key, account) in pubkeys.iter().zip(accounts) {
+            let Some(account) = account else { continue };
+            let cached = CachedAccount { account: account.clone(), cached_at };
+            match serde_json::to_string(&cached) {
+                Ok(data) => {
+                    pipe.set_ex(Self::get_account_key(key), data, ttl);
+                }
+                Err(e) => {
+                    log::warn!("Failed to serialize cache data for {key}: {}", sanitize_error!(e))
+                }
+            }
+        }
+        if pipe.is_empty() {
+            return;
+        }
+        match Self::get_connection(pool).await {
+            Ok(mut conn) => {
+                if let Err(e) = pipe.query_async::<()>(&mut conn).await {
+                    log::warn!("Failed to cache accounts in batch: {}", sanitize_error!(e));
+                }
+            }
+            Err(e) => log::warn!("Failed to get cache connection: {}", sanitize_error!(e)),
+        }
     }
 
     /// Get multiple accounts, using Redis cache when available.
@@ -672,10 +715,36 @@ impl CacheUtil {
             return Ok(vec![]);
         }
 
-        let Some(pool) = Self::pool(config) else {
-            return Self::get_multiple_accounts_from_rpc(rpc_client, pubkeys).await;
-        };
+        let mut results = vec![None; pubkeys.len()];
+        if let Some(pool) = Self::pool(config) {
+            Self::read_cached_accounts(pool, pubkeys, &mut results, config.kora.cache.account_ttl)
+                .await;
+        }
 
+        let missing: Vec<_> = pubkeys
+            .iter()
+            .zip(&results)
+            .filter_map(|(key, account)| account.is_none().then_some(*key))
+            .collect();
+        let fetched = Self::refresh_multiple_accounts(config, rpc_client, &missing).await?;
+        for (slot, account) in results.iter_mut().filter(|slot| slot.is_none()).zip(fetched) {
+            *slot = account;
+        }
+        results
+            .into_iter()
+            .zip(pubkeys)
+            .map(|(account, key)| {
+                account.ok_or_else(|| KoraError::AccountNotFound(key.to_string()))
+            })
+            .collect()
+    }
+
+    async fn read_cached_accounts(
+        pool: &Pool,
+        pubkeys: &[Pubkey],
+        results: &mut [Option<Account>],
+        ttl: u64,
+    ) {
         let mut conn = match Self::get_connection(pool).await {
             Ok(c) => c,
             Err(e) => {
@@ -683,7 +752,7 @@ impl CacheUtil {
                     "Failed to get cache connection, falling back to RPC: {}",
                     sanitize_error!(e)
                 );
-                return Self::get_multiple_accounts_from_rpc(rpc_client, pubkeys).await;
+                return;
             }
         };
 
@@ -692,96 +761,22 @@ impl CacheUtil {
             Ok(r) => r,
             Err(e) => {
                 log::warn!("Failed to get multiple accounts from cache: {}", sanitize_error!(e));
-                vec![None; pubkeys.len()]
+                return;
             }
         };
 
-        let current_time = chrono::Utc::now().timestamp();
-        let mut results: Vec<Option<Account>> = vec![None; pubkeys.len()];
-        let mut misses: Vec<(usize, Pubkey)> = Vec::new();
-
-        for (i, (pubkey, cached_str_opt)) in pubkeys.iter().zip(raw).enumerate() {
-            let mut hit = false;
-            if let Some(cached_str) = cached_str_opt {
-                match serde_json::from_str::<CachedAccount>(&cached_str) {
-                    Ok(cached_account) => {
-                        let cache_age = current_time - cached_account.cached_at;
-                        if cache_age < config.kora.cache.account_ttl as i64 {
-                            results[i] = Some(cached_account.account);
-                            hit = true;
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "Failed to deserialize cached account for {}: {}",
-                            pubkey,
-                            sanitize_error!(e)
-                        );
-                    }
-                }
-            }
-            if !hit {
-                misses.push((i, *pubkey));
+        let now = chrono::Utc::now().timestamp();
+        for ((key, slot), value) in pubkeys.iter().zip(results).zip(raw) {
+            let Some(data) = value else { continue };
+            match serde_json::from_str::<CachedAccount>(&data) {
+                Ok(cached) if now - cached.cached_at < ttl as i64 => *slot = Some(cached.account),
+                Ok(_) => {}
+                Err(e) => log::warn!(
+                    "Failed to deserialize cached account for {key}: {}",
+                    sanitize_error!(e)
+                ),
             }
         }
-
-        if !misses.is_empty() {
-            let miss_pubkeys: Vec<Pubkey> = misses.iter().map(|(_, pk)| *pk).collect();
-            let accounts_opt = rpc_client.get_multiple_accounts(&miss_pubkeys).await?;
-
-            let mut pipe = redis::pipe();
-            let mut has_pipe_ops = false;
-            let mut pending_error = None;
-
-            for (miss_idx, acc_opt) in accounts_opt.into_iter().enumerate() {
-                let (orig_idx, pubkey) = misses[miss_idx];
-                match acc_opt {
-                    Some(acc) => {
-                        results[orig_idx] = Some(acc.clone());
-                        let cached_account =
-                            CachedAccount { account: acc, cached_at: current_time };
-                        match serde_json::to_string(&cached_account) {
-                            Ok(serialized) => {
-                                pipe.set_ex(
-                                    &keys[orig_idx],
-                                    serialized,
-                                    config.kora.cache.account_ttl,
-                                );
-                                has_pipe_ops = true;
-                            }
-                            Err(e) => {
-                                log::warn!(
-                                    "Failed to serialize cache data for {}: {}",
-                                    pubkey,
-                                    sanitize_error!(e)
-                                );
-                            }
-                        }
-                    }
-                    None => {
-                        if pending_error.is_none() {
-                            pending_error = Some(KoraError::AccountNotFound(pubkey.to_string()));
-                        }
-                    }
-                }
-            }
-
-            if has_pipe_ops {
-                if let Err(e) = pipe.query_async::<()>(&mut conn).await {
-                    log::warn!("Failed to cache accounts in batch: {}", sanitize_error!(e));
-                }
-            }
-
-            if let Some(err) = pending_error {
-                return Err(err);
-            }
-        }
-
-        results
-            .into_iter()
-            .enumerate()
-            .map(|(i, opt)| opt.ok_or_else(|| KoraError::AccountNotFound(pubkeys[i].to_string())))
-            .collect()
     }
 }
 
@@ -1009,6 +1004,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_refresh_multiple_accounts_preserves_missing_entries_across_batches() {
+        let config = ConfigMockBuilder::new().with_cache_enabled(false).build();
+        let keys: Vec<_> = (0..=MAX_MULTIPLE_ACCOUNTS).map(|_| Pubkey::new_unique()).collect();
+        let last = create_mock_token_account(&keys[MAX_MULTIPLE_ACCOUNTS], &Pubkey::new_unique());
+        let client = RpcMockBuilder::new()
+            .with_multiple_accounts_info(vec![None; MAX_MULTIPLE_ACCOUNTS])
+            .with_multiple_accounts_info(vec![Some(last.clone())])
+            .build();
+
+        let accounts = CacheUtil::refresh_multiple_accounts(&config, &client, &keys).await.unwrap();
+        assert_eq!(accounts.len(), keys.len());
+        assert!(accounts[..MAX_MULTIPLE_ACCOUNTS].iter().all(Option::is_none));
+        assert_eq!(accounts[MAX_MULTIPLE_ACCOUNTS], Some(last));
+    }
+
+    #[tokio::test]
+    async fn test_refresh_multiple_accounts_rejects_wrong_response_length() {
+        let config = ConfigMockBuilder::new().with_cache_enabled(false).build();
+        let keys = [Pubkey::new_unique(), Pubkey::new_unique()];
+        for count in [1, 3] {
+            let client =
+                RpcMockBuilder::new().with_multiple_accounts_info(vec![None; count]).build();
+            let result = CacheUtil::refresh_multiple_accounts(&config, &client, &keys).await;
+            assert!(matches!(result, Err(KoraError::RpcError(_))));
+        }
+    }
+
+    #[tokio::test]
     async fn test_get_multiple_accounts_rpc_returns_none() {
         let _m = ConfigMockBuilder::new().with_cache_enabled(false).build_and_setup();
         let config = get_config().unwrap();
@@ -1096,6 +1119,19 @@ mod tests {
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].lamports, acc1.lamports);
         assert_eq!(result[1].lamports, acc2.lamports);
+
+        let mut changed = acc1.clone();
+        changed.lamports += 1;
+        let rpc_client = RpcMockBuilder::new()
+            .with_multiple_accounts_info(vec![Some(changed.clone()), None])
+            .build();
+        let fresh = CacheUtil::refresh_multiple_accounts(&config, &rpc_client, &[pubkey1, pubkey2])
+            .await
+            .unwrap();
+        assert_eq!(fresh, vec![Some(changed.clone()), None]);
+        let cached =
+            CacheUtil::get_multiple_accounts(&config, &rpc_client, &[pubkey1]).await.unwrap();
+        assert_eq!(cached, vec![changed]);
 
         let mut conn = CacheUtil::get_connection(pool).await.unwrap();
         let _: () = cmd("DEL")

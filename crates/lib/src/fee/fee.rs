@@ -2385,7 +2385,8 @@ mod tests {
         let mocked_account = create_mock_token_account(&signer, &mint);
         let sender_account = create_mock_token_account(&sender.pubkey(), &mint);
         let mocked_rpc_client = RpcMockBuilder::new()
-            .build_with_sequential_accounts(vec![&sender_account, &mocked_account]);
+            .with_multiple_accounts_info(vec![Some(sender_account), Some(mocked_account)])
+            .build();
 
         let sender_token_account = get_associated_token_address(&sender.pubkey(), &mint);
         let payment_token_account = get_associated_token_address(&signer, &mint);
@@ -2433,7 +2434,8 @@ mod tests {
         let sender = Keypair::new();
         let payment_account = create_mock_token_account(&signer, &junk_mint);
         let mocked_rpc_client = RpcMockBuilder::new()
-            .build_with_sequential_accounts(vec![&payment_account, &payment_account]);
+            .with_multiple_accounts_info(vec![Some(payment_account.clone()), Some(payment_account)])
+            .build();
 
         let transfer_instruction = spl_token_interface::instruction::transfer(
             &spl_token_interface::id(),
@@ -2507,7 +2509,10 @@ mod tests {
             }
         });
 
-        let rpc_client = RpcMockBuilder::new().with_epoch_info_mock().build();
+        let rpc_client = RpcMockBuilder::new()
+            .with_multiple_accounts_info(vec![None, None])
+            .with_epoch_info_mock()
+            .build();
 
         let ata_create_ix =
             spl_associated_token_account_interface::instruction::create_associated_token_account_idempotent(
@@ -2588,7 +2593,8 @@ mod tests {
         let mint = Pubkey::new_unique();
 
         let mocked_account = create_mock_token_account(&sender.pubkey(), &mint);
-        let mocked_rpc_client = create_mock_rpc_client_with_account(&mocked_account);
+        let mocked_rpc_client =
+            RpcMockBuilder::new().with_multiple_accounts_info(vec![Some(mocked_account)]).build();
 
         let sender_token_account = get_associated_token_address(&sender.pubkey(), &mint);
         let recipient_token_account = get_associated_token_address(&sender.pubkey(), &mint);
@@ -2779,12 +2785,9 @@ mod tests {
         let sender = Keypair::new();
         let mocked_account = create_mock_token_account(&signer, &mint);
         let sender_account = create_mock_token_account(&sender.pubkey(), &mint);
-        let mocked_rpc_client = RpcMockBuilder::new().build_with_sequential_accounts(vec![
-            &sender_account,
-            &mocked_account,
-            &sender_account,
-            &mocked_account,
-        ]);
+        let mocked_rpc_client = RpcMockBuilder::new()
+            .with_multiple_accounts_info(vec![Some(sender_account), Some(mocked_account)])
+            .build();
         let sender_token_account = get_associated_token_address(&sender.pubkey(), &mint);
         let payment_token_account = get_associated_token_address(&signer, &mint);
 

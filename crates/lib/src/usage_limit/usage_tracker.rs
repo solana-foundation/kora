@@ -991,7 +991,8 @@ mod tests {
         let destination_account = create_mock_token_account(&fee_payer.pubkey(), &mint);
         let source_account = create_mock_token_account(&victim_owner.pubkey(), &mint);
         let rpc_client = RpcMockBuilder::new()
-            .build_with_sequential_accounts(vec![&source_account, &destination_account]);
+            .with_multiple_accounts_info(vec![Some(source_account), Some(destination_account)])
+            .build();
         let config = ConfigMockBuilder::new()
             .with_allowed_spl_paid_tokens(SplTokenConfig::Allowlist(vec![mint.to_string()]))
             .build();
@@ -1029,7 +1030,8 @@ mod tests {
         let payment_ata = get_associated_token_address(&fee_payer.pubkey(), &mint);
         let source_account = create_mock_token_account(&owner.pubkey(), &mint);
         let rpc_client = RpcMockBuilder::new()
-            .build_with_sequential_account_responses(vec![Some(&source_account), None]);
+            .with_multiple_accounts_info(vec![Some(source_account), None])
+            .build();
         let config = ConfigMockBuilder::new()
             .with_allowed_spl_paid_tokens(SplTokenConfig::Allowlist(vec![mint.to_string()]))
             .build();
@@ -1083,7 +1085,8 @@ mod tests {
         let payment_ata = get_associated_token_address(&fee_payer.pubkey(), &mint);
         let payment_account = create_mock_token_account(&fee_payer.pubkey(), &mint);
         let rpc_client = RpcMockBuilder::new()
-            .build_with_sequential_account_responses(vec![None, Some(&payment_account)]);
+            .with_multiple_accounts_info(vec![None, Some(payment_account)])
+            .build();
         let config = ConfigMockBuilder::new()
             .with_allowed_spl_paid_tokens(SplTokenConfig::Allowlist(vec![mint.to_string()]))
             .build();
@@ -1136,12 +1139,14 @@ mod tests {
         let junk_account = create_mock_token_account(&fee_payer.pubkey(), &junk_mint);
         let source_account = create_mock_token_account(&payer.pubkey(), &mint);
         let destination_account = create_mock_token_account(&fee_payer.pubkey(), &mint);
-        let rpc_client = RpcMockBuilder::new().build_with_sequential_accounts(vec![
-            &junk_account,
-            &junk_account,
-            &source_account,
-            &destination_account,
-        ]);
+        let rpc_client = RpcMockBuilder::new()
+            .with_multiple_accounts_info(vec![
+                Some(junk_account.clone()),
+                Some(junk_account),
+                Some(source_account),
+                Some(destination_account),
+            ])
+            .build();
         let config = ConfigMockBuilder::new()
             .with_allowed_spl_paid_tokens(SplTokenConfig::Allowlist(vec![mint.to_string()]))
             .build();
@@ -1197,7 +1202,8 @@ mod tests {
         let destination_account = create_mock_token_account(&fee_payer.pubkey(), &mint);
         let source_account = create_mock_token_account(&owner.pubkey(), &mint);
         let rpc_client = RpcMockBuilder::new()
-            .build_with_sequential_accounts(vec![&source_account, &destination_account]);
+            .with_multiple_accounts_info(vec![Some(source_account), Some(destination_account)])
+            .build();
         let config = ConfigMockBuilder::new()
             .with_allowed_spl_paid_tokens(SplTokenConfig::Allowlist(vec![mint.to_string()]))
             .build();
@@ -1236,7 +1242,8 @@ mod tests {
         let destination_account = create_mock_token_account(&fee_payer.pubkey(), &mint);
         let source_account = create_mock_token_account(&source_owner, &mint);
         let rpc_client = RpcMockBuilder::new()
-            .build_with_sequential_accounts(vec![&source_account, &destination_account]);
+            .with_multiple_accounts_info(vec![Some(source_account), Some(destination_account)])
+            .build();
         let config = ConfigMockBuilder::new()
             .with_allowed_spl_paid_tokens(SplTokenConfig::Allowlist(vec![mint.to_string()]))
             .build();
@@ -1281,11 +1288,10 @@ mod tests {
             &[signer_one.pubkey(), signer_two.pubkey(), signer_three.pubkey()],
         );
         let source_account = create_mock_token_account(&multisig_owner, &mint);
-        let rpc_client = RpcMockBuilder::new().build_with_sequential_accounts(vec![
-            &source_account,
-            &destination_account,
-            &multisig_account,
-        ]);
+        let rpc_client = RpcMockBuilder::new()
+            .with_multiple_accounts_info(vec![Some(source_account), Some(destination_account)])
+            .with_account_info(&multisig_account)
+            .build();
         let config = ConfigMockBuilder::new()
             .with_allowed_spl_paid_tokens(SplTokenConfig::Allowlist(vec![mint.to_string()]))
             .build();
@@ -1329,11 +1335,10 @@ mod tests {
             &[signer_one.pubkey(), signer_two.pubkey(), signer_three.pubkey()],
         );
         let source_account = create_mock_token_account(&multisig_owner, &mint);
-        let rpc_client = RpcMockBuilder::new().build_with_sequential_accounts(vec![
-            &source_account,
-            &destination_account,
-            &multisig_account,
-        ]);
+        let rpc_client = RpcMockBuilder::new()
+            .with_multiple_accounts_info(vec![Some(source_account), Some(destination_account)])
+            .with_account_info(&multisig_account)
+            .build();
         let config = ConfigMockBuilder::new()
             .with_allowed_spl_paid_tokens(SplTokenConfig::Allowlist(vec![mint.to_string()]))
             .build();

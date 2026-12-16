@@ -459,16 +459,14 @@ mod tests {
             .with_blockhash()
             .with_simulation()
             .with_epoch_info_mock()
-            .build_with_sequential_account_responses(vec![
-                Some(&mint_account),
-                Some(&sender_ata_account),
-                None,
-                Some(&sender_ata_account),
-                None,
-                Some(&mint_account),
-                Some(&sender_ata_account),
-                Some(&mint_account),
-                Some(&mint_account),
+            .with_multiple_accounts_info(vec![Some(sender_ata_account.clone()), None])
+            .with_multiple_accounts_info(vec![Some(sender_ata_account.clone()), None])
+            .build_with_sequential_accounts(vec![
+                &mint_account,
+                &mint_account,
+                &sender_ata_account,
+                &mint_account,
+                &mint_account,
             ]);
 
         let ata_create_ix = create_associated_token_account_idempotent(
