@@ -296,25 +296,18 @@ pub struct ValidationConfig {
     pub cross_cluster_check: bool,
     #[serde(default = "default_cross_cluster_endpoints", skip_serializing)]
     pub cross_cluster_endpoints: Vec<String>,
-    /// HTTP price API used when `price_source = "Custom"`. Not serialized: the URL may carry
-    /// an API key.
+    /// Not serialized: the URL may carry an API key.
     #[serde(default, skip_serializing)]
     pub custom_price_source: Option<CustomPriceSourceConfig>,
 }
 
-/// A USD price API, used when `price_source = "Custom"`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CustomPriceSourceConfig {
-    /// Request URL with `{mints}` (one request, comma-separated mints) or `{mint}` (one
-    /// request per mint).
     pub url: String,
-    /// RFC 6901 JSON pointer to the USD price, with `{mint}` for the mint, e.g. `/{mint}/usd`.
     pub price_pointer: String,
-    /// Header that carries the API key. Set together with `api_key_env`.
     #[serde(default)]
     pub api_key_header: Option<String>,
-    /// Name of the environment variable that holds the API key.
     #[serde(default)]
     pub api_key_env: Option<String>,
 }
