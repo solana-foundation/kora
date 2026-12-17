@@ -1,7 +1,10 @@
 use crate::{
     config::CustomPriceSourceConfig,
     error::KoraError,
-    oracle::{http::HttpPriceOracle, jupiter::JupiterPriceOracle, utils::OracleUtil},
+    oracle::{
+        coingecko::CoinGeckoPriceOracle, custom::CustomPriceOracle, jupiter::JupiterPriceOracle,
+        utils::OracleUtil,
+    },
     validator::math_validator,
 };
 #[cfg(test)]
@@ -129,14 +132,14 @@ pub fn get_price_oracle(
 ) -> Result<Arc<dyn PriceOracle + Send + Sync>, KoraError> {
     match source {
         PriceSource::Jupiter => Ok(Arc::new(JupiterPriceOracle::new()?)),
-        PriceSource::CoinGecko => Ok(Arc::new(HttpPriceOracle::coingecko()?)),
+        PriceSource::CoinGecko => Ok(Arc::new(CoinGeckoPriceOracle::new()?)),
         PriceSource::Custom => {
             let config = custom.ok_or_else(|| {
                 KoraError::ConfigError(
                     "price_source = Custom requires [validation.custom_price_source]".to_string(),
                 )
             })?;
-            Ok(Arc::new(HttpPriceOracle::custom(config)?))
+            Ok(Arc::new(CustomPriceOracle::new(config)?))
         }
         PriceSource::Mock => Ok(OracleUtil::get_mock_oracle_price()),
     }

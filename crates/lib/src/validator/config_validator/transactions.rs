@@ -5,7 +5,7 @@ use crate::{
         BPF_LOADER_UPGRADEABLE_PROGRAM_ID, LIGHTHOUSE_PROGRAM_ID, LOADER_V4_PROGRAM_ID,
         STAKE_PROGRAM_ID, VOTE_PROGRAM_ID,
     },
-    oracle::{http::HttpPriceOracle, PriceSource},
+    oracle::{coingecko::CoinGeckoPriceOracle, custom::CustomPriceOracle, PriceSource},
 };
 use solana_sdk::pubkey::Pubkey;
 use solana_system_interface::program::ID as SYSTEM_PROGRAM_ID;
@@ -62,7 +62,7 @@ impl ConfigValidator {
 
         match config.validation.price_source {
             PriceSource::CoinGecko => {
-                if let Err(e) = HttpPriceOracle::coingecko() {
+                if let Err(e) = CoinGeckoPriceOracle::new() {
                     errors.push(e.to_string());
                 }
             }
@@ -71,7 +71,7 @@ impl ConfigValidator {
                     "price_source = Custom requires [validation.custom_price_source]".to_string(),
                 ),
                 Some(custom) => {
-                    if let Err(e) = HttpPriceOracle::custom(custom) {
+                    if let Err(e) = CustomPriceOracle::new(custom) {
                         errors.push(e.to_string());
                     }
                 }
