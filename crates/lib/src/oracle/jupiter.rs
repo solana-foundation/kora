@@ -163,6 +163,7 @@ impl JupiterPriceOracle {
                         confidence: JUPITER_DEFAULT_CONFIDENCE,
                         source: PriceSource::Jupiter,
                         block_id: Some(std::cmp::min(price_data.block_id, sol_price.block_id)),
+                        updated_at: None,
                     },
                 );
             } else {

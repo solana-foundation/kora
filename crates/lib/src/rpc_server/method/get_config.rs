@@ -67,6 +67,7 @@ mod tests {
             price_pointer: "/{mint}/usd".to_string(),
             api_key_header: None,
             api_key_env: None,
+            updated_at_pointer: None,
         });
         let config = ConfigMockBuilder::new().with_validation(validation).build();
         state::update_config(config).expect("Failed to update config");

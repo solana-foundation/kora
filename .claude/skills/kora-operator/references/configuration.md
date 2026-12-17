@@ -260,20 +260,25 @@ disallowed_accounts = []
 - `"CoinGecko"`: Live CoinGecko prices. Requires `COINGECKO_API_KEY` (Pro plan) or `COINGECKO_DEMO_API_KEY` (Demo plan); Pro wins when both are set.
 - `"Custom"`: Any HTTP API that returns USD prices, described in `[validation.custom_price_source]`.
 
-CoinGecko and Custom prices carry no slot, so both require `max_price_staleness_slots = 0` (the default).
+**Price freshness**: two optional checks, both `0` (off) by default.
+
+- `max_price_staleness_slots`: rejects a price whose slot is more than this many slots behind the current slot. Only Jupiter prices carry a slot, so CoinGecko and Custom require `0`.
+- `max_price_age_secs`: rejects a price whose source last updated it more than this many seconds ago. CoinGecko supplies the update time, and Custom does when `updated_at_pointer` is set. Jupiter, Mock and Custom without `updated_at_pointer` require `0`. A token's age is the older of its own update time and SOL's. The time is when the source last updated the price, not when Kora fetched it, so set the limit above the source's update interval, or every request is rejected.
 
 **`[validation.custom_price_source]`** (place it after all `[validation]` keys). This example is the CoinGecko Demo API expressed as a custom source:
 
 ```toml
 [validation.custom_price_source]
-url = "https://api.coingecko.com/api/v3/simple/token_price/solana?contract_addresses={mints}&vs_currencies=usd"
+url = "https://api.coingecko.com/api/v3/simple/token_price/solana?contract_addresses={mints}&vs_currencies=usd&include_last_updated_at=true"
 price_pointer = "/{mint}/usd"         # RFC 6901 JSON pointer to the USD price
+updated_at_pointer = "/{mint}/last_updated_at" # optional, JSON pointer to the update time
 api_key_header = "x-cg-demo-api-key"  # optional, set together with api_key_env
 api_key_env = "COINGECKO_DEMO_API_KEY" # name of the env var holding the key, not the key
 ```
 
 - `url` contains exactly one of `{mints}` (one request with SOL and every mint, comma-separated) or `{mint}` (one request per mint). `url` must use https. Plain http is accepted only for a loopback host (`localhost`, `127.0.0.0/8`, `::1`), such as a local sidecar proxy.
 - `price_pointer` must start with `/` and contain `{mint}`. The value may be a JSON number or a numeric string.
+- `updated_at_pointer` follows the same rules. Its value must be an integer number of unix seconds, as a JSON number or a string, and a request fails when it is missing. Milliseconds read as a time in the future, which counts as age 0 and silently disables `max_price_age_secs`.
 - The table is not returned by `getConfig`, so a key in the URL query string stays private. Prefer `api_key_env` anyway.
 
 **`allow_durable_transactions`**: Allows nonce-based transactions. Security risk: transactions can be replayed after nonce advance.

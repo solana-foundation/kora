@@ -32,11 +32,21 @@ pub struct HttpPriceOracle {
     source: PriceSource,
     url: PriceUrl,
     price_pointer: String,
+    updated_at_pointer: Option<String>,
     auth: Option<(HeaderName, HeaderValue)>,
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+fn check_pointer(field: &str, pointer: &str) -> Result<(), KoraError> {
+    if pointer.starts_with('/') && pointer.contains(MINT_PLACEHOLDER) {
+        return Ok(());
+    }
+    Err(KoraError::ConfigError(format!(
+        "custom_price_source.{field} must start with / and contain {MINT_PLACEHOLDER}"
+    )))
 }
 
 fn parse_auth(header: &str, key: String) -> Result<(HeaderName, HeaderValue), KoraError> {
@@ -68,9 +78,10 @@ impl HttpPriceOracle {
         Ok(Self {
             source: PriceSource::CoinGecko,
             url: PriceUrl::Batch(format!(
-                "{base_url}/simple/token_price/solana?contract_addresses={MINTS_PLACEHOLDER}&vs_currencies=usd"
+                "{base_url}/simple/token_price/solana?contract_addresses={MINTS_PLACEHOLDER}&vs_currencies=usd&include_last_updated_at=true"
             )),
             price_pointer: format!("/{MINT_PLACEHOLDER}/usd"),
+            updated_at_pointer: Some(format!("/{MINT_PLACEHOLDER}/last_updated_at")),
             auth: Some(parse_auth(header, key)?),
         })
     }
@@ -115,12 +126,9 @@ impl HttpPriceOracle {
             }
         }
 
-        if !config.price_pointer.starts_with('/')
-            || !config.price_pointer.contains(MINT_PLACEHOLDER)
-        {
-            return Err(KoraError::ConfigError(format!(
-                "custom_price_source.price_pointer must start with / and contain {MINT_PLACEHOLDER}"
-            )));
+        check_pointer("price_pointer", &config.price_pointer)?;
+        if let Some(pointer) = &config.updated_at_pointer {
+            check_pointer("updated_at_pointer", pointer)?;
         }
 
         let auth = match (&config.api_key_header, &config.api_key_env) {
@@ -145,6 +153,7 @@ impl HttpPriceOracle {
             source: PriceSource::Custom,
             url,
             price_pointer: config.price_pointer.clone(),
+            updated_at_pointer: config.updated_at_pointer.clone(),
             auth,
         })
     }
@@ -193,7 +202,7 @@ impl HttpPriceOracle {
         })
     }
 
-    fn read_usd_price(&self, body: &Value, mint: &str) -> Result<f64, KoraError> {
+    fn read_usd_quote(&self, body: &Value, mint: &str) -> Result<(f64, Option<i64>), KoraError> {
         let pointer = self.price_pointer.replace(MINT_PLACEHOLDER, mint);
         let price = match body.pointer(&pointer) {
             Some(Value::Number(number)) => number.as_f64(),
@@ -205,14 +214,30 @@ impl HttpPriceOracle {
             KoraError::RpcError(format!("No price data from {:?} for mint {mint}", self.source))
         })?;
         validate_usd_price(price, mint)?;
-        Ok(price)
+
+        let Some(pointer) = &self.updated_at_pointer else {
+            return Ok((price, None));
+        };
+        let updated_at = match body.pointer(&pointer.replace(MINT_PLACEHOLDER, mint)) {
+            Some(Value::Number(number)) => number.as_i64(),
+            Some(Value::String(text)) => text.trim().parse::<i64>().ok(),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            log::error!("No price update time for mint {mint} from {:?}", self.source);
+            KoraError::RpcError(format!(
+                "No price update time from {:?} for mint {mint}",
+                self.source
+            ))
+        })?;
+        Ok((price, Some(updated_at)))
     }
 
-    async fn fetch_usd_prices(
+    async fn fetch_usd_quotes(
         &self,
         client: &Client,
         mints: &[&str],
-    ) -> Result<HashMap<String, f64>, KoraError> {
+    ) -> Result<HashMap<String, (f64, Option<i64>)>, KoraError> {
         let mut prices = HashMap::new();
         match &self.url {
             PriceUrl::Batch(url) => {
@@ -220,14 +245,14 @@ impl HttpPriceOracle {
                     .fetch_json(client, &url.replace(MINTS_PLACEHOLDER, &mints.join(",")))
                     .await?;
                 for mint in mints {
-                    prices.insert(mint.to_string(), self.read_usd_price(&body, mint)?);
+                    prices.insert(mint.to_string(), self.read_usd_quote(&body, mint)?);
                 }
             }
             PriceUrl::PerMint(url) => {
                 for mint in mints {
                     let body =
                         self.fetch_json(client, &url.replace(MINT_PLACEHOLDER, mint)).await?;
-                    prices.insert(mint.to_string(), self.read_usd_price(&body, mint)?);
+                    prices.insert(mint.to_string(), self.read_usd_quote(&body, mint)?);
                 }
             }
         }
@@ -267,19 +292,20 @@ impl PriceOracle for HttpPriceOracle {
                 mints.push(mint);
             }
         }
-        let usd_prices = self.fetch_usd_prices(client, &mints).await?;
+        let quotes = self.fetch_usd_quotes(client, &mints).await?;
 
-        let sol_usd = Decimal::from_f64_retain(usd_prices[SOL_MINT]).ok_or_else(|| {
+        let (sol_usd, sol_updated_at) = quotes[SOL_MINT];
+        let sol_usd = Decimal::from_f64_retain(sol_usd).ok_or_else(|| {
             KoraError::RpcError(format!("Invalid SOL price from {:?}", self.source))
         })?;
 
         mint_addresses
             .iter()
             .map(|mint| {
-                let token_usd =
-                    Decimal::from_f64_retain(usd_prices[mint.as_str()]).ok_or_else(|| {
-                        KoraError::RpcError(format!("Invalid token price for mint {mint}"))
-                    })?;
+                let (token_usd, token_updated_at) = quotes[mint.as_str()];
+                let token_usd = Decimal::from_f64_retain(token_usd).ok_or_else(|| {
+                    KoraError::RpcError(format!("Invalid token price for mint {mint}"))
+                })?;
                 Ok((
                     mint.clone(),
                     TokenPrice {
@@ -287,6 +313,7 @@ impl PriceOracle for HttpPriceOracle {
                         confidence: HTTP_ORACLE_DEFAULT_CONFIDENCE,
                         source: self.source.clone(),
                         block_id: None,
+                        updated_at: token_updated_at.min(sol_updated_at),
                     },
                 ))
             })
@@ -309,6 +336,7 @@ mod tests {
             price_pointer: price_pointer.to_string(),
             api_key_header: None,
             api_key_env: None,
+            updated_at_pointer: None,
         })
         .unwrap()
     }
@@ -359,6 +387,7 @@ mod tests {
             price_pointer: "/{mint}/usd".to_string(),
             api_key_header: oracle_auth.map(|(header, _)| header.to_string()),
             api_key_env: oracle_auth.map(|(_, env)| env.to_string()),
+            updated_at_pointer: None,
         })
         .unwrap();
         oracle.get_price(&Client::new(), TOKEN_MINT).await
@@ -382,7 +411,63 @@ mod tests {
         assert_eq!(price.price, Decimal::new(5, 3));
         assert_eq!(price.source, PriceSource::Custom);
         assert_eq!(price.block_id, None);
+        assert_eq!(price.updated_at, None);
         assert_eq!(price.confidence, 0.95);
+    }
+
+    async fn fetch_timestamped_price(body: String) -> Result<TokenPrice, KoraError> {
+        let mut server = Server::new_async().await;
+        let _mock = serve_batch(&mut server, 200, body).await;
+        let oracle = HttpPriceOracle::custom(&CustomPriceSourceConfig {
+            url: format!("{}/prices?ids={{mints}}", server.url()),
+            price_pointer: "/{mint}/usd".to_string(),
+            api_key_header: None,
+            api_key_env: None,
+            updated_at_pointer: Some("/{mint}/last_updated_at".to_string()),
+        })
+        .unwrap();
+        oracle.get_price(&Client::new(), TOKEN_MINT).await
+    }
+
+    fn timestamped_body(sol_updated_at: &str, token_updated_at: &str) -> String {
+        format!(
+            r#"{{"{SOL_MINT}":{{"usd":100,"last_updated_at":{sol_updated_at}}},"{TOKEN_MINT}":{{"usd":1,"last_updated_at":{token_updated_at}}}}}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn test_updated_at_is_the_older_of_token_and_sol() {
+        for (sol_updated_at, token_updated_at) in [("900", r#""1000""#), ("1000", "900")] {
+            let price = fetch_timestamped_price(timestamped_body(sol_updated_at, token_updated_at))
+                .await
+                .unwrap();
+
+            assert_eq!(
+                price.updated_at,
+                Some(900),
+                "sol {sol_updated_at}, token {token_updated_at}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_missing_or_invalid_updated_at_errors() {
+        let missing = format!(
+            r#"{{"{SOL_MINT}":{{"usd":100,"last_updated_at":900}},"{TOKEN_MINT}":{{"usd":1}}}}"#
+        );
+        for body in
+            [missing, timestamped_body("900", "900.5"), timestamped_body("900", r#""soon""#)]
+        {
+            let result = fetch_timestamped_price(body.clone()).await;
+
+            assert_eq!(
+                result.err(),
+                Some(KoraError::RpcError(format!(
+                    "No price update time from Custom for mint {TOKEN_MINT}"
+                ))),
+                "{body}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -529,8 +614,9 @@ mod tests {
         let (url, header, key) = request_target(&oracle);
         assert_eq!(
             url,
-            "https://pro-api.coingecko.com/api/v3/simple/token_price/solana?contract_addresses={mints}&vs_currencies=usd"
+            "https://pro-api.coingecko.com/api/v3/simple/token_price/solana?contract_addresses={mints}&vs_currencies=usd&include_last_updated_at=true"
         );
+        assert_eq!(oracle.updated_at_pointer.as_deref(), Some("/{mint}/last_updated_at"));
         assert_eq!((header.as_str(), key.as_str()), ("x-cg-pro-api-key", "pro-key"));
         assert_eq!(oracle.source, PriceSource::CoinGecko);
     }

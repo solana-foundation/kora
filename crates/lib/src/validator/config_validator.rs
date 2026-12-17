@@ -165,6 +165,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -211,6 +212,7 @@ mod tests {
             allow_durable_transactions: false,
             allowed_transaction_versions: default_allowed_transaction_versions(),
             max_price_staleness_slots: 0,
+            max_price_age_secs: 0,
             require_one_of_programs: vec![],
             cross_cluster_check: false,
             cross_cluster_endpoints: vec![],
@@ -346,6 +348,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -419,6 +422,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -475,6 +479,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -528,6 +533,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -613,6 +619,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -908,6 +915,7 @@ mod tests {
             price_pointer: price_pointer.to_string(),
             api_key_header: None,
             api_key_env: None,
+            updated_at_pointer: None,
         }
     }
 
@@ -915,10 +923,12 @@ mod tests {
         source: PriceSource,
         custom: Option<crate::config::CustomPriceSourceConfig>,
         max_price_staleness_slots: u64,
+        max_price_age_secs: u64,
     ) -> (Vec<String>, Vec<String>) {
         let mut config = ConfigMockBuilder::new().with_price_source(source).build();
         config.validation.custom_price_source = custom;
         config.validation.max_price_staleness_slots = max_price_staleness_slots;
+        config.validation.max_price_age_secs = max_price_age_secs;
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
         ConfigValidator::check_transaction_settings(&config, &mut errors, &mut warnings);
@@ -926,7 +936,7 @@ mod tests {
     }
 
     fn custom_errors(custom: crate::config::CustomPriceSourceConfig) -> Vec<String> {
-        price_source_issues(PriceSource::Custom, Some(custom), 0).0
+        price_source_issues(PriceSource::Custom, Some(custom), 0, 0).0
     }
 
     #[test]
@@ -935,7 +945,7 @@ mod tests {
         std::env::remove_var("COINGECKO_API_KEY");
         std::env::set_var("COINGECKO_DEMO_API_KEY", " ");
 
-        let (errors, _) = price_source_issues(PriceSource::CoinGecko, None, 0);
+        let (errors, _) = price_source_issues(PriceSource::CoinGecko, None, 0, 0);
         std::env::remove_var("COINGECKO_DEMO_API_KEY");
 
         assert!(errors.iter().any(|e| e.contains("CoinGecko API key not found")), "{errors:?}");
@@ -943,7 +953,7 @@ mod tests {
 
     #[test]
     fn test_custom_without_config_table_errors() {
-        let (errors, _) = price_source_issues(PriceSource::Custom, None, 0);
+        let (errors, _) = price_source_issues(PriceSource::Custom, None, 0, 0);
 
         assert!(errors.iter().any(|e| e.contains("requires [validation.custom_price_source]")));
     }
@@ -955,7 +965,7 @@ mod tests {
         for source in [PriceSource::Mock, PriceSource::Jupiter, PriceSource::CoinGecko] {
             let custom = custom_price_source("https://prices.example.com/?ids={mints}", "/{mint}");
 
-            let (_, warnings) = price_source_issues(source.clone(), Some(custom), 0);
+            let (_, warnings) = price_source_issues(source.clone(), Some(custom), 0, 0);
 
             assert!(
                 warnings.iter().any(|w| w.contains("custom_price_source] is ignored")),
@@ -970,7 +980,7 @@ mod tests {
         let custom =
             custom_price_source("https://prices.example.com/v1?ids={mints}&key=abc", "/{mint}/usd");
 
-        let (errors, warnings) = price_source_issues(PriceSource::Custom, Some(custom), 0);
+        let (errors, warnings) = price_source_issues(PriceSource::Custom, Some(custom), 0, 0);
 
         assert!(errors.is_empty(), "{errors:?}");
         assert!(!warnings.iter().any(|w| w.contains("price")), "{warnings:?}");
@@ -1037,6 +1047,62 @@ mod tests {
     }
 
     #[test]
+    fn test_custom_updated_at_pointer_must_be_rooted_and_use_mint() {
+        for pointer in ["{mint}/last_updated_at", "/data/last_updated_at"] {
+            let mut custom = custom_price_source("https://prices.example.com/{mint}", "/{mint}");
+            custom.updated_at_pointer = Some(pointer.to_string());
+
+            let errors = custom_errors(custom);
+
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains("updated_at_pointer must start with / and contain {mint}")),
+                "{pointer}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn test_price_age_check_accepts_sources_with_update_time() {
+        std::env::set_var("COINGECKO_API_KEY", "test-key");
+        let mut custom = custom_price_source("https://prices.example.com/{mint}", "/{mint}/usd");
+        custom.updated_at_pointer = Some("/{mint}/updated".to_string());
+
+        let (coingecko_errors, _) = price_source_issues(PriceSource::CoinGecko, None, 0, 60);
+        let (custom_errors, _) = price_source_issues(PriceSource::Custom, Some(custom), 0, 60);
+        std::env::remove_var("COINGECKO_API_KEY");
+
+        assert!(coingecko_errors.is_empty(), "{coingecko_errors:?}");
+        assert!(custom_errors.is_empty(), "{custom_errors:?}");
+    }
+
+    #[test]
+    fn test_price_age_check_rejects_sources_without_update_time() {
+        for source in [PriceSource::Mock, PriceSource::Jupiter] {
+            let (errors, _) = price_source_issues(source.clone(), None, 0, 60);
+
+            assert!(
+                errors.iter().any(|e| e.contains("max_price_age_secs must be 0")),
+                "{source:?}: {errors:?}"
+            );
+        }
+
+        let custom = custom_price_source("https://prices.example.com/{mint}", "/{mint}/usd");
+        for custom in [Some(custom), None] {
+            let (errors, _) = price_source_issues(PriceSource::Custom, custom, 0, 60);
+
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains("requires custom_price_source.updated_at_pointer")),
+                "{errors:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_custom_api_key_header_and_env_must_be_paired() {
         let mut custom = custom_price_source("https://prices.example.com/{mint}", "/{mint}");
         custom.api_key_header = Some("x-api-key".to_string());
@@ -1070,8 +1136,8 @@ mod tests {
         std::env::set_var("COINGECKO_API_KEY", "test-key");
         let custom = custom_price_source("https://prices.example.com/{mint}", "/{mint}");
 
-        let (coingecko_errors, _) = price_source_issues(PriceSource::CoinGecko, None, 10);
-        let (custom_errors, _) = price_source_issues(PriceSource::Custom, Some(custom), 10);
+        let (coingecko_errors, _) = price_source_issues(PriceSource::CoinGecko, None, 10, 0);
+        let (custom_errors, _) = price_source_issues(PriceSource::Custom, Some(custom), 10, 0);
         std::env::remove_var("COINGECKO_API_KEY");
 
         for errors in [coingecko_errors, custom_errors] {
@@ -1103,6 +1169,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -1148,6 +1215,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -1192,6 +1260,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -1494,6 +1563,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -1547,6 +1617,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -1597,6 +1668,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -1656,6 +1728,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -1700,6 +1773,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -1749,6 +1823,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -1795,6 +1870,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -1834,6 +1910,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -1862,6 +1939,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -1926,6 +2004,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -1965,6 +2044,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -2005,6 +2085,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -2050,6 +2131,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -2093,6 +2175,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -2140,6 +2223,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -2339,6 +2423,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -2680,6 +2765,7 @@ mod tests {
                 allow_durable_transactions: true,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -2726,6 +2812,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -2772,6 +2859,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -2817,6 +2905,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -2871,6 +2960,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -2925,6 +3015,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
@@ -3184,6 +3275,7 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],

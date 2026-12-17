@@ -98,6 +98,22 @@ impl ConfigValidator {
             ));
         }
 
+        if config.validation.max_price_age_secs > 0 {
+            match (&config.validation.price_source, &config.validation.custom_price_source) {
+                (PriceSource::CoinGecko, _) => {}
+                (PriceSource::Custom, Some(custom)) if custom.updated_at_pointer.is_some() => {}
+                (PriceSource::Custom, _) => errors.push(
+                    "max_price_age_secs requires custom_price_source.updated_at_pointer when \
+                     price_source = Custom"
+                        .to_string(),
+                ),
+                (source, _) => errors.push(format!(
+                    "max_price_age_secs must be 0 when price_source = {source:?}: it returns \
+                     prices without an update time, so every price would be rejected as stale"
+                )),
+            }
+        }
+
         if config.validation.allow_durable_transactions {
             warnings.push(
                 "⚠️  SECURITY: allow_durable_transactions is enabled. \

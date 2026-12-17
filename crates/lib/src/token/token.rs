@@ -304,6 +304,24 @@ mod tests_token {
     }
 
     #[tokio::test]
+    async fn test_get_token_price_and_decimals_rejects_undated_price_when_age_checked() {
+        let _lock = ConfigMockBuilder::new().build_and_setup();
+        let mut config = get_config().unwrap();
+        config.validation.max_price_age_secs = 60;
+        let mint = Pubkey::from_str(USDC_DEVNET_MINT).unwrap();
+        let rpc_client = RpcMockBuilder::new().with_mint_account(6).build();
+
+        let result = TokenUtil::get_token_price_and_decimals(&mint, &rpc_client, &config).await;
+
+        assert_eq!(
+            result.err(),
+            Some(KoraError::ValidationError(
+                "Oracle price data has no update time; cannot verify age".to_string()
+            ))
+        );
+    }
+
+    #[tokio::test]
     async fn test_get_token_price_and_decimals_account_not_found() {
         let _lock = ConfigMockBuilder::new().with_cache_enabled(false).build_and_setup();
         let config = get_config().unwrap();
@@ -1563,6 +1581,7 @@ mod tests_token {
                         confidence: 1.0,
                         source: PriceSource::Mock,
                         block_id: None,
+                        updated_at: None,
                     },
                 );
             }
@@ -1726,6 +1745,7 @@ mod tests_token {
                         confidence: 1.0,
                         source: PriceSource::Mock,
                         block_id: None,
+                        updated_at: None,
                     },
                 );
             }

@@ -19,6 +19,29 @@ pub struct TokenPrice {
     pub source: PriceSource,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub block_id: Option<u64>,
+    /// Unix seconds of the source's last update of this price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<i64>,
+}
+
+impl TokenPrice {
+    pub fn check_age(&self, label: &str, max_age_secs: u64, now: i64) -> Result<(), KoraError> {
+        if max_age_secs == 0 {
+            return Ok(());
+        }
+        let updated_at = self.updated_at.ok_or_else(|| {
+            KoraError::ValidationError(format!(
+                "Oracle price data{label} has no update time; cannot verify age"
+            ))
+        })?;
+        let age = u64::try_from(now.saturating_sub(updated_at)).unwrap_or(0);
+        if age > max_age_secs {
+            return Err(KoraError::ValidationError(format!(
+                "Oracle price data{label} is stale: age {age}s exceeds max {max_age_secs}s"
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -181,6 +204,60 @@ mod tests {
     use crate::tests::oracle_mock::{spawn_hanging_server, HangingOracle};
     use std::time::Duration;
 
+    const NOW: i64 = 1_800_000_000;
+
+    fn price_updated_at(updated_at: Option<i64>) -> TokenPrice {
+        TokenPrice {
+            price: Decimal::ONE,
+            confidence: 0.95,
+            source: PriceSource::CoinGecko,
+            block_id: None,
+            updated_at,
+        }
+    }
+
+    #[test]
+    fn test_check_age_accepts_prices_within_max_age() {
+        for updated_at in [NOW, NOW - 60, NOW + 30] {
+            assert_eq!(price_updated_at(Some(updated_at)).check_age("", 60, NOW), Ok(()));
+        }
+    }
+
+    #[test]
+    fn test_check_age_rejects_old_or_undated_prices() {
+        assert_eq!(
+            price_updated_at(Some(NOW - 61)).check_age(" for mint", 60, NOW),
+            Err(KoraError::ValidationError(
+                "Oracle price data for mint is stale: age 61s exceeds max 60s".to_string()
+            ))
+        );
+        assert_eq!(
+            price_updated_at(None).check_age("", 60, NOW),
+            Err(KoraError::ValidationError(
+                "Oracle price data has no update time; cannot verify age".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn test_check_age_disabled_accepts_every_price() {
+        for updated_at in [None, Some(0), Some(NOW - 1_000_000)] {
+            assert_eq!(price_updated_at(updated_at).check_age("", 0, NOW), Ok(()));
+        }
+    }
+
+    #[test]
+    fn test_token_price_without_updated_at_deserializes() {
+        let price: TokenPrice = serde_json::from_str(
+            r#"{"price":"0.5","confidence":0.95,"source":"Jupiter","block_id":7}"#,
+        )
+        .unwrap();
+
+        assert_eq!(price.updated_at, None);
+        assert_eq!(price.block_id, Some(7));
+        assert!(!serde_json::to_string(&price).unwrap().contains("updated_at"));
+    }
+
     #[tokio::test]
     async fn test_price_oracle_retries() {
         let mut mock_oracle = MockPriceOracle::new();
@@ -194,6 +271,7 @@ mod tests {
                         confidence: 0.95,
                         source: PriceSource::Jupiter,
                         block_id: None,
+                        updated_at: None,
                     },
                 );
             }
@@ -245,6 +323,7 @@ mod tests {
                         confidence: 0.95,
                         source: PriceSource::Jupiter,
                         block_id: None,
+                        updated_at: None,
                     },
                 );
             }

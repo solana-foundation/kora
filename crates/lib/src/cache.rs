@@ -52,6 +52,13 @@ static PRICE_ORACLE: OnceCell<(PriceSource, Arc<RetryingPriceOracle>)> = OnceCel
 /// don't bother evicting entries.
 static PRICE_FETCH_LOCKS: OnceCell<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceCell::const_new();
 
+#[derive(Debug, Clone, Copy)]
+struct PriceFreshness {
+    min_block_id: Option<u64>,
+    max_age_secs: u64,
+    now: i64,
+}
+
 /// Cached account data with metadata
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedAccount {
@@ -414,15 +421,14 @@ impl CacheUtil {
     /// Read cached prices for the given mints from Redis. Mints with no entry
     /// (or whose entry fails to deserialize) are returned in `misses`.
     ///
-    /// When `min_fresh_block_id` is `Some`, any cached price with a `block_id`
-    /// at or below that slot is treated as a miss so the caller refetches a
-    /// fresh price instead of letting downstream staleness validation reject
-    /// the request.
+    /// Any cached price that `freshness` marks stale is treated as a miss so
+    /// the caller refetches a fresh price instead of letting downstream
+    /// staleness validation reject the request.
     async fn get_prices_from_cache(
         pool: &Pool,
         source: &PriceSource,
         mint_addresses: &[String],
-        min_fresh_block_id: Option<u64>,
+        freshness: PriceFreshness,
     ) -> Result<(HashMap<String, TokenPrice>, Vec<String>), KoraError> {
         let mut conn = Self::get_connection(pool).await?;
 
@@ -443,7 +449,7 @@ impl CacheUtil {
         for (mint, value) in mint_addresses.iter().zip(raw) {
             match value.as_deref().map(serde_json::from_str::<TokenPrice>) {
                 Some(Ok(price)) => {
-                    if Self::is_cached_price_stale(&price, min_fresh_block_id) {
+                    if Self::is_cached_price_stale(&price, freshness) {
                         misses.push(mint.clone());
                     } else {
                         hits.insert(mint.clone(), price);
@@ -492,34 +498,42 @@ impl CacheUtil {
         Ok(())
     }
 
-    /// Returns `true` if a cached price's `block_id` is at or below the
-    /// minimum-fresh slot, meaning the cached value would fail downstream
-    /// staleness validation and should be refetched. Cached prices missing a
-    /// `block_id` are treated as fresh here; the validation layer enforces
-    /// the missing-block_id case.
-    fn is_cached_price_stale(price: &TokenPrice, min_fresh_block_id: Option<u64>) -> bool {
-        match (min_fresh_block_id, price.block_id) {
+    /// Returns `true` if a cached price would fail downstream staleness
+    /// validation and should be refetched: its `block_id` is at or below the
+    /// minimum-fresh slot, or it fails the `max_price_age_secs` check. Cached
+    /// prices missing a `block_id` are treated as fresh here; the validation
+    /// layer enforces the missing-block_id case. Cached prices missing an
+    /// update time are refetched while the age check is on.
+    fn is_cached_price_stale(price: &TokenPrice, freshness: PriceFreshness) -> bool {
+        let slot_stale = match (freshness.min_block_id, price.block_id) {
             (Some(threshold), Some(block_id)) => block_id <= threshold,
             _ => false,
-        }
+        };
+        slot_stale || price.check_age("", freshness.max_age_secs, freshness.now).is_err()
     }
 
-    /// Compute the minimum `block_id` a cached price must have to be considered
-    /// fresh. Returns `None` when staleness validation is disabled
+    /// Compute what a cached price must satisfy to be considered fresh.
+    /// `min_block_id` is `None` when slot staleness validation is disabled
     /// (`max_price_staleness_slots == 0`), so the cache layer doesn't pay for
     /// an extra `get_slot` RPC.
-    async fn min_fresh_price_block_id(
+    async fn price_freshness(
         rpc_client: &RpcClient,
         config: &Config,
-    ) -> Result<Option<u64>, KoraError> {
+    ) -> Result<PriceFreshness, KoraError> {
         let max_staleness = config.validation.max_price_staleness_slots;
-        if max_staleness == 0 {
-            return Ok(None);
-        }
-        let current_slot = rpc_client.get_slot().await.map_err(|e| {
-            KoraError::RpcError(format!("Failed to get current slot: {}", sanitize_error!(e)))
-        })?;
-        Ok(Some(current_slot.saturating_sub(max_staleness)))
+        let min_block_id = if max_staleness == 0 {
+            None
+        } else {
+            let current_slot = rpc_client.get_slot().await.map_err(|e| {
+                KoraError::RpcError(format!("Failed to get current slot: {}", sanitize_error!(e)))
+            })?;
+            Some(current_slot.saturating_sub(max_staleness))
+        };
+        Ok(PriceFreshness {
+            min_block_id,
+            max_age_secs: config.validation.max_price_age_secs,
+            now: chrono::Utc::now().timestamp(),
+        })
     }
 
     /// Get token prices for the given mints, using Redis cache when available.
@@ -532,7 +546,7 @@ impl CacheUtil {
     ///
     /// When `validation.max_price_staleness_slots > 0`, cached prices whose
     /// `block_id` is older than the threshold are treated as misses and
-    /// refetched, so a stale-but-cached price is replaced transparently
+    /// refetched, and likewise for `max_price_age_secs` and `updated_at`, so a stale-but-cached price is replaced transparently
     /// instead of being served to the staleness validator only to be rejected.
     pub async fn get_or_fetch_token_prices(
         rpc_client: &RpcClient,
@@ -552,14 +566,12 @@ impl CacheUtil {
                 .await;
         };
 
-        let min_fresh_block_id = Self::min_fresh_price_block_id(rpc_client, config).await?;
+        let freshness = Self::price_freshness(rpc_client, config).await?;
         let source = &config.validation.price_source;
 
         // Try cache first; on errors, fall through to a full live fetch.
         let (mut hits, misses) =
-            match Self::get_prices_from_cache(pool, source, mint_addresses, min_fresh_block_id)
-                .await
-            {
+            match Self::get_prices_from_cache(pool, source, mint_addresses, freshness).await {
                 Ok(result) => result,
                 Err(e) => {
                     log::warn!("Failed to read prices from cache, falling back to oracle: {e}");
@@ -574,8 +586,7 @@ impl CacheUtil {
             return Ok(hits);
         }
 
-        let fetched =
-            Self::fetch_misses_with_singleflight(config, pool, misses, min_fresh_block_id).await?;
+        let fetched = Self::fetch_misses_with_singleflight(config, pool, misses, freshness).await?;
         hits.extend(fetched);
         Ok(hits)
     }
@@ -591,7 +602,7 @@ impl CacheUtil {
         config: &Config,
         pool: &Pool,
         misses: Vec<String>,
-        min_fresh_block_id: Option<u64>,
+        freshness: PriceFreshness,
     ) -> Result<HashMap<String, TokenPrice>, KoraError> {
         let mut sorted_misses = misses;
         sorted_misses.sort();
@@ -608,9 +619,7 @@ impl CacheUtil {
         // Re-read the cache while holding the locks: prior leaders may have
         // populated some keys while we waited.
         let (mut hits, still_missing) =
-            match Self::get_prices_from_cache(pool, source, &sorted_misses, min_fresh_block_id)
-                .await
-            {
+            match Self::get_prices_from_cache(pool, source, &sorted_misses, freshness).await {
                 Ok(result) => result,
                 Err(e) => {
                     log::warn!("Failed to re-read prices from cache after lock acquisition: {e}");
@@ -864,6 +873,27 @@ mod tests {
         assert_eq!(jupiter_key, format!("kora:price:jupiter:{mint}"));
         assert_eq!(mock_key, format!("kora:price:mock:{mint}"));
         assert_ne!(jupiter_key, mock_key);
+    }
+
+    #[test]
+    fn test_cached_price_past_max_age_is_stale() {
+        let now = 1_800_000_000;
+        let freshness = PriceFreshness { min_block_id: None, max_age_secs: 60, now };
+        let cached = |updated_at| TokenPrice {
+            price: rust_decimal::Decimal::ONE,
+            confidence: 0.95,
+            source: PriceSource::CoinGecko,
+            block_id: None,
+            updated_at,
+        };
+
+        assert!(!CacheUtil::is_cached_price_stale(&cached(Some(now - 60)), freshness));
+        assert!(CacheUtil::is_cached_price_stale(&cached(Some(now - 61)), freshness));
+        assert!(CacheUtil::is_cached_price_stale(&cached(None), freshness));
+        assert!(!CacheUtil::is_cached_price_stale(
+            &cached(None),
+            PriceFreshness { max_age_secs: 0, ..freshness }
+        ));
     }
 
     #[tokio::test]

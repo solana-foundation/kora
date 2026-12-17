@@ -24,7 +24,13 @@ impl MockedPriceOracle {
             WSOL_DEVNET_MINT => DEFAULT_MOCKED_WSOL_PRICE,
             _ => DEFAULT_MOCKED_PRICE,
         };
-        TokenPrice { price, confidence: 1.0, source: PriceSource::Mock, block_id: None }
+        TokenPrice {
+            price,
+            confidence: 1.0,
+            source: PriceSource::Mock,
+            block_id: None,
+            updated_at: None,
+        }
     }
 }
 
