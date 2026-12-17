@@ -44,6 +44,9 @@ fn jupiter_error(error: FetchError) -> KoraError {
         FetchError::Status { status, .. } => {
             KoraError::RpcError(format!("Jupiter API error: {status}"))
         }
+        FetchError::BodyTooLarge => {
+            KoraError::RpcError("Jupiter response exceeded maximum size".to_string())
+        }
         FetchError::Parse(e) => {
             KoraError::RpcError(format!("Failed to parse Jupiter response: {}", sanitize_error!(e)))
         }
@@ -230,15 +233,12 @@ mod tests {
             r#"{{"{SOL_MINT}":{{"usdPrice":100.0,"blockId":1,"decimals":9}},"{JUP_MINT}":{{"usdPrice":1.0,"blockId":1}}}}"#
         );
 
-        let (url, result) = fetch_jup(200, &body).await;
+        let (_, result) = fetch_jup(200, &body).await;
 
-        assert_eq!(
+        assert!(matches!(
             result.err(),
-            Some(KoraError::RpcError(format!(
-                "Failed to parse Jupiter response: error decoding response body for url \
-                 ({url}[REDACTED_PATH])"
-            )))
-        );
+            Some(KoraError::RpcError(msg)) if msg.starts_with("Failed to parse Jupiter response: missing field `decimals`")
+        ));
     }
 
     #[tokio::test]

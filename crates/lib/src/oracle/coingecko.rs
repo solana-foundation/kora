@@ -230,7 +230,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_error_body_message_is_surfaced() {
+    async fn test_error_body_message_is_omitted_from_rpc_error() {
         let limit = "Number of contract addresses in the request exceeds the allowed limit of 1 contract address.";
         let cases = [
             (
@@ -238,25 +238,29 @@ mod tests {
                 format!(
                     r#"{{"timestamp":"2026-12-17T00:00:00Z","error_code":10012,"status":{{"error_message":"{limit}"}}}}"#
                 ),
-                format!("CoinGecko price API error: 400 Bad Request: {limit}"),
+                Some(limit),
+                "CoinGecko price API error: 400 Bad Request",
             ),
             (
                 403,
                 r#"{"status":{"error_code":403,"error_message":"Please add a descriptive User-Agent"}}"#
                     .to_string(),
-                "CoinGecko price API error: 403 Forbidden: Please add a descriptive User-Agent"
-                    .to_string(),
+                Some("Please add a descriptive User-Agent"),
+                "CoinGecko price API error: 403 Forbidden",
             ),
             (
                 500,
                 "upstream unavailable".to_string(),
-                "CoinGecko price API error: 500 Internal Server Error".to_string(),
+                None,
+                "CoinGecko price API error: 500 Internal Server Error",
             ),
         ];
-        for (status, body, expected) in cases {
+        for (status, body, logged_detail, expected) in cases {
+            assert_eq!(error_message(&body).as_deref(), logged_detail);
+
             let result = fetch_token_price(status, &body).await;
 
-            assert_eq!(result.err(), Some(KoraError::RpcError(expected)), "{body}");
+            assert_eq!(result.err(), Some(KoraError::RpcError(expected.to_string())), "{body}");
         }
     }
 

@@ -27,6 +27,8 @@ pub struct TokenPrice {
     pub updated_at: Option<i64>,
 }
 
+const MAX_FUTURE_SKEW_SECS: i64 = 60;
+
 impl TokenPrice {
     pub fn check_age(&self, label: &str, max_age_secs: u64, now: i64) -> Result<(), KoraError> {
         if max_age_secs == 0 {
@@ -37,6 +39,11 @@ impl TokenPrice {
                 "Oracle price data{label} has no update time; cannot verify age"
             ))
         })?;
+        if updated_at > now.saturating_add(MAX_FUTURE_SKEW_SECS) {
+            return Err(KoraError::ValidationError(format!(
+                "Oracle price data{label} has future update time: {updated_at} exceeds now ({now}) by more than {MAX_FUTURE_SKEW_SECS}s"
+            )));
+        }
         let age = u64::try_from(now.saturating_sub(updated_at)).unwrap_or(0);
         if age > max_age_secs {
             return Err(KoraError::ValidationError(format!(
@@ -154,6 +161,7 @@ impl RetryingPriceOracle {
         let client = Client::builder()
             .connect_timeout(ORACLE_CONNECT_TIMEOUT)
             .timeout(ORACLE_REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("kora/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("Failed to build reqwest client");
@@ -221,8 +229,20 @@ mod tests {
 
     #[test]
     fn test_check_age_accepts_prices_within_max_age() {
-        for updated_at in [NOW, NOW - 60, NOW + 30] {
+        for updated_at in [NOW, NOW - 60, NOW + 30, NOW + MAX_FUTURE_SKEW_SECS] {
             assert_eq!(price_updated_at(Some(updated_at)).check_age("", 60, NOW), Ok(()));
+        }
+    }
+
+    #[test]
+    fn test_check_age_rejects_far_future_timestamps() {
+        for updated_at in [NOW + MAX_FUTURE_SKEW_SECS + 1, NOW * 1000] {
+            assert_eq!(
+                price_updated_at(Some(updated_at)).check_age(" for mint", 60, NOW),
+                Err(KoraError::ValidationError(format!(
+                    "Oracle price data for mint has future update time: {updated_at} exceeds now ({NOW}) by more than {MAX_FUTURE_SKEW_SECS}s"
+                )))
+            );
         }
     }
 

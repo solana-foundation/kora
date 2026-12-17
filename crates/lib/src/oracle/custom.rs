@@ -45,9 +45,8 @@ fn read_pointer<T>(
 ) -> Result<T, KoraError> {
     let pointer = pointer.replace(MINT_PLACEHOLDER, mint);
     let error = |problem: &str| {
-        let message = format!("custom_price_source.{field} {pointer:?} {problem}");
-        log::error!("{message}");
-        KoraError::RpcError(message)
+        log::error!("custom_price_source.{field} {pointer:?} {problem}");
+        KoraError::RpcError(format!("Invalid Custom price response for mint {mint}"))
     };
     let value = body.pointer(&pointer).ok_or_else(|| error("not found in response"))?;
     parse(value).ok_or_else(|| error(expected))
@@ -288,6 +287,39 @@ mod tests {
         mock.assert_async().await;
     }
 
+    #[tokio::test]
+    async fn test_shared_client_does_not_follow_redirects() {
+        let mut target = Server::new_async().await;
+        let target_mock = target
+            .mock("GET", "/stolen")
+            .with_body(batch_body("100.0", "1.0"))
+            .expect(0)
+            .create_async()
+            .await;
+
+        let mut server = Server::new_async().await;
+        let _redirect = server
+            .mock("GET", "/prices")
+            .match_query(Matcher::Any)
+            .with_status(302)
+            .with_header("location", format!("{}/stolen", target.url()).as_str())
+            .create_async()
+            .await;
+
+        let oracle = crate::oracle::RetryingPriceOracle::new(
+            1,
+            std::time::Duration::from_millis(1),
+            std::sync::Arc::new(custom_oracle(
+                format!("{}/prices?ids={{mints}}", server.url()),
+                "/{mint}/usd",
+            )),
+        );
+
+        let err = oracle.get_token_price(TOKEN_MINT).await.unwrap_err();
+        target_mock.assert_async().await;
+        assert_eq!(err, KoraError::RpcError("Custom price API error: 302 Found".to_string()));
+    }
+
     async fn fetch_token_price(
         server: &Server,
         oracle_auth: Option<(&str, &str)>,
@@ -365,20 +397,13 @@ mod tests {
         let missing = format!(
             r#"{{"{SOL_MINT}":{{"usd":100,"last_updated_at":900}},"{TOKEN_MINT}":{{"usd":1}}}}"#
         );
-        let pointer =
-            format!(r#"custom_price_source.updated_at_pointer "/{TOKEN_MINT}/last_updated_at""#);
-        for (body, problem) in [
-            (missing, "not found in response"),
-            (timestamped_body("900", "900.5"), "is not a whole number of unix seconds"),
-            (timestamped_body("900", r#""soon""#), "is not a whole number of unix seconds"),
-        ] {
+        let expected = format!("Invalid Custom price response for mint {TOKEN_MINT}");
+        for body in
+            [missing, timestamped_body("900", "900.5"), timestamped_body("900", r#""soon""#)]
+        {
             let result = fetch_timestamped_price(body.clone()).await;
 
-            assert_eq!(
-                result.err(),
-                Some(KoraError::RpcError(format!("{pointer} {problem}"))),
-                "{body}"
-            );
+            assert_eq!(result.err(), Some(KoraError::RpcError(expected.clone())), "{body}");
         }
     }
 
@@ -436,23 +461,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_missing_or_non_numeric_price_names_the_pointer() {
-        let pointer = format!(r#"custom_price_source.price_pointer "/{TOKEN_MINT}/usd""#);
-        for (body, problem) in [
-            (format!(r#"{{"{SOL_MINT}":{{"usd":100}}}}"#), "not found in response"),
-            (batch_body("100", r#""cheap""#), "is not a number"),
-            (batch_body("100", "null"), "is not a number"),
+    async fn test_missing_or_non_numeric_price_omits_pointer_from_rpc_error() {
+        let expected = format!("Invalid Custom price response for mint {TOKEN_MINT}");
+        for body in [
+            format!(r#"{{"{SOL_MINT}":{{"usd":100}}}}"#),
+            batch_body("100", r#""cheap""#),
+            batch_body("100", "null"),
         ] {
             let mut server = Server::new_async().await;
             let _mock = serve_batch(&mut server, 200, body.clone()).await;
 
             let result = fetch_token_price(&server, None).await;
 
-            assert_eq!(
-                result.err(),
-                Some(KoraError::RpcError(format!("{pointer} {problem}"))),
-                "{body}"
-            );
+            assert_eq!(result.err(), Some(KoraError::RpcError(expected.clone())), "{body}");
         }
     }
 

@@ -278,7 +278,7 @@ api_key_env = "COINGECKO_DEMO_API_KEY" # name of the env var holding the key, no
 
 - `url` contains exactly one of `{mints}` (one request with SOL and every mint, comma-separated) or `{mint}` (one request per mint). `url` must use https. Plain http is accepted only for a loopback host (`localhost`, `127.0.0.0/8`, `::1`), such as a local sidecar proxy.
 - `price_pointer` must start with `/` and contain `{mint}`. The value may be a JSON number or a numeric string.
-- `updated_at_pointer` follows the same rules. Its value must be an integer number of unix seconds, as a JSON number or a string, and a request fails when it is missing. Milliseconds read as a time in the future, which counts as age 0 and silently disables `max_price_age_secs`.
+- `updated_at_pointer` follows the same rules. Its value must be an integer number of unix seconds, as a JSON number or a string, and a request fails when it is missing. Values more than 60 seconds in the future (such as Unix milliseconds) are rejected when `max_price_age_secs` is non-zero.
 - The table is not returned by `getConfig`, so a key in the URL query string stays private. Prefer `api_key_env` anyway.
 
 **`allow_durable_transactions`**: Allows nonce-based transactions. Security risk: transactions can be replayed after nonce advance.
