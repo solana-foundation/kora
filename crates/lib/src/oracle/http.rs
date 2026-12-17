@@ -89,10 +89,30 @@ impl HttpPriceOracle {
             };
 
         let sample = Self::sample_url(&url)?;
-        if !matches!(sample.scheme(), "http" | "https") || sample.host().is_none() {
-            return Err(KoraError::ConfigError(
-                "custom_price_source.url must be an http or https URL".to_string(),
-            ));
+        let loopback = match sample.host() {
+            Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+            Some(Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(Host::Ipv6(ip)) => ip.is_loopback(),
+            None => {
+                return Err(KoraError::ConfigError(
+                    "custom_price_source.url must be an http or https URL".to_string(),
+                ))
+            }
+        };
+        match sample.scheme() {
+            "https" => {}
+            "http" if loopback => {}
+            "http" => {
+                return Err(KoraError::ConfigError(
+                    "custom_price_source.url must use https unless the host is loopback"
+                        .to_string(),
+                ))
+            }
+            _ => {
+                return Err(KoraError::ConfigError(
+                    "custom_price_source.url must be an http or https URL".to_string(),
+                ))
+            }
         }
 
         if !config.price_pointer.starts_with('/')
@@ -137,17 +157,6 @@ impl HttpPriceOracle {
         Url::parse(&sample).map_err(|_| {
             KoraError::ConfigError("custom_price_source.url is not a valid URL".to_string())
         })
-    }
-
-    pub(crate) fn plaintext_remote_host(&self) -> Option<String> {
-        let url = Self::sample_url(&self.url).ok()?;
-        let loopback = match url.host()? {
-            Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
-            Host::Ipv4(ip) => ip.is_loopback(),
-            Host::Ipv6(ip) => ip.is_loopback(),
-        };
-        (url.scheme() != "https" && !loopback)
-            .then(|| url.host_str().unwrap_or_default().to_string())
     }
 
     async fn fetch_json(&self, client: &Client, url: &str) -> Result<Value, KoraError> {

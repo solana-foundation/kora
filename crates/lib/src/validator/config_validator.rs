@@ -1002,21 +1002,23 @@ mod tests {
     }
 
     #[test]
-    fn test_custom_plaintext_url_to_remote_host_warns() {
+    fn test_custom_plaintext_url_rejected_unless_loopback() {
         let remote =
             custom_price_source("http://prices.example.com/?key=SECRET&ids={mints}", "/{mint}");
-        let loopback = custom_price_source("http://127.0.0.1:8080/{mint}", "/{mint}");
-
-        let (_, remote_warnings) = price_source_issues(PriceSource::Custom, Some(remote), 0);
-        let (_, loopback_warnings) = price_source_issues(PriceSource::Custom, Some(loopback), 0);
-
-        let warning = remote_warnings
+        let remote_errors = custom_errors(remote);
+        let error = remote_errors
             .iter()
-            .find(|w| w.contains("without https"))
-            .expect("plaintext remote URL should warn");
-        assert!(warning.contains("prices.example.com"));
-        assert!(!warning.contains("SECRET"));
-        assert!(!loopback_warnings.iter().any(|w| w.contains("without https")));
+            .find(|e| e.contains("must use https"))
+            .expect("plaintext remote URL should be rejected");
+        assert!(!error.contains("SECRET"));
+
+        for url in [
+            "http://127.0.0.1:8080/{mint}",
+            "http://localhost:8080/{mint}",
+            "http://[::1]:8080/{mint}",
+        ] {
+            assert!(custom_errors(custom_price_source(url, "/{mint}")).is_empty(), "{url}");
+        }
     }
 
     #[test]

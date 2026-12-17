@@ -70,16 +70,11 @@ impl ConfigValidator {
                 None => errors.push(
                     "price_source = Custom requires [validation.custom_price_source]".to_string(),
                 ),
-                Some(custom) => match HttpPriceOracle::custom(custom) {
-                    Ok(oracle) => {
-                        if let Some(host) = oracle.plaintext_remote_host() {
-                            warnings.push(format!(
-                                "custom_price_source.url sends price requests to {host} without https"
-                            ));
-                        }
+                Some(custom) => {
+                    if let Err(e) = HttpPriceOracle::custom(custom) {
+                        errors.push(e.to_string());
                     }
-                    Err(e) => errors.push(e.to_string()),
-                },
+                }
             },
             PriceSource::Jupiter | PriceSource::Mock => {}
         }

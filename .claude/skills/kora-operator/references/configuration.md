@@ -272,7 +272,7 @@ api_key_header = "x-cg-demo-api-key"  # optional, set together with api_key_env
 api_key_env = "COINGECKO_DEMO_API_KEY" # name of the env var holding the key, not the key
 ```
 
-- `url` contains exactly one of `{mints}` (one request with SOL and every mint, comma-separated) or `{mint}` (one request per mint). Use https: plain http to a non-loopback host only warns.
+- `url` contains exactly one of `{mints}` (one request with SOL and every mint, comma-separated) or `{mint}` (one request per mint). `url` must use https. Plain http is accepted only for a loopback host (`localhost`, `127.0.0.0/8`, `::1`), such as a local sidecar proxy.
 - `price_pointer` must start with `/` and contain `{mint}`. The value may be a JSON number or a numeric string.
 - The table is not returned by `getConfig`, so a key in the URL query string stays private. Prefer `api_key_env` anyway.
 
