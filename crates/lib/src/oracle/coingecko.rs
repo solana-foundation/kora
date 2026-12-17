@@ -58,7 +58,7 @@ fn usd_quote(response: &CoinGeckoResponse, mint: &str) -> Result<UsdQuote, KoraE
     let updated_at = quote
         .and_then(|quote| quote.last_updated_at)
         .ok_or_else(|| error(format!("CoinGecko returned no last_updated_at for mint {mint}")))?;
-    Ok(UsdQuote { usd, updated_at: Some(updated_at) })
+    Ok(UsdQuote { usd, updated_at: Some(updated_at), block_id: None })
 }
 
 impl CoinGeckoPriceOracle {
@@ -107,9 +107,11 @@ impl PriceOracle for CoinGeckoPriceOracle {
             self.base_url,
             mints.join(",")
         );
+        let (name, value) = &self.auth;
         let response: CoinGeckoResponse =
-            fetch_json(client, &url, Some(&self.auth), &PriceSource::CoinGecko, error_message)
-                .await?;
+            fetch_json(client.get(&url).header(name, value), Some(error_message))
+                .await
+                .map_err(|e| e.into_kora_error(&PriceSource::CoinGecko))?;
         let quotes = mints
             .into_iter()
             .map(|mint| Ok((mint, usd_quote(&response, mint)?)))

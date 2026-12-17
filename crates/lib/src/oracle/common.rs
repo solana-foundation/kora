@@ -2,7 +2,7 @@ use super::{validate_usd_price, PriceSource, TokenPrice};
 use crate::{constant::SOL_MINT, error::KoraError, sanitize_error};
 use reqwest::{
     header::{HeaderName, HeaderValue},
-    Client, StatusCode,
+    RequestBuilder, StatusCode,
 };
 use rust_decimal::Decimal;
 use serde::de::DeserializeOwned;
@@ -16,6 +16,37 @@ pub(super) type ApiKeyHeader = (HeaderName, HeaderValue);
 pub(super) struct UsdQuote {
     pub usd: f64,
     pub updated_at: Option<i64>,
+    pub block_id: Option<u64>,
+}
+
+pub(super) enum FetchError {
+    Request(reqwest::Error),
+    RateLimited,
+    Status { status: StatusCode, detail: Option<String> },
+    Parse(reqwest::Error),
+}
+
+impl FetchError {
+    pub(super) fn into_kora_error(self, source: &PriceSource) -> KoraError {
+        match self {
+            Self::Request(e) => KoraError::RpcError(format!(
+                "{source:?} price API request failed: {}",
+                sanitize_error!(e.without_url())
+            )),
+            Self::RateLimited => KoraError::RateLimitExceeded,
+            Self::Status { status, detail: Some(detail) } => KoraError::RpcError(format!(
+                "{source:?} price API error: {status}: {}",
+                sanitize_error!(detail)
+            )),
+            Self::Status { status, detail: None } => {
+                KoraError::RpcError(format!("{source:?} price API error: {status}"))
+            }
+            Self::Parse(e) => KoraError::RpcError(format!(
+                "Failed to parse {source:?} price response: {}",
+                sanitize_error!(e.without_url())
+            )),
+        }
+    }
 }
 
 pub(super) fn non_empty_env(name: &str) -> Option<String> {
@@ -46,44 +77,26 @@ pub(super) fn mints_with_sol_first(mint_addresses: &[String]) -> Vec<&str> {
 }
 
 pub(super) async fn fetch_json<T: DeserializeOwned>(
-    client: &Client,
-    url: &str,
-    auth: Option<&ApiKeyHeader>,
-    source: &PriceSource,
-    error_detail: fn(&str) -> Option<String>,
-) -> Result<T, KoraError> {
-    let mut request = client.get(url);
-    if let Some((name, value)) = auth {
-        request = request.header(name, value);
-    }
-
-    let response = request.send().await.map_err(|e| {
-        KoraError::RpcError(format!(
-            "{source:?} price API request failed: {}",
-            sanitize_error!(e.without_url())
-        ))
-    })?;
+    request: RequestBuilder,
+    error_detail: Option<fn(&str) -> Option<String>>,
+) -> Result<T, FetchError> {
+    let response = request.send().await.map_err(FetchError::Request)?;
 
     match response.status() {
         status if status.is_success() => {}
-        StatusCode::TOO_MANY_REQUESTS => return Err(KoraError::RateLimitExceeded),
+        StatusCode::TOO_MANY_REQUESTS => return Err(FetchError::RateLimited),
         status => {
-            let detail = response.text().await.ok().and_then(|body| error_detail(&body));
-            return Err(KoraError::RpcError(match detail {
-                Some(detail) => {
-                    format!("{source:?} price API error: {status}: {}", sanitize_error!(detail))
+            let detail = match error_detail {
+                Some(error_detail) => {
+                    response.text().await.ok().and_then(|body| error_detail(&body))
                 }
-                None => format!("{source:?} price API error: {status}"),
-            }));
+                None => None,
+            };
+            return Err(FetchError::Status { status, detail });
         }
     }
 
-    response.json().await.map_err(|e| {
-        KoraError::RpcError(format!(
-            "Failed to parse {source:?} price response: {}",
-            sanitize_error!(e.without_url())
-        ))
-    })
+    response.json().await.map_err(FetchError::Parse)
 }
 
 pub(super) fn to_sol_prices(
@@ -91,22 +104,21 @@ pub(super) fn to_sol_prices(
     mint_addresses: &[String],
     usd_quotes: &HashMap<&str, UsdQuote>,
 ) -> Result<HashMap<String, TokenPrice>, KoraError> {
-    let quote = |mint: &str| {
-        let quote = *usd_quotes.get(mint).ok_or_else(|| {
-            KoraError::RpcError(format!("No price data from {source:?} for mint {mint}"))
-        })?;
-        validate_usd_price(quote.usd, mint)?;
-        Ok::<_, KoraError>(quote)
-    };
-
-    let sol = quote(SOL_MINT)?;
+    let sol = *usd_quotes
+        .get(SOL_MINT)
+        .ok_or_else(|| KoraError::RpcError(format!("No SOL price data from {source:?}")))?;
+    validate_usd_price(sol.usd, SOL_MINT)?;
     let sol_usd = Decimal::from_f64_retain(sol.usd)
         .ok_or_else(|| KoraError::RpcError(format!("Invalid SOL price from {source:?}")))?;
 
     mint_addresses
         .iter()
         .map(|mint| {
-            let token = quote(mint)?;
+            let token = *usd_quotes.get(mint.as_str()).ok_or_else(|| {
+                log::error!("No price data for mint {mint} from {source:?}");
+                KoraError::RpcError(format!("No price data from {source:?} for mint {mint}"))
+            })?;
+            validate_usd_price(token.usd, mint)?;
             let token_usd = Decimal::from_f64_retain(token.usd).ok_or_else(|| {
                 KoraError::RpcError(format!("Invalid token price for mint {mint}"))
             })?;
@@ -116,7 +128,7 @@ pub(super) fn to_sol_prices(
                     price: token_usd / sol_usd,
                     confidence: HTTP_ORACLE_DEFAULT_CONFIDENCE,
                     source: source.clone(),
-                    block_id: None,
+                    block_id: token.block_id.min(sol.block_id),
                     updated_at: token.updated_at.min(sol.updated_at),
                 },
             ))

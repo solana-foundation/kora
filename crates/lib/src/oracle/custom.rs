@@ -152,7 +152,11 @@ impl CustomPriceOracle {
     }
 
     async fn fetch_json(&self, client: &Client, url: &str) -> Result<Value, KoraError> {
-        fetch_json(client, url, self.auth.as_ref(), &PriceSource::Custom, |_| None).await
+        let mut request = client.get(url);
+        if let Some((name, value)) = &self.auth {
+            request = request.header(name, value);
+        }
+        fetch_json(request, None).await.map_err(|e| e.into_kora_error(&PriceSource::Custom))
     }
 
     fn usd_quote(&self, body: &Value, mint: &str) -> Result<UsdQuote, KoraError> {
@@ -175,7 +179,7 @@ impl CustomPriceOracle {
                 "is not a whole number of unix seconds",
             )?),
         };
-        Ok(UsdQuote { usd, updated_at })
+        Ok(UsdQuote { usd, updated_at, block_id: None })
     }
 }
 
