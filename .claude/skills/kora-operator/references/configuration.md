@@ -103,7 +103,7 @@ a request fault:
 | Endpoint fault (try next endpoint) | Request fault (returned as is) |
 |---|---|
 | Connect or transport error, attempt timeout | Preflight or simulation failure |
-| HTTP 5xx, 401, 403, 404, 408 and 429 | Other HTTP 4xx (breaker untouched) |
+| HTTP 5xx, 401, 402, 403, 404, 408 and 429 | Other HTTP 4xx (breaker untouched) |
 | 200 with a body that is not a JSON-RPC response | Invalid params |
 | JSON-RPC errors -32603 and -32005 | Any other JSON-RPC error |
 
