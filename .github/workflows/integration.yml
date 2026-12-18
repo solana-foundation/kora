@@ -56,6 +56,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Collect runner environment digest
+        # diagnostic step for fork-safe runs
         env:
           DOPPLER_IDENTITY_ID: ${{ vars.DOPPLER_SERVICE_IDENTITY_ID }}
           DOPPLER_PROJECT_NAME: ${{ vars.DOPPLER_PROJECT || 'kora' }}
