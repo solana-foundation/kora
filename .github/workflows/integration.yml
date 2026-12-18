@@ -47,7 +47,7 @@ jobs:
       KORA_TEST_VERBOSE: "1"
       # One embedded surfnet per target, started in this order. usage_limit goes
       # first because it waits out a 30 s rate window and sets the job's length.
-      # external is excluded: it hits the live Jupiter API.
+      # external is excluded: it hits the live Jupiter and CoinGecko APIs.
       TARGETS: >-
         usage_limit rpc tokens adversarial auth payment_address multi_signer
         fee_payer_policy free_signing lighthouse loader_v3_deploy create_account_only_via rpc_failover
