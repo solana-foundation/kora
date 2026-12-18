@@ -7,6 +7,7 @@
 //        - Address lookup table resolution
 //        - External API interactions
 
+mod coingecko_integration;
 mod jito_integration;
 mod jupiter_integration;
 

@@ -283,6 +283,11 @@ pub struct ValidationConfig {
     /// When >0, prices with a block_id older than `current_slot - max_price_staleness_slots` are rejected.
     #[serde(default)]
     pub max_price_staleness_slots: u64,
+    /// Maximum allowed age of oracle price data in seconds. 0 = disabled (default).
+    /// When >0, prices whose source update time is older than `now - max_price_age_secs` are
+    /// rejected.
+    #[serde(default)]
+    pub max_price_age_secs: u64,
     /// Programs where at least one must be called by the transaction (OR semantics).
     /// Each required program must also be listed in `allowed_programs` or `sponsor_only_programs`.
     /// Default: empty (no restriction).
@@ -296,6 +301,22 @@ pub struct ValidationConfig {
     pub cross_cluster_check: bool,
     #[serde(default = "default_cross_cluster_endpoints", skip_serializing)]
     pub cross_cluster_endpoints: Vec<String>,
+    /// Not serialized: the URL may carry an API key.
+    #[serde(default, skip_serializing)]
+    pub custom_price_source: Option<CustomPriceSourceConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CustomPriceSourceConfig {
+    pub url: String,
+    pub price_pointer: String,
+    #[serde(default)]
+    pub api_key_header: Option<String>,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub updated_at_pointer: Option<String>,
 }
 
 pub(crate) fn default_allowed_transaction_versions() -> Vec<TransactionVersion> {
@@ -1294,6 +1315,37 @@ mod tests {
             rate_limit = 1
             "#
         )
+    }
+
+    #[test]
+    fn test_parse_custom_price_source_table() {
+        let config = crate::tests::toml_mock::create_invalid_config(&validation_toml_with(
+            r#"
+            [validation.custom_price_source]
+            url = "https://prices.example.com/v1?ids={mints}"
+            price_pointer = "/{mint}/usd"
+            api_key_header = "x-api-key"
+            api_key_env = "PRICE_API_KEY"
+            updated_at_pointer = "/{mint}/last_updated_at"
+            "#,
+        ))
+        .expect("TOML with [validation.custom_price_source] should parse");
+
+        assert_eq!(
+            config.validation.custom_price_source,
+            Some(CustomPriceSourceConfig {
+                url: "https://prices.example.com/v1?ids={mints}".to_string(),
+                price_pointer: "/{mint}/usd".to_string(),
+                api_key_header: Some("x-api-key".to_string()),
+                api_key_env: Some("PRICE_API_KEY".to_string()),
+                updated_at_pointer: Some("/{mint}/last_updated_at".to_string()),
+            })
+        );
+        assert!(crate::tests::toml_mock::create_invalid_config(&validation_toml_with(""))
+            .unwrap()
+            .validation
+            .custom_price_source
+            .is_none());
     }
 
     #[test]

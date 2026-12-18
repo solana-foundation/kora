@@ -1,6 +1,11 @@
 use crate::{
+    config::CustomPriceSourceConfig,
     error::KoraError,
-    oracle::{jupiter::JupiterPriceOracle, utils::OracleUtil},
+    oracle::{
+        coingecko::CoinGeckoPriceOracle, custom::CustomPriceOracle, jupiter::JupiterPriceOracle,
+        utils::OracleUtil,
+    },
+    validator::math_validator,
 };
 #[cfg(test)]
 use mockall::automock;
@@ -17,11 +22,43 @@ pub struct TokenPrice {
     pub source: PriceSource,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub block_id: Option<u64>,
+    /// Unix seconds of the source's last update of this price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<i64>,
+}
+
+const MAX_FUTURE_SKEW_SECS: i64 = 60;
+
+impl TokenPrice {
+    pub fn check_age(&self, label: &str, max_age_secs: u64, now: i64) -> Result<(), KoraError> {
+        if max_age_secs == 0 {
+            return Ok(());
+        }
+        let updated_at = self.updated_at.ok_or_else(|| {
+            KoraError::ValidationError(format!(
+                "Oracle price data{label} has no update time; cannot verify age"
+            ))
+        })?;
+        if updated_at > now.saturating_add(MAX_FUTURE_SKEW_SECS) {
+            return Err(KoraError::ValidationError(format!(
+                "Oracle price data{label} has future update time: {updated_at} exceeds now ({now}) by more than {MAX_FUTURE_SKEW_SECS}s"
+            )));
+        }
+        let age = u64::try_from(now.saturating_sub(updated_at)).unwrap_or(0);
+        if age > max_age_secs {
+            return Err(KoraError::ValidationError(format!(
+                "Oracle price data{label} is stale: age {age}s exceeds max {max_age_secs}s"
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum PriceSource {
     Jupiter,
+    CoinGecko,
+    Custom,
     Mock,
 }
 
@@ -31,6 +68,8 @@ impl PriceSource {
     pub fn as_cache_key(&self) -> &'static str {
         match self {
             PriceSource::Jupiter => "jupiter",
+            PriceSource::CoinGecko => "coingecko",
+            PriceSource::Custom => "custom",
             PriceSource::Mock => "mock",
         }
     }
@@ -56,14 +95,59 @@ pub struct RetryingPriceOracle {
     oracle: Arc<dyn PriceOracle + Send + Sync>,
 }
 
+const MAX_REASONABLE_PRICE: f64 = 1_000_000.0;
+const MIN_REASONABLE_PRICE: f64 = 0.000_000_001;
+
+pub(crate) fn validate_usd_price(price: f64, mint: &str) -> Result<(), KoraError> {
+    math_validator::validate_division(price)?;
+
+    if price > MAX_REASONABLE_PRICE {
+        log::error!(
+            "Price data for mint {} exceeds reasonable bounds: {} > {}",
+            mint,
+            price,
+            MAX_REASONABLE_PRICE
+        );
+        return Err(KoraError::RpcError(format!(
+            "Price data for mint {} exceeds reasonable bounds",
+            mint
+        )));
+    }
+
+    if price < MIN_REASONABLE_PRICE {
+        log::error!(
+            "Price data for mint {} below reasonable bounds: {} < {}",
+            mint,
+            price,
+            MIN_REASONABLE_PRICE
+        );
+        return Err(KoraError::RpcError(format!(
+            "Price data for mint {} below reasonable bounds",
+            mint
+        )));
+    }
+
+    Ok(())
+}
+
 const ORACLE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const ORACLE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn get_price_oracle(
     source: PriceSource,
+    custom: Option<&CustomPriceSourceConfig>,
 ) -> Result<Arc<dyn PriceOracle + Send + Sync>, KoraError> {
     match source {
         PriceSource::Jupiter => Ok(Arc::new(JupiterPriceOracle::new()?)),
+        PriceSource::CoinGecko => Ok(Arc::new(CoinGeckoPriceOracle::new()?)),
+        PriceSource::Custom => {
+            let config = custom.ok_or_else(|| {
+                KoraError::ConfigError(
+                    "price_source = Custom requires [validation.custom_price_source]".to_string(),
+                )
+            })?;
+            Ok(Arc::new(CustomPriceOracle::new(config)?))
+        }
         PriceSource::Mock => Ok(OracleUtil::get_mock_oracle_price()),
     }
 }
@@ -77,6 +161,8 @@ impl RetryingPriceOracle {
         let client = Client::builder()
             .connect_timeout(ORACLE_CONNECT_TIMEOUT)
             .timeout(ORACLE_REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("kora/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("Failed to build reqwest client");
         Self { client, max_retries, base_delay, oracle }
@@ -129,6 +215,72 @@ mod tests {
     use crate::tests::oracle_mock::{spawn_hanging_server, HangingOracle};
     use std::time::Duration;
 
+    const NOW: i64 = 1_800_000_000;
+
+    fn price_updated_at(updated_at: Option<i64>) -> TokenPrice {
+        TokenPrice {
+            price: Decimal::ONE,
+            confidence: 0.95,
+            source: PriceSource::CoinGecko,
+            block_id: None,
+            updated_at,
+        }
+    }
+
+    #[test]
+    fn test_check_age_accepts_prices_within_max_age() {
+        for updated_at in [NOW, NOW - 60, NOW + 30, NOW + MAX_FUTURE_SKEW_SECS] {
+            assert_eq!(price_updated_at(Some(updated_at)).check_age("", 60, NOW), Ok(()));
+        }
+    }
+
+    #[test]
+    fn test_check_age_rejects_far_future_timestamps() {
+        for updated_at in [NOW + MAX_FUTURE_SKEW_SECS + 1, NOW * 1000] {
+            assert_eq!(
+                price_updated_at(Some(updated_at)).check_age(" for mint", 60, NOW),
+                Err(KoraError::ValidationError(format!(
+                    "Oracle price data for mint has future update time: {updated_at} exceeds now ({NOW}) by more than {MAX_FUTURE_SKEW_SECS}s"
+                )))
+            );
+        }
+    }
+
+    #[test]
+    fn test_check_age_rejects_old_or_undated_prices() {
+        assert_eq!(
+            price_updated_at(Some(NOW - 61)).check_age(" for mint", 60, NOW),
+            Err(KoraError::ValidationError(
+                "Oracle price data for mint is stale: age 61s exceeds max 60s".to_string()
+            ))
+        );
+        assert_eq!(
+            price_updated_at(None).check_age("", 60, NOW),
+            Err(KoraError::ValidationError(
+                "Oracle price data has no update time; cannot verify age".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn test_check_age_disabled_accepts_every_price() {
+        for updated_at in [None, Some(0), Some(NOW - 1_000_000)] {
+            assert_eq!(price_updated_at(updated_at).check_age("", 0, NOW), Ok(()));
+        }
+    }
+
+    #[test]
+    fn test_token_price_without_updated_at_deserializes() {
+        let price: TokenPrice = serde_json::from_str(
+            r#"{"price":"0.5","confidence":0.95,"source":"Jupiter","block_id":7}"#,
+        )
+        .unwrap();
+
+        assert_eq!(price.updated_at, None);
+        assert_eq!(price.block_id, Some(7));
+        assert!(!serde_json::to_string(&price).unwrap().contains("updated_at"));
+    }
+
     #[tokio::test]
     async fn test_price_oracle_retries() {
         let mut mock_oracle = MockPriceOracle::new();
@@ -142,6 +294,7 @@ mod tests {
                         confidence: 0.95,
                         source: PriceSource::Jupiter,
                         block_id: None,
+                        updated_at: None,
                     },
                 );
             }
@@ -193,6 +346,7 @@ mod tests {
                         confidence: 0.95,
                         source: PriceSource::Jupiter,
                         block_id: None,
+                        updated_at: None,
                     },
                 );
             }

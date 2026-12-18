@@ -5,7 +5,7 @@ use crate::{
         BPF_LOADER_UPGRADEABLE_PROGRAM_ID, LIGHTHOUSE_PROGRAM_ID, LOADER_V4_PROGRAM_ID,
         STAKE_PROGRAM_ID, VOTE_PROGRAM_ID,
     },
-    oracle::PriceSource,
+    oracle::{coingecko::CoinGeckoPriceOracle, custom::CustomPriceOracle, PriceSource},
 };
 use solana_sdk::pubkey::Pubkey;
 use solana_system_interface::program::ID as SYSTEM_PROGRAM_ID;
@@ -58,6 +58,60 @@ impl ConfigValidator {
             errors.push(
                 "JUPITER_API_KEY environment variable not set. Required when price_source = Jupiter".to_string()
             );
+        }
+
+        match config.validation.price_source {
+            PriceSource::CoinGecko => {
+                if let Err(e) = CoinGeckoPriceOracle::new() {
+                    errors.push(e.to_string());
+                }
+            }
+            PriceSource::Custom => match &config.validation.custom_price_source {
+                None => errors.push(
+                    "price_source = Custom requires [validation.custom_price_source]".to_string(),
+                ),
+                Some(custom) => {
+                    if let Err(e) = CustomPriceOracle::new(custom) {
+                        errors.push(e.to_string());
+                    }
+                }
+            },
+            PriceSource::Jupiter | PriceSource::Mock => {}
+        }
+
+        if config.validation.price_source != PriceSource::Custom
+            && config.validation.custom_price_source.is_some()
+        {
+            warnings.push(
+                "[validation.custom_price_source] is ignored unless price_source = Custom"
+                    .to_string(),
+            );
+        }
+
+        if matches!(config.validation.price_source, PriceSource::CoinGecko | PriceSource::Custom)
+            && config.validation.max_price_staleness_slots > 0
+        {
+            errors.push(format!(
+                "max_price_staleness_slots must be 0 when price_source = {:?}: it returns prices \
+                 without a block id, so every price would be rejected as stale",
+                config.validation.price_source
+            ));
+        }
+
+        if config.validation.max_price_age_secs > 0 {
+            match (&config.validation.price_source, &config.validation.custom_price_source) {
+                (PriceSource::CoinGecko, _) => {}
+                (PriceSource::Custom, Some(custom)) if custom.updated_at_pointer.is_some() => {}
+                (PriceSource::Custom, _) => errors.push(
+                    "max_price_age_secs requires custom_price_source.updated_at_pointer when \
+                     price_source = Custom"
+                        .to_string(),
+                ),
+                (source, _) => errors.push(format!(
+                    "max_price_age_secs must be 0 when price_source = {source:?}: it returns \
+                     prices without an update time, so every price would be rejected as stale"
+                )),
+            }
         }
 
         if config.validation.allow_durable_transactions {

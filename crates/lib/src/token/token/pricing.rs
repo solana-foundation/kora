@@ -166,7 +166,7 @@ impl TokenUtil {
                 }
             }
         }
-        Ok(())
+        price.check_age(label, config.validation.max_price_age_secs, chrono::Utc::now().timestamp())
     }
 
     pub(super) async fn fetch_prices_and_decimals(

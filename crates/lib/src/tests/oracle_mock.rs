@@ -1,4 +1,5 @@
 use crate::{
+    config::CustomPriceSourceConfig,
     error::KoraError,
     oracle::{utils::OracleUtil, PriceOracle, PriceSource, TokenPrice},
 };
@@ -43,6 +44,7 @@ impl PriceOracle for TestOracleProxy {
 /// Returns a TestOracleProxy which delegates to TEST_ORACLE.
 pub fn get_price_oracle(
     _source: PriceSource,
+    _custom: Option<&CustomPriceSourceConfig>,
 ) -> Result<Arc<dyn PriceOracle + Send + Sync>, KoraError> {
     Ok(Arc::new(TestOracleProxy))
 }

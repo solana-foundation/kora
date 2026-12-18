@@ -165,9 +165,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             kora: KoraConfig::default(),
             metrics: MetricsConfig::default(),
@@ -210,9 +212,11 @@ mod tests {
             allow_durable_transactions: false,
             allowed_transaction_versions: default_allowed_transaction_versions(),
             max_price_staleness_slots: 0,
+            max_price_age_secs: 0,
             require_one_of_programs: vec![],
             cross_cluster_check: false,
             cross_cluster_endpoints: vec![],
+            custom_price_source: None,
         }
     }
 
@@ -344,9 +348,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             kora: KoraConfig {
                 usage_limit: UsageLimitConfig {
@@ -416,9 +422,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             kora: KoraConfig {
                 usage_limit: UsageLimitConfig {
@@ -471,9 +479,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             kora: KoraConfig::default(),
             metrics: MetricsConfig::default(),
@@ -523,9 +533,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             kora: KoraConfig::default(),
             metrics: MetricsConfig::default(),
@@ -607,9 +619,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             kora: KoraConfig {
                 rate_limit: 0,
@@ -890,6 +904,248 @@ mod tests {
         );
     }
 
+    const TEST_PRICE_KEY_ENV: &str = "KORA_TEST_CUSTOM_PRICE_API_KEY";
+
+    fn custom_price_source(
+        url: &str,
+        price_pointer: &str,
+    ) -> crate::config::CustomPriceSourceConfig {
+        crate::config::CustomPriceSourceConfig {
+            url: url.to_string(),
+            price_pointer: price_pointer.to_string(),
+            api_key_header: None,
+            api_key_env: None,
+            updated_at_pointer: None,
+        }
+    }
+
+    fn price_source_issues(
+        source: PriceSource,
+        custom: Option<crate::config::CustomPriceSourceConfig>,
+        max_price_staleness_slots: u64,
+        max_price_age_secs: u64,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut config = ConfigMockBuilder::new().with_price_source(source).build();
+        config.validation.custom_price_source = custom;
+        config.validation.max_price_staleness_slots = max_price_staleness_slots;
+        config.validation.max_price_age_secs = max_price_age_secs;
+        let mut errors = Vec::new();
+        let mut warnings = Vec::new();
+        ConfigValidator::check_transaction_settings(&config, &mut errors, &mut warnings);
+        (errors, warnings)
+    }
+
+    fn custom_errors(custom: crate::config::CustomPriceSourceConfig) -> Vec<String> {
+        price_source_issues(PriceSource::Custom, Some(custom), 0, 0).0
+    }
+
+    #[test]
+    #[serial]
+    fn test_coingecko_without_api_key_errors() {
+        std::env::remove_var("COINGECKO_API_KEY");
+        std::env::set_var("COINGECKO_DEMO_API_KEY", " ");
+
+        let (errors, _) = price_source_issues(PriceSource::CoinGecko, None, 0, 0);
+        std::env::remove_var("COINGECKO_DEMO_API_KEY");
+
+        assert!(errors.iter().any(|e| e.contains("CoinGecko API key not found")), "{errors:?}");
+    }
+
+    #[test]
+    fn test_custom_without_config_table_errors() {
+        let (errors, _) = price_source_issues(PriceSource::Custom, None, 0, 0);
+
+        assert!(errors.iter().any(|e| e.contains("requires [validation.custom_price_source]")));
+    }
+
+    #[test]
+    #[serial]
+    fn test_custom_config_table_with_other_source_warns() {
+        std::env::set_var("COINGECKO_API_KEY", "test-key");
+        for source in [PriceSource::Mock, PriceSource::Jupiter, PriceSource::CoinGecko] {
+            let custom = custom_price_source("https://prices.example.com/?ids={mints}", "/{mint}");
+
+            let (_, warnings) = price_source_issues(source.clone(), Some(custom), 0, 0);
+
+            assert!(
+                warnings.iter().any(|w| w.contains("custom_price_source] is ignored")),
+                "{source:?}: {warnings:?}"
+            );
+        }
+        std::env::remove_var("COINGECKO_API_KEY");
+    }
+
+    #[test]
+    fn test_custom_valid_config_has_no_errors_or_warnings() {
+        let custom =
+            custom_price_source("https://prices.example.com/v1?ids={mints}&key=abc", "/{mint}/usd");
+
+        let (errors, warnings) = price_source_issues(PriceSource::Custom, Some(custom), 0, 0);
+
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(!warnings.iter().any(|w| w.contains("price")), "{warnings:?}");
+    }
+
+    #[test]
+    fn test_custom_url_needs_exactly_one_placeholder() {
+        for url in ["https://prices.example.com/", "https://prices.example.com/{mint}?ids={mints}"]
+        {
+            let errors = custom_errors(custom_price_source(url, "/{mint}"));
+
+            assert!(
+                errors.iter().any(|e| e.contains("exactly one of {mints} or {mint}")),
+                "{url}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_custom_url_must_be_http() {
+        for url in ["ftp://prices.example.com/{mint}", "not a url {mint}"] {
+            let errors = custom_errors(custom_price_source(url, "/{mint}"));
+
+            assert!(
+                errors.iter().any(|e| e.contains("custom_price_source.url")),
+                "{url}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_custom_plaintext_url_rejected_unless_loopback() {
+        let remote =
+            custom_price_source("http://prices.example.com/?key=SECRET&ids={mints}", "/{mint}");
+        let remote_errors = custom_errors(remote);
+        let error = remote_errors
+            .iter()
+            .find(|e| e.contains("must use https"))
+            .expect("plaintext remote URL should be rejected");
+        assert!(!error.contains("SECRET"));
+
+        for url in [
+            "http://127.0.0.1:8080/{mint}",
+            "http://localhost:8080/{mint}",
+            "http://[::1]:8080/{mint}",
+        ] {
+            assert!(custom_errors(custom_price_source(url, "/{mint}")).is_empty(), "{url}");
+        }
+    }
+
+    #[test]
+    fn test_custom_price_pointer_must_be_rooted_and_use_mint() {
+        for pointer in ["{mint}/usd", "/data/usd"] {
+            let errors =
+                custom_errors(custom_price_source("https://prices.example.com/{mint}", pointer));
+
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains("price_pointer must start with / and contain {mint}")),
+                "{pointer}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_custom_updated_at_pointer_must_be_rooted_and_use_mint() {
+        for pointer in ["{mint}/last_updated_at", "/data/last_updated_at"] {
+            let mut custom = custom_price_source("https://prices.example.com/{mint}", "/{mint}");
+            custom.updated_at_pointer = Some(pointer.to_string());
+
+            let errors = custom_errors(custom);
+
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains("updated_at_pointer must start with / and contain {mint}")),
+                "{pointer}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn test_price_age_check_accepts_sources_with_update_time() {
+        std::env::set_var("COINGECKO_API_KEY", "test-key");
+        let mut custom = custom_price_source("https://prices.example.com/{mint}", "/{mint}/usd");
+        custom.updated_at_pointer = Some("/{mint}/updated".to_string());
+
+        let (coingecko_errors, _) = price_source_issues(PriceSource::CoinGecko, None, 0, 60);
+        let (custom_errors, _) = price_source_issues(PriceSource::Custom, Some(custom), 0, 60);
+        std::env::remove_var("COINGECKO_API_KEY");
+
+        assert!(coingecko_errors.is_empty(), "{coingecko_errors:?}");
+        assert!(custom_errors.is_empty(), "{custom_errors:?}");
+    }
+
+    #[test]
+    fn test_price_age_check_rejects_sources_without_update_time() {
+        for source in [PriceSource::Mock, PriceSource::Jupiter] {
+            let (errors, _) = price_source_issues(source.clone(), None, 0, 60);
+
+            assert!(
+                errors.iter().any(|e| e.contains("max_price_age_secs must be 0")),
+                "{source:?}: {errors:?}"
+            );
+        }
+
+        let custom = custom_price_source("https://prices.example.com/{mint}", "/{mint}/usd");
+        for custom in [Some(custom), None] {
+            let (errors, _) = price_source_issues(PriceSource::Custom, custom, 0, 60);
+
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains("requires custom_price_source.updated_at_pointer")),
+                "{errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_custom_api_key_header_and_env_must_be_paired() {
+        let mut custom = custom_price_source("https://prices.example.com/{mint}", "/{mint}");
+        custom.api_key_header = Some("x-api-key".to_string());
+
+        let errors = custom_errors(custom);
+
+        assert!(errors.iter().any(|e| e.contains("must be set together")), "{errors:?}");
+    }
+
+    #[test]
+    #[serial]
+    fn test_custom_api_key_env_must_be_set() {
+        std::env::remove_var(TEST_PRICE_KEY_ENV);
+        let mut custom = custom_price_source("https://prices.example.com/{mint}", "/{mint}");
+        custom.api_key_header = Some("x-api-key".to_string());
+        custom.api_key_env = Some(TEST_PRICE_KEY_ENV.to_string());
+
+        let errors = custom_errors(custom);
+
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains(&format!("{TEST_PRICE_KEY_ENV} environment variable not set"))),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn test_http_price_sources_reject_staleness_check() {
+        std::env::set_var("COINGECKO_API_KEY", "test-key");
+        let custom = custom_price_source("https://prices.example.com/{mint}", "/{mint}");
+
+        let (coingecko_errors, _) = price_source_issues(PriceSource::CoinGecko, None, 10, 0);
+        let (custom_errors, _) = price_source_issues(PriceSource::Custom, Some(custom), 10, 0);
+        std::env::remove_var("COINGECKO_API_KEY");
+
+        for errors in [coingecko_errors, custom_errors] {
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].contains("max_price_staleness_slots must be 0"));
+        }
+    }
+
     #[tokio::test]
     #[serial]
     async fn test_validate_with_result_empty_allowed_tokens_ok_when_free() {
@@ -913,9 +1169,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             kora: KoraConfig::default(),
             metrics: MetricsConfig::default(),
@@ -957,9 +1215,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             kora: KoraConfig::default(),
             metrics: MetricsConfig::default(),
@@ -1000,9 +1260,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             kora: KoraConfig::default(),
             metrics: MetricsConfig::default(),
@@ -1301,9 +1563,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             metrics: MetricsConfig::default(),
             kora: KoraConfig::default(),
@@ -1353,9 +1617,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             metrics: MetricsConfig::default(),
             kora: KoraConfig::default(),
@@ -1402,9 +1668,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             metrics: MetricsConfig::default(),
             kora: KoraConfig::default(),
@@ -1460,9 +1728,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             metrics: MetricsConfig::default(),
             kora: KoraConfig::default(),
@@ -1503,9 +1773,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             metrics: MetricsConfig::default(),
             kora: KoraConfig::default(),
@@ -1551,9 +1823,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             metrics: MetricsConfig::default(),
             kora: KoraConfig::default(),
@@ -1596,9 +1870,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             metrics: MetricsConfig::default(),
             kora: KoraConfig::default(),
@@ -1634,9 +1910,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             metrics: MetricsConfig::default(),
             kora: KoraConfig::default(),
@@ -1661,9 +1939,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             metrics: MetricsConfig::default(),
             kora: KoraConfig::default(),
@@ -1724,9 +2004,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             metrics: MetricsConfig::default(),
             kora: KoraConfig::default(),
@@ -1762,9 +2044,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             metrics: MetricsConfig::default(),
             kora: KoraConfig::default(),
@@ -1801,9 +2085,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             metrics: MetricsConfig::default(),
             kora: KoraConfig::default(),
@@ -1845,9 +2131,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             metrics: MetricsConfig::default(),
             kora: KoraConfig::default(),
@@ -1887,9 +2175,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             metrics: MetricsConfig::default(),
             kora: KoraConfig::default(),
@@ -1933,9 +2223,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             metrics: MetricsConfig::default(),
             kora: KoraConfig::default(),
@@ -2131,9 +2423,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             metrics: MetricsConfig::default(),
             kora: KoraConfig::default(),
@@ -2471,9 +2765,11 @@ mod tests {
                 allow_durable_transactions: true,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             kora: KoraConfig::default(),
             metrics: MetricsConfig::default(),
@@ -2516,9 +2812,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             kora: KoraConfig::default(),
             metrics: MetricsConfig::default(),
@@ -2561,9 +2859,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             kora: KoraConfig::default(),
             metrics: MetricsConfig::default(),
@@ -2605,9 +2905,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             kora: KoraConfig {
                 lighthouse: LighthouseConfig {
@@ -2658,9 +2960,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             kora: KoraConfig {
                 lighthouse: LighthouseConfig {
@@ -2711,9 +3015,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             kora: KoraConfig {
                 lighthouse: LighthouseConfig {
@@ -2969,9 +3275,11 @@ mod tests {
                 allow_durable_transactions: false,
                 allowed_transaction_versions: default_allowed_transaction_versions(),
                 max_price_staleness_slots: 0,
+                max_price_age_secs: 0,
                 require_one_of_programs: vec![],
                 cross_cluster_check: false,
                 cross_cluster_endpoints: vec![],
+                custom_price_source: None,
             },
             kora: KoraConfig::default(),
             metrics: MetricsConfig::default(),

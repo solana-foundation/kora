@@ -113,9 +113,15 @@ jobs:
       - name: Run external live tests
         env:
           JUPITER_API_KEY: ${{ steps.doppler.outputs.JUPITER_API_KEY }}
+          COINGECKO_API_KEY: ${{ steps.doppler.outputs.COINGECKO_API_KEY }}
+          COINGECKO_DEMO_API_KEY: ${{ steps.doppler.outputs.COINGECKO_DEMO_API_KEY }}
         run: |
           if [ -z "${JUPITER_API_KEY}" ]; then
             echo "JUPITER_API_KEY is required for fork external live tests." >&2
+            exit 1
+          fi
+          if [ -z "${COINGECKO_API_KEY}" ] && [ -z "${COINGECKO_DEMO_API_KEY}" ]; then
+            echo "COINGECKO_API_KEY or COINGECKO_DEMO_API_KEY is required for fork external live tests." >&2
             exit 1
           fi
           cargo test -p tests --test external

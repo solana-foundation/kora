@@ -1,23 +1,15 @@
-use super::{PriceOracle, PriceSource, TokenPrice};
-use crate::{
-    constant::{JUPITER_API_URL, SOL_MINT},
-    error::KoraError,
-    sanitize_error,
-    validator::math_validator,
+use super::{
+    common::{fetch_json, mints_with_sol_first, to_sol_prices, FetchError, UsdQuote},
+    PriceOracle, PriceSource, TokenPrice,
 };
+use crate::{constant::JUPITER_API_URL, error::KoraError, sanitize_error};
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
-use reqwest::{Client, StatusCode};
-use rust_decimal::Decimal;
+use reqwest::Client;
 use serde::Deserialize;
 use std::{collections::HashMap, sync::Arc};
 
 const JUPITER_AUTH_HEADER: &str = "x-api-key";
-
-const JUPITER_DEFAULT_CONFIDENCE: f64 = 0.95;
-
-const MAX_REASONABLE_PRICE: f64 = 1_000_000.0;
-const MIN_REASONABLE_PRICE: f64 = 0.000_000_001;
 
 static GLOBAL_JUPITER_API_KEY: Lazy<Arc<RwLock<Option<String>>>> =
     Lazy::new(|| Arc::new(RwLock::new(None)));
@@ -41,6 +33,24 @@ struct JupiterPriceData {
     #[serde(rename = "priceChange24h")]
     #[allow(dead_code)]
     price_change_24h: Option<f64>,
+}
+
+fn jupiter_error(error: FetchError) -> KoraError {
+    match error {
+        FetchError::Request(e) => {
+            KoraError::RpcError(format!("Jupiter API request failed: {}", sanitize_error!(e)))
+        }
+        FetchError::RateLimited => KoraError::RateLimitExceeded,
+        FetchError::Status { status, .. } => {
+            KoraError::RpcError(format!("Jupiter API error: {status}"))
+        }
+        FetchError::BodyTooLarge => {
+            KoraError::RpcError("Jupiter response exceeded maximum size".to_string())
+        }
+        FetchError::Parse(e) => {
+            KoraError::RpcError(format!("Failed to parse Jupiter response: {}", sanitize_error!(e)))
+        }
+    }
 }
 
 pub struct JupiterPriceOracle {
@@ -96,41 +106,6 @@ impl PriceOracle for JupiterPriceOracle {
 }
 
 impl JupiterPriceOracle {
-    fn validate_price_data(price_data: &JupiterPriceData, mint: &str) -> Result<(), KoraError> {
-        let price = price_data.usd_price;
-
-        math_validator::validate_division(price)?;
-
-        // Sanity check: price should be within reasonable bounds
-        if price > MAX_REASONABLE_PRICE {
-            log::error!(
-                "Price data for mint {} exceeds reasonable bounds: {} > {}",
-                mint,
-                price,
-                MAX_REASONABLE_PRICE
-            );
-            return Err(KoraError::RpcError(format!(
-                "Price data for mint {} exceeds reasonable bounds",
-                mint
-            )));
-        }
-
-        if price < MIN_REASONABLE_PRICE {
-            log::error!(
-                "Price data for mint {} below reasonable bounds: {} < {}",
-                mint,
-                price,
-                MIN_REASONABLE_PRICE
-            );
-            return Err(KoraError::RpcError(format!(
-                "Price data for mint {} below reasonable bounds",
-                mint
-            )));
-        }
-
-        Ok(())
-    }
-
     async fn fetch_prices_from_url(
         &self,
         client: &Client,
@@ -142,89 +117,139 @@ impl JupiterPriceOracle {
             return Ok(HashMap::new());
         }
 
-        let mut all_mints = vec![SOL_MINT.to_string()];
-        all_mints.extend_from_slice(mint_addresses);
-        let ids = all_mints.join(",");
+        let ids = mints_with_sol_first(mint_addresses).join(",");
 
         let url = format!("{api_url}?ids={ids}");
 
-        let request = client.get(&url).header(JUPITER_AUTH_HEADER, api_key);
+        let jupiter_response: JupiterResponse =
+            fetch_json(client.get(&url).header(JUPITER_AUTH_HEADER, api_key), None)
+                .await
+                .map_err(jupiter_error)?;
 
-        let response = request.send().await.map_err(|e| {
-            KoraError::RpcError(format!("Jupiter API request failed: {}", sanitize_error!(e)))
-        })?;
+        let quotes = jupiter_response
+            .iter()
+            .map(|(mint, data)| {
+                let quote = UsdQuote {
+                    usd: data.usd_price,
+                    updated_at: None,
+                    block_id: Some(data.block_id),
+                };
+                (mint.as_str(), quote)
+            })
+            .collect();
 
-        if !response.status().is_success() {
-            match response.status() {
-                StatusCode::TOO_MANY_REQUESTS => {
-                    return Err(KoraError::RateLimitExceeded);
-                }
-                _ => {
-                    return Err(KoraError::RpcError(format!(
-                        "Jupiter API error: {}",
-                        response.status()
-                    )));
-                }
-            }
-        }
-
-        let jupiter_response: JupiterResponse = response.json().await.map_err(|e| {
-            KoraError::RpcError(format!("Failed to parse Jupiter response: {}", sanitize_error!(e)))
-        })?;
-
-        // Get SOL price for conversion
-        let sol_price = jupiter_response
-            .get(SOL_MINT)
-            .ok_or_else(|| KoraError::RpcError("No SOL price data from Jupiter".to_string()))?;
-
-        Self::validate_price_data(sol_price, SOL_MINT)?;
-
-        let mut result = HashMap::new();
-        for mint_address in mint_addresses {
-            if let Some(price_data) = jupiter_response.get(mint_address.as_str()) {
-                Self::validate_price_data(price_data, mint_address)?;
-
-                // Convert f64 USD prices to Decimal at API boundary
-                let token_usd =
-                    Decimal::from_f64_retain(price_data.usd_price).ok_or_else(|| {
-                        KoraError::RpcError(format!("Invalid token price for mint {mint_address}"))
-                    })?;
-                let sol_usd = Decimal::from_f64_retain(sol_price.usd_price).ok_or_else(|| {
-                    KoraError::RpcError("Invalid SOL price from Jupiter".to_string())
-                })?;
-
-                let price_in_sol = token_usd / sol_usd;
-
-                result.insert(
-                    mint_address.clone(),
-                    TokenPrice {
-                        price: price_in_sol,
-                        confidence: JUPITER_DEFAULT_CONFIDENCE,
-                        source: PriceSource::Jupiter,
-                        block_id: Some(std::cmp::min(price_data.block_id, sol_price.block_id)),
-                    },
-                );
-            } else {
-                log::error!("No price data for mint {mint_address} from Jupiter");
-                return Err(KoraError::RpcError(format!(
-                    "No price data from Jupiter for mint {mint_address}"
-                )));
-            }
-        }
-
-        if result.is_empty() {
-            return Err(KoraError::RpcError("No price data from Jupiter".to_string()));
-        }
-
-        Ok(result)
+        to_sol_prices(PriceSource::Jupiter, mint_addresses, &quotes)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::constant::SOL_MINT;
     use mockito::{Matcher, Server};
+    use rust_decimal::Decimal;
     use serial_test::serial;
+
+    const JUP_MINT: &str = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
+
+    fn oracle_at(api_url: String) -> JupiterPriceOracle {
+        JupiterPriceOracle { api_url, api_key: "test-api-key".to_string() }
+    }
+
+    async fn fetch_jup(
+        status: usize,
+        body: &str,
+    ) -> (String, Result<HashMap<String, TokenPrice>, KoraError>) {
+        let mut server = Server::new_async().await;
+        let _m = server
+            .mock("GET", "/price/v3")
+            .match_query(Matcher::Any)
+            .with_status(status)
+            .with_body(body)
+            .create_async()
+            .await;
+        let result = oracle_at(format!("{}/price/v3", server.url()))
+            .get_prices(&Client::new(), &[JUP_MINT.to_string()])
+            .await;
+        (server.url(), result)
+    }
+
+    #[tokio::test]
+    async fn test_jupiter_returns_sol_relative_price_with_older_block_id() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("GET", "/price/v3")
+            .match_query(Matcher::UrlEncoded("ids".into(), format!("{SOL_MINT},{JUP_MINT}")))
+            .match_header("x-api-key", "test-api-key")
+            .with_body(format!(
+                r#"{{"{SOL_MINT}":{{"usdPrice":200.0,"blockId":1000,"decimals":9}},"{JUP_MINT}":{{"usdPrice":1.0,"blockId":900,"decimals":6}}}}"#
+            ))
+            .expect(1)
+            .create_async()
+            .await;
+
+        let price = oracle_at(format!("{}/price/v3", server.url()))
+            .get_price(&Client::new(), JUP_MINT)
+            .await
+            .unwrap();
+
+        mock.assert_async().await;
+        assert_eq!(price.price, Decimal::new(5, 3));
+        assert_eq!(price.block_id, Some(900));
+        assert_eq!(price.updated_at, None);
+        assert_eq!(price.source, PriceSource::Jupiter);
+        assert_eq!(price.confidence, 0.95);
+    }
+
+    #[tokio::test]
+    async fn test_jupiter_request_failure_message() {
+        let result = oracle_at("http://127.0.0.1:1/price/v3".to_string())
+            .get_prices(&Client::new(), &[JUP_MINT.to_string()])
+            .await;
+
+        assert_eq!(
+            result.err(),
+            Some(KoraError::RpcError(
+                "Jupiter API request failed: error sending request for url \
+                 (http://127.0.0.1:1[REDACTED_PATH])"
+                    .to_string()
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_jupiter_error_status_message_omits_body() {
+        let (_, result) = fetch_jup(500, "upstream detail").await;
+
+        assert_eq!(
+            result.err(),
+            Some(KoraError::RpcError("Jupiter API error: 500 Internal Server Error".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_jupiter_parse_failure_message() {
+        let body = format!(
+            r#"{{"{SOL_MINT}":{{"usdPrice":100.0,"blockId":1,"decimals":9}},"{JUP_MINT}":{{"usdPrice":1.0,"blockId":1}}}}"#
+        );
+
+        let (_, result) = fetch_jup(200, &body).await;
+
+        assert!(matches!(
+            result.err(),
+            Some(KoraError::RpcError(msg)) if msg.starts_with("Failed to parse Jupiter response: missing field `decimals`")
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_jupiter_missing_sol_is_reported_before_missing_mint() {
+        let (_, result) = fetch_jup(200, "{}").await;
+
+        assert_eq!(
+            result.err(),
+            Some(KoraError::RpcError("No SOL price data from Jupiter".to_string()))
+        );
+    }
 
     #[test]
     #[serial]
