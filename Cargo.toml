@@ -60,7 +60,7 @@ solana-compute-budget = { version = "4.3.2", features = ["agave-unstable-api"] }
 solana-client = "4.3.2"
 solana-rpc-client = "4.3.2"
 solana-nonce = "~3.3.0"
-solana-packet = "4.3.0"
+solana-packet = "4.5.0"
 bs58 = "0.5.1"
 bincode = "1.3.3"
 borsh = "1.6.1"
