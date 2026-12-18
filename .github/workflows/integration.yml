@@ -47,7 +47,8 @@ jobs:
       KORA_TEST_VERBOSE: "1"
       # One embedded surfnet per target, started in this order. usage_limit goes
       # first because it waits out a 30 s rate window and sets the job's length.
-      # external is excluded: it hits the live Jupiter and CoinGecko APIs.
+      # external is excluded: it hits the live Jupiter and CoinGecko APIs. The CoinGecko
+      # tests run in their own step below, for internal branches only.
       TARGETS: >-
         usage_limit rpc tokens adversarial auth payment_address multi_signer
         fee_payer_policy free_signing lighthouse loader_v3_deploy create_account_only_via rpc_failover
@@ -163,6 +164,15 @@ jobs:
             if [ "$rc" != 0 ]; then echo "::error title=$t failed::exit code $rc, see the $t log group"; failed=1; fi
           done
           exit $failed
+
+      - name: Run CoinGecko live tests
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        run: |
+          if [ -z "${COINGECKO_API_KEY:-}" ] && [ -z "${COINGECKO_DEMO_API_KEY:-}" ]; then
+            echo "::error::COINGECKO_API_KEY or COINGECKO_DEMO_API_KEY is required in the Doppler CI config."
+            exit 1
+          fi
+          cargo test -p tests --test external -Zchecksum-freshness coingecko
 
       - name: Cleanup test environment
         if: always()
