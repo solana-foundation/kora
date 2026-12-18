@@ -183,9 +183,11 @@ async fn test_reallocate_rent_above_max_allowed_lamports_rejected() {
 
     let (owner, token_account, rent_delta) = create_token_account(&ctx, &setup, &extensions).await;
     assert!(
-        rent_delta > MAX_ALLOWED_LAMPORTS,
-        "Rent delta {rent_delta} must exceed max_allowed_lamports for this test"
+        rent_delta > 0 && rent_delta <= MAX_ALLOWED_LAMPORTS,
+        "Rent delta {rent_delta} must be positive and fit max_allowed_lamports for this test"
     );
+    let direct_transfer = MAX_ALLOWED_LAMPORTS - rent_delta + 1;
+    let total_outflow = direct_transfer + rent_delta;
 
     let tx = ctx
         .transaction_builder()
@@ -193,6 +195,7 @@ async fn test_reallocate_rent_above_max_allowed_lamports_rejected() {
         .with_signer(&sender)
         .with_signer(&owner)
         .with_spl_payment(&setup.usdc_mint.pubkey(), &sender.pubkey(), &fee_payer, 5_000_000)
+        .with_transfer(&fee_payer, &sender.pubkey(), direct_transfer)
         .with_instruction(reallocate_ix(&token_account, &fee_payer, &owner.pubkey(), &extensions))
         .build()
         .await
@@ -201,7 +204,7 @@ async fn test_reallocate_rent_above_max_allowed_lamports_rejected() {
     let result = ctx.rpc_call::<serde_json::Value, _>("signTransaction", rpc_params![tx]).await;
     match result {
         Err(error) => error.assert_contains_message(&format!(
-            "Total transfer amount {rent_delta} exceeds maximum allowed {MAX_ALLOWED_LAMPORTS}"
+            "Total transfer amount {total_outflow} exceeds maximum allowed {MAX_ALLOWED_LAMPORTS}"
         )),
         Ok(_) => panic!("Expected Reallocate rent above max_allowed_lamports to be rejected"),
     }
