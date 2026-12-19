@@ -14,12 +14,12 @@ serde_json = "1"
 solana-commitment-config = "3.1.1"
 solana-hash = "4.7"
 solana-keypair = "4.0.1"
-solana-message = "5.1"
+solana-message = "6.0.0"
 solana-pq-key-registry-interface = { git = "https://github.com/solana-program/pq-key-registry", rev = "81b1258b17b29c2cea8450d0579200dac7a30ae8" }
 solana-pq-key-registry-keygen = { git = "https://github.com/solana-program/pq-key-registry", rev = "81b1258b17b29c2cea8450d0579200dac7a30ae8" }
 solana-pubkey = "4.4.0"
-solana-rpc-client = "4.4.1"
+solana-rpc-client = "4.5.0"
 solana-signature = "3.6.0"
 solana-signer = "4"
-solana-transaction = { version = "5.1", features = ["wincode", "serde"] }
+solana-transaction = { version = "6.0.0", features = ["wincode", "serde"] }
 wincode = "0.6"
