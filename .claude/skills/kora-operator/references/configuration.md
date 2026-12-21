@@ -111,11 +111,12 @@ A 429 moves to the next endpoint at once. When no other endpoint is left for the
 URL, or the others already failed), the same endpoint is retried up to 5 times, waiting 500ms or
 `Retry-After` (under 120s), within `request_timeout_seconds`.
 
-A request fault counts as a success for the breaker. When every breaker is open the endpoints are
-still tried in order, so a single endpoint never rejects calls on its own. If all endpoints fail,
-the last endpoint fault is returned. Resending a signed transaction to the next endpoint is safe: a
-signature cannot execute twice. If the next endpoint answers "already processed" after a resend,
-the call returns the transaction signature as a success.
+A JSON-RPC request fault counts as a success for the breaker. Another HTTP 4xx leaves it untouched,
+except when it answers the half-open probe: the endpoint did answer, so the breaker closes. When
+every breaker is open the endpoints are still tried in order, so a single endpoint never rejects
+calls on its own. If all endpoints fail, the last endpoint fault is returned. Resending a signed
+transaction to the next endpoint is safe: a signature cannot execute twice. If the next endpoint
+answers "already processed" after a resend, the call returns the transaction signature as a success.
 
 Logs and metrics name endpoints by index (0 is the primary) and scheme, host and port, never the
 full URL. See `kora_rpc_failovers_total` and `kora_rpc_endpoint_circuit_open` under Metrics.

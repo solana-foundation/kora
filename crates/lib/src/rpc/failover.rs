@@ -339,7 +339,12 @@ impl FailoverSender {
                         attempt.succeed();
                         return result;
                     }
-                    Outcome::Rejected(error) => return Err(error),
+                    Outcome::Rejected(error) => {
+                        if attempt.admission.probe {
+                            attempt.succeed();
+                        }
+                        return Err(error);
+                    }
                     Outcome::EndpointFault(error) | Outcome::RateLimited { error, .. } => {
                         attempt.fail();
                         log::warn!("{}", endpoint.fault_message(&error));
