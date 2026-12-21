@@ -49,6 +49,10 @@ pub const WRITES_PER_TX: usize = 3;
 const BPF_LOADER_UPGRADEABLE: Pubkey =
     solana_sdk::pubkey!("BPFLoaderUpgradeab1e11111111111111111111111");
 const SYSTEM_PROGRAM: Pubkey = solana_sdk::pubkey!("11111111111111111111111111111111");
+const FEATURE_PROGRAM: Pubkey = solana_sdk::pubkey!("Feature111111111111111111111111111111111111");
+/// SIMD-0433: loader-v3 `Upgrade` resizes ProgramData to the buffer's ELF length.
+const UPGRADE_RESIZES_PROGRAM_DATA_FEATURE: Pubkey =
+    solana_sdk::pubkey!("EhisBfVtGvEA8bVCVN5VMaYEaX6iTfoUrmcDi8LY7Kxy");
 
 pub const DEFAULT_REGISTRY_PROGRAM: Pubkey =
     solana_sdk::pubkey!("CPoBCCbvawmR2S6joHjXgfFkh9pGqzSixBe2BaBwbVkx");
@@ -575,7 +579,9 @@ async fn load_or_init_upgrade_state(
         }
 
         let max_allowed_len = pdata_account.data.len().saturating_sub(meta_len);
-        if bytes.len() > max_allowed_len {
+        // Under SIMD-0433 the Upgrade itself resizes ProgramData, paid from the buffer's lamports:
+        // the buffer's rent-exempt balance plus ProgramData's own always covers the larger account.
+        if bytes.len() > max_allowed_len && !upgrade_resizes_program_data(ctx.rpc).await? {
             // Expand ProgramData account capacity before buffer creation so upgrades to larger binaries succeed.
             // SIMD-0431 requires at least 10 KiB in additional_bytes.
             let needed = u32::try_from(bytes.len() - max_allowed_len)
@@ -1188,6 +1194,23 @@ fn derive_program_data_address(program: &Pubkey) -> Pubkey {
     Pubkey::find_program_address(&[program.as_ref()], &BPF_LOADER_UPGRADEABLE).0
 }
 
+// A feature account holds a bincode `Option<u64>` activation slot, so a leading 1 means active.
+fn feature_is_active(account: Option<&Account>) -> bool {
+    account
+        .is_some_and(|account| account.owner == FEATURE_PROGRAM && account.data.first() == Some(&1))
+}
+
+async fn upgrade_resizes_program_data(rpc: &RpcClient) -> Result<bool> {
+    let feature = &UPGRADE_RESIZES_PROGRAM_DATA_FEATURE;
+    let account = rpc
+        .get_account_with_commitment(feature, rpc.commitment())
+        .await
+        .map_err(sanitize_anyhow)
+        .with_context(|| format!("fetching SIMD-0433 feature account {feature}"))?
+        .value;
+    Ok(feature_is_active(account.as_ref()))
+}
+
 async fn build_b64_tx(
     rpc: &RpcClient,
     fee_payer: &Pubkey,
@@ -1364,7 +1387,7 @@ mod inline_tests {
     use super::*;
     use crate::tests::{
         kora_mock::{mock_get_payer_signer, mock_sign_and_send_error, mock_sign_and_send_success},
-        rpc_mock::DeployRpcMockBuilder,
+        rpc_mock::{make_feature_account, DeployRpcMockBuilder},
     };
     use solana_sdk::{account::Account, signature::Signature};
 
@@ -2495,7 +2518,8 @@ mod inline_tests {
     }
 
     #[tokio::test]
-    async fn test_load_or_init_upgrade_state_binary_grows_invokes_extend_program_and_succeeds() {
+    async fn test_load_or_init_upgrade_state_binary_grows_without_simd_0433_invokes_extend_program_and_succeeds(
+    ) {
         let program = Pubkey::new_unique();
         let upgrade_authority = Pubkey::new_unique();
         let old_bytes = vec![0xBA; 100];
@@ -2505,6 +2529,7 @@ mod inline_tests {
         let extended_bytes = vec![0u8; 200];
         let mock_rpc = DeployRpcMockBuilder::new()
             .with_program_data_account(42, Some(&upgrade_authority), &old_bytes)
+            .with_account_not_found()
             .with_program_data_account(42, Some(&upgrade_authority), &extended_bytes)
             .with_minimum_balance_for_rent_exemption(1_000_000)
             .with_blockhash()
@@ -2553,6 +2578,80 @@ mod inline_tests {
     }
 
     #[tokio::test]
+    async fn test_load_or_init_upgrade_state_binary_grows_with_simd_0433_skips_extend_program() {
+        let program = Pubkey::new_unique();
+        let upgrade_authority = Pubkey::new_unique();
+        let old_bytes = vec![0xBA; 100];
+        let new_bytes = vec![0xCA; 200];
+        let new_hash = hash(&new_bytes).to_string();
+
+        let mock_rpc = DeployRpcMockBuilder::new()
+            .with_program_data_account(42, Some(&upgrade_authority), &old_bytes)
+            .with_feature_account(Some(7))
+            .with_minimum_balance_for_rent_exemption(1_000_000)
+            .with_blockhash()
+            .with_signature_status(10)
+            .build();
+
+        let mut server = mockito::Server::new_async().await;
+        let payer_mock =
+            mock_get_payer_signer(&mut server, &upgrade_authority.to_string()).await.expect(1);
+        // Only the buffer creation is sent; an extension would be a second transaction.
+        let sign_mock =
+            mock_sign_and_send_success(&mut server, &Signature::new_unique().to_string())
+                .await
+                .expect(1);
+
+        let state_path = std::env::temp_dir()
+            .join(format!("kora-upgrade-grow-resize-{}.json", Keypair::new().pubkey()));
+
+        let wallet = Keypair::new();
+        let cfg = UpgradeConfig {
+            kora_url: &server.url(),
+            rpc_url: "unused",
+            program_so: Path::new("unused.so"),
+            user_id: "test-user".to_string(),
+            program,
+            wallet: &wallet,
+            resume: false,
+            cleanup_on_failure: true,
+            state_path: state_path.clone(),
+        };
+        let http = reqwest::Client::new();
+        let ctx = DeployCtx::from_upgrade_config(&cfg, &http, &mock_rpc);
+
+        let res =
+            load_or_init_upgrade_state(&ctx, &new_bytes, &new_hash, &program, cfg.wallet).await;
+        let (_buffer, kora_pubkey, new_state) =
+            res.expect("upgrade state").expect("should return upgrade state");
+        assert_eq!(kora_pubkey, upgrade_authority);
+        assert_eq!(new_state.binary_len, 200);
+        assert!(state_path.exists(), "State file should be created");
+
+        payer_mock.assert_async().await;
+        sign_mock.assert_async().await;
+
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[test]
+    fn test_feature_is_active_requires_feature_owner_and_activation_slot() {
+        let active = make_feature_account(Some(528_336_000));
+        assert!(feature_is_active(Some(&active)));
+
+        let pending = make_feature_account(None);
+        assert!(!feature_is_active(Some(&pending)));
+        assert!(!feature_is_active(None));
+
+        let mut foreign_owner = active.clone();
+        foreign_owner.owner = SYSTEM_PROGRAM;
+        assert!(!feature_is_active(Some(&foreign_owner)));
+
+        let empty = Account { data: vec![], ..active };
+        assert!(!feature_is_active(Some(&empty)));
+    }
+
+    #[tokio::test]
     async fn test_load_or_init_upgrade_state_binary_grows_capacity_remains_smaller_bails() {
         let program = Pubkey::new_unique();
         let upgrade_authority = Pubkey::new_unique();
@@ -2562,6 +2661,7 @@ mod inline_tests {
 
         let mock_rpc = DeployRpcMockBuilder::new()
             .with_program_data_account(42, Some(&upgrade_authority), &old_bytes)
+            .with_feature_account(None)
             .with_program_data_account(42, Some(&upgrade_authority), &old_bytes)
             .with_blockhash()
             .with_signature_status(10)
