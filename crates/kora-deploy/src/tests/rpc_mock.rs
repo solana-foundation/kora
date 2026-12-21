@@ -58,19 +58,6 @@ pub fn make_program_data_account(
     }
 }
 
-// Matches the feature-gate account layout: a 9-byte bincode `Option<u64>` activation slot.
-pub fn make_feature_account(activated_at: Option<u64>) -> Account {
-    let mut data = bincode::serialize(&activated_at).expect("failed to serialize feature state");
-    data.resize(9, 0);
-    Account {
-        lamports: 1_000_000,
-        data,
-        owner: crate::FEATURE_PROGRAM,
-        executable: false,
-        rent_epoch: 0,
-    }
-}
-
 pub struct DeployRpcMockBuilder {
     mocks: HashMap<RpcRequest, Value>,
     account_responses: Vec<Value>,
@@ -136,10 +123,6 @@ impl DeployRpcMockBuilder {
     ) -> Self {
         let account = make_program_data_account(slot, upgrade_authority, elf_bytes);
         self.with_account_info(&account)
-    }
-
-    pub fn with_feature_account(self, activated_at: Option<u64>) -> Self {
-        self.with_account_info(&make_feature_account(activated_at))
     }
 
     pub fn with_signature_status(mut self, confirmations: usize) -> Self {

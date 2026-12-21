@@ -97,12 +97,9 @@ to start a fresh deployment.
   signature.
 - Deploying without a wallet makes the program immutable — nobody can upgrade
   or close it through the paymaster; it just waits for the reaper.
-- Upgrades that grow the binary size need no extra step where SIMD-0433 is active
-  (devnet, testnet and mainnet-beta): the upgrade resizes the on-chain ProgramData
-  account to the new binary. Elsewhere, the ProgramData account is first extended
-  with `ExtendProgramChecked` via the paymaster.
-  Note: that requires the paymaster to have `allow_extend_program_checked = true` set
-  in its fee-payer policy, which is a separate flag from `allow_extend_program`.
+- Upgrades to a larger binary rely on SIMD-0433, active on devnet, testnet and
+  mainnet-beta: the upgrade resizes the on-chain ProgramData account to the new
+  binary. On a validator without SIMD-0433, such an upgrade fails.
 - The program gets reaped after 7 days of on-chain idleness.
 
 Production deploys should go to a paid RPC. This is for devnet.
