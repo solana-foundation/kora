@@ -369,6 +369,11 @@ impl BundleProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::common::RpcMockBuilder;
+    use serde_json::json;
+    use solana_client::rpc_request::RpcRequest;
+    use solana_message::{Message, VersionedMessage};
+    use solana_system_interface::instruction::transfer;
 
     #[test]
     fn test_transfer_hook_validation_flow_for_bundle_sign_bundle() {
@@ -480,6 +485,99 @@ mod tests {
         let config = strict_pricing_config(false);
 
         assert!(sign_empty_bundle(processor_with_cost(10_000, 10_001), &config).await.is_ok());
+    }
+
+    fn margin_bundle_config() -> Config {
+        let mut config = crate::tests::config_mock::ConfigMockBuilder::new()
+            .with_usage_limit_enabled(false)
+            .with_cache_enabled(false)
+            .build();
+        config.validation.price =
+            crate::fee::price::PriceConfig { model: PriceModel::Margin { margin: 0.1 } };
+        config
+    }
+
+    fn encoded_system_transfer(fee_payer: &Pubkey) -> String {
+        let ix = transfer(&Pubkey::new_unique(), &Pubkey::new_unique(), 1);
+        let message = VersionedMessage::Legacy(Message::new(&[ix], Some(fee_payer)));
+        TransactionUtil::encode_versioned_transaction(
+            &TransactionUtil::new_unsigned_versioned_transaction(message),
+        )
+        .unwrap()
+    }
+
+    async fn price_bundle(config: &Config, rpc: &Arc<RpcClient>) -> BundleProcessor {
+        let fee_payer = Pubkey::new_unique();
+        let encoded = encoded_system_transfer(&fee_payer);
+        BundleProcessor::process_bundle(
+            &[encoded],
+            fee_payer,
+            &Pubkey::new_unique(),
+            config,
+            rpc,
+            false,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_bundle_pricing_reuses_simulated_fee() {
+        let config = margin_bundle_config();
+        // The transfer adds a second signer, so the fee must cover 2 signatures (10000).
+        let simulated_fee = 12000;
+        let rpc = RpcMockBuilder::new()
+            .with_custom_mock(
+                RpcRequest::SimulateTransaction,
+                json!({
+                    "context": {"slot": 1},
+                    "value": {"err": null, "fee": simulated_fee, "innerInstructions": []}
+                }),
+            )
+            // Queued twice so a pricing regression consumes these instead of reusing.
+            .with_fee_estimate(15000)
+            .with_fee_estimate(15000)
+            .build();
+
+        let processor = price_bundle(&config, &rpc).await;
+
+        assert_eq!(processor.cumulative_solana_fees, vec![simulated_fee]);
+        assert_eq!(
+            processor.total_cost_lamports,
+            simulated_fee + ESTIMATED_LAMPORTS_FOR_PAYMENT_INSTRUCTION
+        );
+        assert_eq!(
+            processor.total_required_lamports,
+            config
+                .validation
+                .price
+                .get_required_lamports_with_margin(
+                    simulated_fee + ESTIMATED_LAMPORTS_FOR_PAYMENT_INSTRUCTION
+                )
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bundle_pricing_falls_back_to_rpc_fee_without_simulated_fee() {
+        let config = margin_bundle_config();
+        let rpc_fee = 4000;
+        let rpc = RpcMockBuilder::new()
+            .with_simulation()
+            // Both pricing passes fall back to getFeeForMessage.
+            .with_fee_estimate(rpc_fee)
+            .with_fee_estimate(rpc_fee)
+            .build();
+
+        let processor = price_bundle(&config, &rpc).await;
+
+        assert_eq!(processor.cumulative_solana_fees, vec![rpc_fee]);
+        assert_eq!(
+            processor.total_cost_lamports,
+            rpc_fee + ESTIMATED_LAMPORTS_FOR_PAYMENT_INSTRUCTION
+        );
     }
 
     #[test]

@@ -129,6 +129,8 @@ pub struct VersionedTransactionResolved {
     parsed_token2022_security_instructions: OnceLock<Vec<Token2022SecurityInstruction>>,
 
     fee_payer_outflow: Option<(Pubkey, (i128, u64))>,
+    // The transaction is mutable. Only reuse a successful simulation for that exact message.
+    simulated_fee: Option<(VersionedMessage, u64)>,
 }
 
 impl Deref for VersionedTransactionResolved {
@@ -267,6 +269,26 @@ impl VersionedTransactionResolved {
             parsed_bpf_loader_upgradeable_instructions: OnceLock::new(),
             parsed_token2022_security_instructions: OnceLock::new(),
             fee_payer_outflow: None,
+            simulated_fee: None,
+        }
+    }
+
+    pub(crate) fn simulated_fee(&self) -> Option<u64> {
+        let (message, fee) = self.simulated_fee.as_ref()?;
+        (message == &self.transaction.message).then_some(*fee)
+    }
+
+    /// Price the message that will be signed. A message changed after simulation
+    /// (for example a fresh blockhash) cannot reuse the simulated fee.
+    async fn signing_base_fee(
+        &self,
+        rpc_client: &RpcClient,
+        message: &VersionedMessage,
+    ) -> Result<u64, KoraError> {
+        if message == &self.transaction.message {
+            TransactionFeeUtil::get_estimate_fee_resolved(rpc_client, self).await
+        } else {
+            TransactionFeeUtil::get_estimate_fee(rpc_client, message).await
         }
     }
 
@@ -340,6 +362,11 @@ impl VersionedTransactionResolved {
             return Err(KoraError::InvalidTransaction(format!(
                 "Transaction simulation failed: {err}"
             )));
+        }
+
+        if simulation_result.value.replacement_blockhash.is_none() {
+            self.simulated_fee =
+                simulation_result.value.fee.map(|fee| (self.transaction.message.clone(), fee));
         }
 
         let Some(inner_instructions) = simulation_result.value.inner_instructions else {
@@ -549,8 +576,8 @@ impl VersionedTransactionOps for VersionedTransactionResolved {
             transaction.message.set_recent_blockhash(blockhash.0);
         }
 
-        let estimated_fee = TransactionFeeUtil::get_estimate_fee_resolved(rpc_client, self)
-            .await?
+        let base_fee = self.signing_base_fee(rpc_client, &transaction.message).await?;
+        let estimated_fee = base_fee
             .checked_add(TransactionFeeUtil::get_lighthouse_assertion_fee(
                 self,
                 &fee_payer,
@@ -1168,6 +1195,129 @@ mod tests {
         assert_eq!(resolved.all_instructions[0].program_id, program_id);
         assert_eq!(resolved.all_instructions[0].accounts.len(), 2);
         assert_eq!(resolved.all_instructions[0].data, vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn simulation_fee_is_reused_only_for_the_same_message() {
+        let config = setup_test_config();
+        let tx = crate::tests::transaction_mock::create_mock_transaction();
+        let rpc = RpcMockBuilder::new()
+            .with_custom_mock(
+                RpcRequest::SimulateTransaction,
+                json!({
+                    "context": {"slot": 1}, "value": {"err": null, "fee": 5000}
+                }),
+            )
+            .with_fee_estimate(7300)
+            .build();
+        let mut resolved =
+            VersionedTransactionResolved::from_transaction(&tx, &config, &rpc, false, None)
+                .await
+                .unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                TransactionFeeUtil::get_estimate_fee_resolved(&rpc, &resolved).await.unwrap(),
+                5000
+            );
+        }
+        resolved.transaction.message.set_recent_blockhash(Hash::new_unique());
+        assert_eq!(
+            TransactionFeeUtil::get_estimate_fee_resolved(&rpc, &resolved).await.unwrap(),
+            7300
+        );
+        resolved.transaction.message = tx.message;
+        let VersionedMessage::Legacy(msg) = &mut resolved.transaction.message else {
+            unreachable!()
+        };
+        msg.instructions[0].data.push(0);
+        assert!(resolved.simulated_fee().is_none());
+    }
+
+    #[tokio::test]
+    async fn simulation_fee_fallback_checks_missing_fee_replacement_and_priority() {
+        let config = setup_test_config();
+        let tx = crate::tests::transaction_mock::create_mock_v1_transaction(
+            v1::TransactionConfig::empty().with_priority_fee(1000),
+        );
+        let replacement =
+            json!({"blockhash":Hash::new_unique().to_string(),"lastValidBlockHeight":100});
+        for (value, expected) in [
+            (json!({"err":null}), 7000),
+            (json!({"err":null,"fee":null}), 7000),
+            (json!({"err":null,"fee":0}), 7000),
+            (json!({"err":null,"fee":5999}), 7000),
+            (json!({"err":null,"fee":6000,"replacementBlockhash":replacement}), 7000),
+            (json!({"err":null,"fee":6000,"innerInstructions":[]}), 6000),
+        ] {
+            let rpc = RpcMockBuilder::new()
+                .with_custom_mock(
+                    RpcRequest::SimulateTransaction,
+                    json!({"context":{"slot":1},"value":value}),
+                )
+                .with_fee_estimate(7000)
+                .build();
+            let resolved =
+                VersionedTransactionResolved::from_transaction(&tx, &config, &rpc, false, None)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                TransactionFeeUtil::get_estimate_fee_resolved(&rpc, &resolved).await.unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn signing_prices_a_fresh_blockhash_copy_with_the_rpc_fee() {
+        let config = setup_test_config();
+        let tx = crate::tests::transaction_mock::create_mock_transaction();
+        let rpc = RpcMockBuilder::new()
+            .with_custom_mock(
+                RpcRequest::SimulateTransaction,
+                json!({
+                    "context": {"slot": 1}, "value": {"err": null, "fee": 5000}
+                }),
+            )
+            .with_fee_estimate(7300)
+            .with_fee_estimate(7300)
+            .build();
+        let resolved =
+            VersionedTransactionResolved::from_transaction(&tx, &config, &rpc, false, None)
+                .await
+                .unwrap();
+
+        // Before fee reuse, sign priced self through getFeeForMessage.
+        let fee_before = TransactionFeeUtil::get_estimate_fee(&rpc, &resolved.transaction.message)
+            .await
+            .unwrap();
+
+        let mut refreshed = tx.clone();
+        refreshed.message.set_recent_blockhash(Hash::new_unique());
+        let fee_after = resolved.signing_base_fee(&rpc, &refreshed.message).await.unwrap();
+
+        assert_eq!(fee_after, fee_before);
+        assert_ne!(fee_after, 5000, "a changed message must not reuse the simulated fee");
+    }
+
+    #[tokio::test]
+    async fn simulation_fee_does_not_override_a_simulation_error() {
+        let rpc = RpcMockBuilder::new()
+            .with_custom_mock(
+                RpcRequest::SimulateTransaction,
+                json!({
+                    "context": {"slot": 1}, "value": {"err":"BlockhashNotFound", "fee":5000}
+                }),
+            )
+            .build();
+        let result = VersionedTransactionResolved::from_transaction(
+            &crate::tests::transaction_mock::create_mock_transaction(),
+            &setup_test_config(),
+            &rpc,
+            false,
+            None,
+        )
+        .await;
+        assert!(matches!(result, Err(KoraError::InvalidTransaction(_))));
     }
 
     #[tokio::test]
