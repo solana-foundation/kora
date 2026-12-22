@@ -3,7 +3,7 @@
 //! This module provides utilities to automatically redact sensitive information
 //! from error messages and logs, including:
 //! - URLs with embedded credentials (any protocol: redis://, postgres://, http://, etc.)
-//! - HTTP(S) URL paths and query strings (api-key / path-token RPC providers)
+//! - HTTP(S) and WS(S) URL paths and query strings (api-key / path-token RPC providers)
 //! - Long hex strings (potential private keys)
 
 use regex::Regex;
@@ -18,11 +18,11 @@ static URL_WITH_CREDENTIALS_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static HTTP_URL_PATH_QUERY_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    // HTTP(S) URLs where the secret lives in the path or query string rather than
+    // HTTP(S) and WS(S) URLs where the secret lives in the path or query string rather than
     // userinfo (e.g. Helius `?api-key=`, QuickNode/Alchemy path tokens). Keeps the
     // scheme+host for debugging context and redacts everything after it.
-    Regex::new(r#"(?i)(https?://[^/?\s]+)[/?](?:[^\s)'"\]]*[^\s)'".,;!\]])?"#)
-        .expect("Failed to create http url path/query regex pattern")
+    Regex::new(r#"(?i)((?:https?|wss?)://[^/?\s]+)[/?](?:[^\s)'"\]]*[^\s)'".,;!\]])?"#)
+        .expect("Failed to create url path/query regex pattern")
 });
 
 static HEX_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
@@ -170,6 +170,18 @@ mod tests {
             assert!(!sanitized.contains("api-key"), "leaked in {sanitized}");
             assert_eq!(sanitized, "error for url (https://rpc.example.com[REDACTED_PATH])");
         }
+    }
+
+    #[test]
+    fn test_sanitize_wss_url_secrets() {
+        assert_eq!(
+            sanitize_message("ws error: wss://mainnet.helius-rpc.com/?api-key=secret-key-123"),
+            "ws error: wss://mainnet.helius-rpc.com[REDACTED_PATH]"
+        );
+        assert_eq!(
+            sanitize_message("ws error: wss://node.quiknode.pro/SECRETTOKEN/"),
+            "ws error: wss://node.quiknode.pro[REDACTED_PATH]"
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@ use kora_lib::{
     admin::token_util::initialize_atas,
     error::KoraError,
     log::LoggingFormat,
-    rpc::{get_failover_rpc_client, get_rpc_client},
+    rpc::{get_failover_rpc_client_with_wss, get_rpc_client},
     rpc_server::{run_rpc_server, KoraRpc, RpcArgs},
     signer::init::init_signers,
     state::init_config,
@@ -110,17 +110,19 @@ async fn main() -> Result<(), KoraError> {
     });
 
     let rpc_urls = &cli.global_args.rpc_url;
-    let rpc_client = match get_failover_rpc_client(rpc_urls, &rpc_failover_config) {
-        Ok(rpc_client) => rpc_client,
-        Err(e) if !needs_rpc(&cli.command) => {
-            println!("Warning: {e}");
-            get_rpc_client(&rpc_urls.join(","))
-        }
-        Err(e) => {
-            print_error(&format!("Failed to create RPC client: {e}"));
-            std::process::exit(1);
-        }
-    };
+    let wss_urls = &cli.global_args.wss_url;
+    let (rpc_client, ws_confirm) =
+        match get_failover_rpc_client_with_wss(rpc_urls, wss_urls, &rpc_failover_config) {
+            Ok(clients) => clients,
+            Err(e) if !needs_rpc(&cli.command) => {
+                println!("Warning: {e}");
+                (get_rpc_client(&rpc_urls.join(",")), None)
+            }
+            Err(e) => {
+                print_error(&format!("Failed to create RPC client: {e}"));
+                std::process::exit(1);
+            }
+        };
 
     match cli.command {
         Some(Commands::Config { config_command }) => {
@@ -185,7 +187,8 @@ async fn main() -> Result<(), KoraError> {
                     std::process::exit(1);
                 }
 
-                let kora_rpc = KoraRpc::new(rpc_client);
+                let ws_confirm_shutdown = ws_confirm.clone();
+                let kora_rpc = KoraRpc::new(rpc_client).with_ws_confirm(ws_confirm);
 
                 let handles = run_rpc_server(kora_rpc, rpc_args.port).await?;
 
@@ -193,6 +196,9 @@ async fn main() -> Result<(), KoraError> {
                 println!("Shutting down server...");
 
                 handles.shutdown().await;
+                if let Some(ws_confirm) = ws_confirm_shutdown {
+                    ws_confirm.shutdown().await;
+                }
             }
             RpcCommands::InitializeAtas {
                 rpc_args,
@@ -277,8 +283,15 @@ async fn wait_for_shutdown_signal() {
 }
 
 fn setup_logging(format: &LoggingFormat) {
-    let env_filter = std::env::var("RUST_LOG")
+    let raw_filter = std::env::var("RUST_LOG")
         .unwrap_or_else(|_| "info,sqlx=error,sea_orm_migration=error,jsonrpsee_server=warn".into());
+
+    // Cap tungstenite logging at warn so `RUST_LOG=trace` cannot emit raw WSS handshake paths
+    // or query-string API keys.
+    let env_filter = tracing_subscriber::EnvFilter::new(raw_filter)
+        .add_directive("tungstenite=warn".parse().expect("valid log directive"))
+        .add_directive("tungstenite::handshake::client=warn".parse().expect("valid log directive"))
+        .add_directive("tokio_tungstenite=warn".parse().expect("valid log directive"));
 
     let subscriber = tracing_subscriber::fmt().with_env_filter(env_filter);
     match format {

@@ -24,6 +24,7 @@ use crate::{
     fee::fee::{FeeConfigUtil, TransactionFeeUtil},
     lighthouse::LighthouseUtil,
     plugin::{PluginExecutionContext, TransactionPluginRunner},
+    rpc::WsConfirmationClient,
     sanitize_error,
     state::get_background_tasks,
     token::token::TransferHookValidationFlow,
@@ -605,6 +606,28 @@ impl VersionedTransactionOps for VersionedTransactionResolved {
         respond_after: RespondAfter,
         user_id: Option<&str>,
     ) -> Result<(String, String), KoraError> {
+        self.sign_and_send_transaction_with_ws(
+            config,
+            signer,
+            rpc_client,
+            respond_after,
+            user_id,
+            None,
+        )
+        .await
+    }
+}
+
+impl VersionedTransactionResolved {
+    pub(crate) async fn sign_and_send_transaction_with_ws(
+        &mut self,
+        config: &Config,
+        signer: &std::sync::Arc<Signer>,
+        rpc_client: &std::sync::Arc<RpcClient>,
+        respond_after: RespondAfter,
+        user_id: Option<&str>,
+        ws_confirm: Option<&WsConfirmationClient>,
+    ) -> Result<(String, String), KoraError> {
         // Payment validation is handled in sign_transaction
         let (transaction, encoded, _lighthouse_assertion_added) =
             self.sign_transaction(config, signer, rpc_client, true, user_id).await?;
@@ -617,10 +640,16 @@ impl VersionedTransactionOps for VersionedTransactionResolved {
 
         match respond_after {
             RespondAfter::Confirmed => {
-                let signature = rpc_client
-                    .send_and_confirm_transaction(&transaction)
-                    .await
-                    .map_err(|e| KoraError::RpcError(sanitize_error!(e)))?;
+                let signature = match ws_confirm {
+                    Some(ws) => ws
+                        .send_and_confirm_transaction(rpc_client, &transaction)
+                        .await
+                        .map_err(|e| KoraError::RpcError(sanitize_error!(e)))?,
+                    None => rpc_client
+                        .send_and_confirm_transaction(&transaction)
+                        .await
+                        .map_err(|e| KoraError::RpcError(sanitize_error!(e)))?,
+                };
 
                 Ok((signature.to_string(), encoded))
             }

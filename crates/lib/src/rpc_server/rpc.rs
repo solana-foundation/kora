@@ -2,7 +2,7 @@ use log::info;
 use solana_client::nonblocking::rpc_client::RpcClient;
 use std::sync::Arc;
 
-use crate::{error::KoraError, sanitize_error};
+use crate::{error::KoraError, rpc::WsConfirmationClient, sanitize_error};
 
 use crate::rpc_server::method::{
     estimate_bundle_fee::{
@@ -20,7 +20,8 @@ use crate::rpc_server::method::{
         sign_and_send_bundle, SignAndSendBundleRequest, SignAndSendBundleResponse,
     },
     sign_and_send_transaction::{
-        sign_and_send_transaction, SignAndSendTransactionRequest, SignAndSendTransactionResponse,
+        sign_and_send_transaction_with_ws, SignAndSendTransactionRequest,
+        SignAndSendTransactionResponse,
     },
     sign_bundle::{sign_bundle, SignBundleRequest, SignBundleResponse},
     sign_transaction::{sign_transaction, SignTransactionRequest, SignTransactionResponse},
@@ -29,6 +30,7 @@ use crate::rpc_server::method::{
 #[derive(Clone)]
 pub struct KoraRpc {
     rpc_client: Arc<RpcClient>,
+    ws_confirm: Option<Arc<WsConfirmationClient>>,
 }
 
 fn log_response<T: std::fmt::Debug>(
@@ -41,11 +43,20 @@ fn log_response<T: std::fmt::Debug>(
 
 impl KoraRpc {
     pub fn new(rpc_client: Arc<RpcClient>) -> Self {
-        Self { rpc_client }
+        Self { rpc_client, ws_confirm: None }
+    }
+
+    pub fn with_ws_confirm(mut self, ws_confirm: Option<Arc<WsConfirmationClient>>) -> Self {
+        self.ws_confirm = ws_confirm;
+        self
     }
 
     pub fn get_rpc_client(&self) -> &Arc<RpcClient> {
         &self.rpc_client
+    }
+
+    pub fn get_ws_confirm(&self) -> Option<&Arc<WsConfirmationClient>> {
+        self.ws_confirm.as_ref()
     }
 
     pub async fn liveness(&self) -> Result<(), KoraError> {
@@ -97,7 +108,12 @@ impl KoraRpc {
         info!("Sign and send transaction request: {request:?}");
         log_response(
             "Sign and send transaction",
-            sign_and_send_transaction(&self.rpc_client, request).await,
+            sign_and_send_transaction_with_ws(
+                &self.rpc_client,
+                self.ws_confirm.as_deref(),
+                request,
+            )
+            .await,
         )
     }
 

@@ -44,6 +44,7 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 spl-token-interface = { workspace = true }
 spl-token-2022-interface = { workspace = true }
 bytemuck = { workspace = true }
@@ -93,6 +94,7 @@ bytes = { workspace = true }
 mockall = "0.15.0"
 tempfile = "3.27"
 tokio = { version = "1.50", features = ["macros", "rt-multi-thread"] }
+tokio-tungstenite = "0.28.0"
 mockito = "1.7.2"
 serial_test = "3.4.0"
 proptest = "1.11.0"
