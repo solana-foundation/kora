@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
@@ -16,14 +16,17 @@ use solana_client::{
     },
     rpc_config::{RpcSendTransactionConfig, RpcSignatureSubscribeConfig},
     rpc_request::RpcError,
+    rpc_response::RpcSignatureResult,
 };
 use solana_commitment_config::CommitmentConfig;
 use solana_rpc_client::rpc_client::SerializableTransaction;
-use solana_sdk::{signature::Signature, transaction::VersionedTransaction};
+use solana_sdk::{
+    signature::Signature,
+    transaction::{TransactionError, VersionedTransaction},
+};
 use tokio::{
     sync::{oneshot, watch, Notify, Semaphore},
     task::JoinHandle,
-    time::MissedTickBehavior,
 };
 
 use crate::sanitize_error;
@@ -32,6 +35,7 @@ use super::failover::FailoverSender;
 
 const MAX_CONCURRENT_SUBSCRIPTIONS: usize = 256;
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const DEFAULT_WS_FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
@@ -43,6 +47,7 @@ const STABLE_CONNECTION_DURATION: Duration = Duration::from_secs(10);
 #[derive(Clone, Copy, Debug)]
 struct WsTimings {
     poll_interval: Duration,
+    ws_fallback_poll_interval: Duration,
     connect_timeout: Duration,
     subscribe_timeout: Duration,
     initial_backoff: Duration,
@@ -54,6 +59,7 @@ impl Default for WsTimings {
     fn default() -> Self {
         Self {
             poll_interval: DEFAULT_POLL_INTERVAL,
+            ws_fallback_poll_interval: DEFAULT_WS_FALLBACK_POLL_INTERVAL,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             subscribe_timeout: DEFAULT_SUBSCRIBE_TIMEOUT,
             initial_backoff: DEFAULT_INITIAL_BACKOFF,
@@ -116,10 +122,12 @@ fn ensure_rustls_crypto_provider() {
     }
 }
 
-/// Optional WebSocket confirmation accelerator that follows `FailoverSender`'s active endpoint.
+/// Optional WebSocket confirmation client that follows `FailoverSender`'s active endpoint.
 ///
-/// WebSocket notifications only trigger an earlier authoritative HTTPS `getSignatureStatuses`
-/// check; any WSS outage or missing backup WSS transparently falls back to 500 ms HTTPS polling.
+/// When a WSS subscription is active, confirmations resolve directly from `signatureNotification`
+/// with zero HTTPS status polls; a slow HTTPS safety-net poll (2 s) handles expired blockhashes or
+/// silently dropped notifications, and any WSS outage or missing backup WSS falls back immediately
+/// to 500 ms HTTPS polling.
 pub struct WsConfirmationClient {
     inner: Arc<WsClientInner>,
     supervisor: Mutex<Option<JoinHandle<()>>>,
@@ -222,27 +230,45 @@ impl WsConfirmationClient {
 
         let current_endpoint = self.inner.failover.active_endpoint_index();
         if ws_sub.as_ref().is_none_or(|sub| sub.endpoint_index != current_endpoint) {
+            drop(ws_sub.take());
             ws_sub = self.subscribe_signature(signature, commitment, current_endpoint);
         }
 
-        let mut poll_timer = tokio::time::interval(self.inner.timings.poll_interval);
-        poll_timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut watch_conn = true;
 
-        // First iteration checks HTTPS immediately (matching `solana-rpc-client` parity so a
-        // rejected/dropped WS or already-confirmed tx never incurs a 500 ms regression).
-        let mut first_check = true;
+        // When WSS is already subscribed, wait for `signatureNotification` first instead of
+        // polling HTTPS right after `sendTransaction`; only check HTTPS on a slow safety-net
+        // cadence once acknowledged (for expired blockhashes / silent WS drops), or at 500 ms
+        // while awaiting subscribe ack / when WSS is unavailable or disconnects.
+        let mut check_now = ws_sub.is_none();
         loop {
-            if first_check {
-                first_check = false;
-                poll_timer.tick().await;
-            } else {
+            if !check_now {
+                let wait_started = tokio::time::Instant::now();
+                let mut using_ws_interval =
+                    ws_sub.as_ref().is_some_and(SignatureSubscription::is_acked);
+                let wait_duration = if using_ws_interval {
+                    self.inner.timings.ws_fallback_poll_interval
+                } else {
+                    self.inner.timings.poll_interval
+                };
+                let timer = tokio::time::sleep(wait_duration);
+                tokio::pin!(timer);
+
                 loop {
-                    let should_check = tokio::select! {
-                        _ = poll_timer.tick() => true,
+                    tokio::select! {
+                        biased;
                         res = wait_ws(&mut ws_sub), if ws_sub.is_some() => {
-                            ws_sub = None;
-                            res.is_ok()
+                            let sub_endpoint = ws_sub.take().map(|s| s.endpoint_index);
+                            if sub_endpoint == Some(self.inner.failover.active_endpoint_index()) {
+                                match res {
+                                    Ok(Ok(())) => return Ok(signature),
+                                    Ok(Err(tx_err)) => return Err(tx_err.into()),
+                                    Err(_) => break,
+                                }
+                            } else {
+                                // Endpoint rotated while notification was in flight: reconcile via HTTPS.
+                                break;
+                            }
                         }
                         changed = conn_rx.changed(), if watch_conn => {
                             match changed {
@@ -255,47 +281,72 @@ impl WsConfirmationClient {
                                                 sub.generation != conn.generation
                                             });
                                         if needs_resub {
+                                            let had_sub = ws_sub.take().is_some();
                                             ws_sub = self.subscribe_signature(
                                                 signature,
                                                 commitment,
                                                 active_idx,
                                             );
+                                            if had_sub {
+                                                // Reconcile once over HTTPS in case the tx landed
+                                                // during a coalesced disconnect/reconnect gap.
+                                                break;
+                                            }
                                         }
-                                    } else {
+                                    } else if ws_sub.is_some() {
                                         ws_sub = None;
+                                        break;
                                     }
                                 }
                                 Err(_) => watch_conn = false,
                             }
-                            false
                         }
-                    };
-                    if should_check {
-                        break;
+                        _ = &mut timer => {
+                            // If `signatureSubscribe` acknowledged after we started waiting on the
+                            // shorter 500 ms timer, extend to the 2 s safety-net deadline instead
+                            // of polling HTTPS early.
+                            if !using_ws_interval
+                                && ws_sub.as_ref().is_some_and(SignatureSubscription::is_acked)
+                            {
+                                using_ws_interval = true;
+                                let ws_deadline =
+                                    wait_started + self.inner.timings.ws_fallback_poll_interval;
+                                if ws_deadline > tokio::time::Instant::now() {
+                                    timer.as_mut().reset(ws_deadline);
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
                     }
                 }
             }
+            check_now = false;
 
-            if let Some(result) = check_signature_status(rpc_client, &signature, commitment).await?
-            {
-                return result;
-            }
-
-            if !rpc_client
-                .is_blockhash_valid(&latest_blockhash, CommitmentConfig::processed())
-                .await?
-            {
-                if let Some(result) =
-                    check_signature_status(rpc_client, &signature, commitment).await?
-                {
-                    return result;
+            // Race the HTTPS check against an arriving WSS notification so a slow/failing
+            // safety-net poll cannot delay or override a valid WSS confirmation.
+            let http_check = poll_http_once(rpc_client, &signature, &latest_blockhash, commitment);
+            tokio::pin!(http_check);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = wait_ws(&mut ws_sub), if ws_sub.is_some() => {
+                        let sub_endpoint = ws_sub.take().map(|s| s.endpoint_index);
+                        if sub_endpoint == Some(self.inner.failover.active_endpoint_index()) {
+                            match res {
+                                Ok(Ok(())) => return Ok(signature),
+                                Ok(Err(tx_err)) => return Err(tx_err.into()),
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    http_res = &mut http_check => {
+                        if let Some(result) = http_res? {
+                            return result;
+                        }
+                        break;
+                    }
                 }
-                return Err(RpcError::ForUser(
-                    "unable to confirm transaction. This can happen in situations \
-                     such as transaction expiration and insufficient fee-payer funds"
-                        .to_string(),
-                )
-                .into());
             }
         }
     }
@@ -319,6 +370,8 @@ impl WsConfirmationClient {
 
         let (notified_tx, notified_rx) = oneshot::channel();
         let (cancel_tx, mut cancel_rx) = oneshot::channel();
+        let acked = Arc::new(AtomicBool::new(false));
+        let acked_task = Arc::clone(&acked);
 
         tokio::spawn(async move {
             let _permit = permit;
@@ -347,7 +400,10 @@ impl WsConfirmationClient {
             };
 
             let (mut stream, unsubscribe) = match subscribe_result {
-                Ok(pair) => pair,
+                Ok(pair) => {
+                    acked_task.store(true, Ordering::Release);
+                    pair
+                }
                 Err(e) => {
                     if matches!(
                         e,
@@ -369,29 +425,45 @@ impl WsConfirmationClient {
                 return;
             }
 
-            tokio::select! {
-                maybe_notification = stream.next() => {
-                    match maybe_notification {
-                        Some(_) => {
-                            let _ = notified_tx.send(());
-                            // Always unsubscribe so `solana-pubsub-client` removes the entry
-                            // from its internal `subscriptions` map.
-                            drop(stream);
-                            unsubscribe_or_rotate(&inner, generation, unsubscribe()).await;
-                        }
-                        None => {
-                            if !inner.is_shutdown() {
-                                inner.mark_connection_broken(generation);
+            loop {
+                tokio::select! {
+                    maybe_notification = stream.next() => {
+                        match maybe_notification {
+                            Some(response) => match response.value {
+                                RpcSignatureResult::ProcessedSignature(result) => {
+                                    let outcome = match result.err {
+                                        None => Ok(()),
+                                        Some(err) => Err(err.into()),
+                                    };
+                                    let _ = notified_tx.send(outcome);
+                                    // Always unsubscribe so `solana-pubsub-client` removes the
+                                    // entry from its internal `subscriptions` map.
+                                    drop(stream);
+                                    unsubscribe_or_rotate(&inner, generation, unsubscribe()).await;
+                                    break;
+                                }
+                                RpcSignatureResult::ReceivedSignature(_) => {
+                                    // Ignore preliminary received notifications until the
+                                    // requested commitment level is reached.
+                                }
+                            },
+                            None => {
+                                if !inner.is_shutdown() {
+                                    inner.mark_connection_broken(generation);
+                                }
+                                break;
                             }
                         }
                     }
-                }
-                _ = &mut cancel_rx => {
-                    drop(stream);
-                    unsubscribe_or_rotate(&inner, generation, unsubscribe()).await;
-                }
-                _ = wait_shutdown(&mut shutdown_rx) => {
-                    drop(stream);
+                    _ = &mut cancel_rx => {
+                        drop(stream);
+                        unsubscribe_or_rotate(&inner, generation, unsubscribe()).await;
+                        break;
+                    }
+                    _ = wait_shutdown(&mut shutdown_rx) => {
+                        drop(stream);
+                        break;
+                    }
                 }
             }
         });
@@ -399,6 +471,7 @@ impl WsConfirmationClient {
         Some(SignatureSubscription {
             endpoint_index,
             generation,
+            acked,
             notified_rx,
             cancel_tx: Some(cancel_tx),
         })
@@ -415,8 +488,15 @@ impl Drop for WsConfirmationClient {
 struct SignatureSubscription {
     endpoint_index: usize,
     generation: u64,
-    notified_rx: oneshot::Receiver<()>,
+    acked: Arc<AtomicBool>,
+    notified_rx: oneshot::Receiver<Result<(), TransactionError>>,
     cancel_tx: Option<oneshot::Sender<()>>,
+}
+
+impl SignatureSubscription {
+    fn is_acked(&self) -> bool {
+        self.acked.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for SignatureSubscription {
@@ -425,6 +505,31 @@ impl Drop for SignatureSubscription {
             let _ = tx.send(());
         }
     }
+}
+
+async fn poll_http_once(
+    rpc_client: &RpcClient,
+    signature: &Signature,
+    latest_blockhash: &solana_sdk::hash::Hash,
+    commitment: CommitmentConfig,
+) -> ClientResult<Option<ClientResult<Signature>>> {
+    if let Some(result) = check_signature_status(rpc_client, signature, commitment).await? {
+        return Ok(Some(result));
+    }
+
+    if !rpc_client.is_blockhash_valid(latest_blockhash, CommitmentConfig::processed()).await? {
+        if let Some(result) = check_signature_status(rpc_client, signature, commitment).await? {
+            return Ok(Some(result));
+        }
+        return Ok(Some(Err(RpcError::ForUser(
+            "unable to confirm transaction. This can happen in situations \
+             such as transaction expiration and insufficient fee-payer funds"
+                .to_string(),
+        )
+        .into())));
+    }
+
+    Ok(None)
 }
 
 async fn check_signature_status(
@@ -439,7 +544,9 @@ async fn check_signature_status(
     }
 }
 
-async fn wait_ws(sub: &mut Option<SignatureSubscription>) -> Result<(), oneshot::error::RecvError> {
+async fn wait_ws(
+    sub: &mut Option<SignatureSubscription>,
+) -> Result<Result<(), TransactionError>, oneshot::error::RecvError> {
     match sub.as_mut() {
         Some(sub) => (&mut sub.notified_rx).await,
         None => std::future::pending().await,
@@ -634,6 +741,9 @@ mod tests {
     #[derive(Clone, Copy)]
     enum MockWsBehavior {
         NotifyAfter(Duration),
+        ReceivedThenNotifyAfter(Duration),
+        NotifyErrorAfter(Duration),
+        SilentAfterSubscribe,
         DropAfterSubscribe,
         IgnoreSubscribe,
     }
@@ -703,6 +813,58 @@ mod tests {
                                                 break;
                                             }
                                         }
+                                        MockWsBehavior::ReceivedThenNotifyAfter(delay) => {
+                                            let received = json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "signatureNotification",
+                                                "params": {
+                                                    "result": {"context": {"slot": 99}, "value": "receivedSignature"},
+                                                    "subscription": sid
+                                                }
+                                            });
+                                            if ws
+                                                .send(Message::Text(received.to_string().into()))
+                                                .await
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                            tokio::time::sleep(delay).await;
+                                            let notif = json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "signatureNotification",
+                                                "params": {
+                                                    "result": {"context": {"slot": 100}, "value": {"err": null}},
+                                                    "subscription": sid
+                                                }
+                                            });
+                                            if ws
+                                                .send(Message::Text(notif.to_string().into()))
+                                                .await
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        MockWsBehavior::NotifyErrorAfter(delay) => {
+                                            tokio::time::sleep(delay).await;
+                                            let notif = json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "signatureNotification",
+                                                "params": {
+                                                    "result": {"context": {"slot": 100}, "value": {"err": "AccountNotFound"}},
+                                                    "subscription": sid
+                                                }
+                                            });
+                                            if ws
+                                                .send(Message::Text(notif.to_string().into()))
+                                                .await
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        MockWsBehavior::SilentAfterSubscribe => {}
                                         MockWsBehavior::DropAfterSubscribe => break,
                                         MockWsBehavior::IgnoreSubscribe => unreachable!(),
                                     }
@@ -812,26 +974,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_ws_notification_accelerates_confirmation_and_cleans_up_subscription() {
+    async fn test_ws_notification_confirms_without_https_polling_and_cleans_up_subscription() {
         let mut rpc_server = Server::new_async().await;
+        // Sends a preliminary `receivedSignature` first; client must wait for `ProcessedSignature`.
         let ws_server =
-            MockWsServer::start(MockWsBehavior::NotifyAfter(Duration::from_millis(40))).await;
+            MockWsServer::start(MockWsBehavior::ReceivedThenNotifyAfter(Duration::from_millis(50)))
+                .await;
 
         let tx = test_signed_tx();
         let sig = *tx.get_signature();
-        let mocks = mock_http_send_pending_then_confirmed(&mut rpc_server, &sig);
+        // Only mock `sendTransaction`; any HTTPS confirmation poll fails this test.
+        let send_mock = mock_rpc(&mut rpc_server, "sendTransaction", json!(sig.to_string()));
 
         let (_, rpc_client, ws_client) = build_clients(
             &[rpc_server.url()],
             std::slice::from_ref(&ws_server.url),
             30_000,
-            WsTimings { poll_interval: Duration::from_secs(3), ..WsTimings::default() },
+            WsTimings { ws_fallback_poll_interval: Duration::from_secs(3), ..WsTimings::default() },
         );
         ws_client.start();
         wait_for_connected_endpoint(&ws_client, 0).await;
 
         let start = tokio::time::Instant::now();
         assert_eq!(ws_client.send_and_confirm_transaction(&rpc_client, &tx).await.unwrap(), sig);
+        assert!(start.elapsed() >= Duration::from_millis(45));
         assert!(start.elapsed() < Duration::from_millis(500));
         assert_eq!(ws_server.subscriptions.load(Ordering::SeqCst), 1);
 
@@ -842,9 +1008,74 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(ws_server.unsubscribes.load(Ordering::SeqCst), 1);
-        for m in mocks {
-            m.assert();
-        }
+        send_mock.assert();
+        ws_client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_silent_ws_confirmed_by_safety_net_https_poll() {
+        let mut rpc_server = Server::new_async().await;
+        let ws_server = MockWsServer::start(MockWsBehavior::SilentAfterSubscribe).await;
+
+        let tx = test_signed_tx();
+        let sig = *tx.get_signature();
+        let send_mock = mock_rpc(&mut rpc_server, "sendTransaction", json!(sig.to_string()));
+        let status_mock = mock_rpc(
+            &mut rpc_server,
+            "getSignatureStatuses",
+            json!({
+                "context": {"slot": 100},
+                "value": [{
+                    "slot": 100,
+                    "confirmations": 1,
+                    "status": {"Ok": null},
+                    "err": null,
+                    "confirmationStatus": "confirmed"
+                }]
+            }),
+        );
+
+        let (_, rpc_client, ws_client) = build_clients(
+            &[rpc_server.url()],
+            std::slice::from_ref(&ws_server.url),
+            30_000,
+            WsTimings {
+                poll_interval: Duration::from_millis(20),
+                ws_fallback_poll_interval: Duration::from_millis(50),
+                ..WsTimings::default()
+            },
+        );
+        ws_client.start();
+        wait_for_connected_endpoint(&ws_client, 0).await;
+
+        assert_eq!(ws_client.send_and_confirm_transaction(&rpc_client, &tx).await.unwrap(), sig);
+        send_mock.assert();
+        status_mock.assert();
+        ws_client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_ws_notification_propagates_transaction_error_without_https_polling() {
+        let mut rpc_server = Server::new_async().await;
+        let ws_server =
+            MockWsServer::start(MockWsBehavior::NotifyErrorAfter(Duration::from_millis(30))).await;
+
+        let tx = test_signed_tx();
+        let sig = *tx.get_signature();
+        let send_mock = mock_rpc(&mut rpc_server, "sendTransaction", json!(sig.to_string()));
+
+        let (_, rpc_client, ws_client) = build_clients(
+            &[rpc_server.url()],
+            std::slice::from_ref(&ws_server.url),
+            30_000,
+            WsTimings { ws_fallback_poll_interval: Duration::from_secs(3), ..WsTimings::default() },
+        );
+        ws_client.start();
+        wait_for_connected_endpoint(&ws_client, 0).await;
+
+        let err = ws_client.send_and_confirm_transaction(&rpc_client, &tx).await.unwrap_err();
+        assert!(matches!(err.get_transaction_error(), Some(TransactionError::AccountNotFound)));
+        send_mock.assert();
         ws_client.shutdown().await;
     }
 
@@ -931,6 +1162,7 @@ mod tests {
             30_000,
             WsTimings {
                 poll_interval: Duration::from_millis(30),
+                ws_fallback_poll_interval: Duration::from_secs(5),
                 subscribe_timeout: Duration::from_millis(80),
                 initial_backoff: Duration::from_secs(5),
                 max_backoff: Duration::from_secs(5),
@@ -972,6 +1204,7 @@ mod tests {
             120,
             WsTimings {
                 poll_interval: Duration::from_secs(3),
+                ws_fallback_poll_interval: Duration::from_secs(3),
                 initial_backoff: Duration::from_millis(20),
                 max_backoff: Duration::from_millis(100),
                 ..WsTimings::default()
@@ -993,14 +1226,12 @@ mod tests {
 
         let tx1 = test_signed_tx();
         let sig1 = *tx1.get_signature();
-        let b_mocks = mock_http_send_pending_then_confirmed(&mut backup_rpc, &sig1);
+        let b_send = mock_rpc(&mut backup_rpc, "sendTransaction", json!(sig1.to_string()));
         let start = tokio::time::Instant::now();
         assert_eq!(ws_client.send_and_confirm_transaction(&rpc_client, &tx1).await.unwrap(), sig1);
         assert!(start.elapsed() < Duration::from_millis(500));
         assert_eq!(backup_ws.subscriptions.load(Ordering::SeqCst), 1);
-        for m in b_mocks {
-            m.assert();
-        }
+        b_send.assert();
 
         // After cooldown, primary recovers -> WS switches back to primary_ws.
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1012,14 +1243,12 @@ mod tests {
 
         let tx2 = test_signed_tx();
         let sig2 = *tx2.get_signature();
-        let p_mocks = mock_http_send_pending_then_confirmed(&mut primary_rpc, &sig2);
+        let p_send = mock_rpc(&mut primary_rpc, "sendTransaction", json!(sig2.to_string()));
         let start = tokio::time::Instant::now();
         assert_eq!(ws_client.send_and_confirm_transaction(&rpc_client, &tx2).await.unwrap(), sig2);
         assert!(start.elapsed() < Duration::from_millis(500));
         assert_eq!(primary_ws.subscriptions.load(Ordering::SeqCst), 1);
-        for m in p_mocks {
-            m.assert();
-        }
+        p_send.assert();
         ws_client.shutdown().await;
     }
 
@@ -1054,7 +1283,11 @@ mod tests {
             &[rpc_server.url()],
             std::slice::from_ref(&ws_server.url),
             30_000,
-            WsTimings { poll_interval: Duration::from_millis(30), ..WsTimings::default() },
+            WsTimings {
+                poll_interval: Duration::from_millis(30),
+                ws_fallback_poll_interval: Duration::from_millis(40),
+                ..WsTimings::default()
+            },
         );
         ws_client.start();
         wait_for_connected_endpoint(&ws_client, 0).await;
