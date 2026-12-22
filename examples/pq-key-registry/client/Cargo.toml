@@ -18,7 +18,7 @@ solana-message = "6.0.0"
 solana-pq-key-registry-interface = { git = "https://github.com/solana-program/pq-key-registry", rev = "81b1258b17b29c2cea8450d0579200dac7a30ae8" }
 solana-pq-key-registry-keygen = { git = "https://github.com/solana-program/pq-key-registry", rev = "81b1258b17b29c2cea8450d0579200dac7a30ae8" }
 solana-pubkey = "4.4.0"
-solana-rpc-client = "4.5.0"
+solana-rpc-client = "4.5.1"
 solana-signature = "3.6.0"
 solana-signer = "4"
 solana-transaction = { version = "6.0.0", features = ["wincode", "serde"] }
