@@ -168,35 +168,48 @@ impl Breaker {
     }
 }
 
+struct WssEndpoint {
+    url: Url,
+    redacted_url: String,
+}
+
 struct Endpoint {
     index: usize,
     url: Url,
-    wss_url: Option<Url>,
-    redacted_wss_url: Option<String>,
+    wss: Option<WssEndpoint>,
     label: String,
     redacted_url: String,
     failovers: Counter,
     breaker: Mutex<Breaker>,
 }
 
-fn parse_wss_url(index: usize, raw: &str) -> Result<(Url, String), KoraError> {
-    let invalid =
-        || KoraError::ConfigError(format!("Solana WSS URL #{index} is not a valid ws or wss URL"));
+fn parse_endpoint_url(
+    raw: &str,
+    allowed_schemes: &[&str],
+    invalid: impl Fn() -> KoraError,
+) -> Result<(Url, String), KoraError> {
     let url = Url::parse(raw).map_err(|_| invalid())?;
-    let host = url.host_str().ok_or_else(invalid)?;
-    if !matches!(url.scheme(), "ws" | "wss") {
+    let host = url.host_str().ok_or_else(&invalid)?;
+    if !allowed_schemes.contains(&url.scheme()) {
         return Err(invalid());
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(KoraError::ConfigError(format!(
-            "Solana WSS URL #{index} must not contain embedded userinfo credentials"
-        )));
     }
     let redacted = match url.port() {
         Some(port) => format!("{}://{host}:{port}", url.scheme()),
         None => format!("{}://{host}", url.scheme()),
     };
     Ok((url, redacted))
+}
+
+fn parse_wss_url(index: usize, raw: &str) -> Result<WssEndpoint, KoraError> {
+    let invalid =
+        || KoraError::ConfigError(format!("Solana WSS URL #{index} is not a valid ws or wss URL"));
+    let (url, redacted_url) = parse_endpoint_url(raw, &["ws", "wss"], invalid)?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(KoraError::ConfigError(format!(
+            "Solana WSS URL #{index} must not contain embedded userinfo credentials"
+        )));
+    }
+    Ok(WssEndpoint { url, redacted_url })
 }
 
 impl Endpoint {
@@ -206,30 +219,15 @@ impl Endpoint {
                 "Solana RPC URL #{index} is not a valid http or https URL"
             ))
         };
-        let url = Url::parse(raw).map_err(|_| invalid())?;
-        let host = url.host_str().ok_or_else(invalid)?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(invalid());
-        }
-        let redacted_url = match url.port() {
-            Some(port) => format!("{}://{host}:{port}", url.scheme()),
-            None => format!("{}://{host}", url.scheme()),
-        };
-        let (wss_url, redacted_wss_url) = match raw_wss {
-            Some(raw_wss) => {
-                let (wss, redacted) = parse_wss_url(index, raw_wss)?;
-                (Some(wss), Some(redacted))
-            }
-            None => (None, None),
-        };
+        let (url, redacted_url) = parse_endpoint_url(raw, &["http", "https"], invalid)?;
+        let wss = raw_wss.map(|raw_wss| parse_wss_url(index, raw_wss)).transpose()?;
         let (failovers, circuit_open) = RpcFailoverMetrics::endpoint(index);
         Ok(Self {
             index,
             label: format!("Solana RPC endpoint #{index} ({redacted_url})"),
             redacted_url,
             url,
-            wss_url,
-            redacted_wss_url,
+            wss,
             failovers,
             breaker: Mutex::new(Breaker::new(circuit_open)),
         })
@@ -385,26 +383,28 @@ impl FailoverSender {
     }
 
     pub fn wss_url_for(&self, index: usize) -> Option<&Url> {
-        self.endpoints.get(index).and_then(|endpoint| endpoint.wss_url.as_ref())
+        self.endpoints.get(index).and_then(|endpoint| endpoint.wss.as_ref().map(|w| &w.url))
     }
 
     pub fn redacted_wss_url_for(&self, index: usize) -> Option<&str> {
-        self.endpoints.get(index).and_then(|endpoint| endpoint.redacted_wss_url.as_deref())
+        self.endpoints
+            .get(index)
+            .and_then(|endpoint| endpoint.wss.as_ref().map(|w| w.redacted_url.as_str()))
     }
 
     pub fn has_any_wss(&self) -> bool {
-        self.endpoints.iter().any(|endpoint| endpoint.wss_url.is_some())
+        self.endpoints.iter().any(|endpoint| endpoint.wss.is_some())
     }
 
     pub fn endpoints_missing_wss(&self) -> Vec<&str> {
         self.endpoints
             .iter()
-            .filter(|endpoint| endpoint.wss_url.is_none())
+            .filter(|endpoint| endpoint.wss.is_none())
             .map(|endpoint| endpoint.label.as_str())
             .collect()
     }
 
-    fn sync_active_endpoint(&self, fallback_index: usize) {
+    fn sync_active_endpoint(&self) {
         // Compute active endpoint inside `send_if_modified` so breaker reads and watch
         // publication are serialized and concurrent calls cannot overwrite with stale indices.
         self.active_endpoint.send_if_modified(|current| {
@@ -413,7 +413,7 @@ impl FailoverSender {
                 .iter()
                 .find(|endpoint| !endpoint.breaker.lock().is_open())
                 .map(|endpoint| endpoint.index)
-                .unwrap_or(fallback_index);
+                .unwrap_or(*current);
             if *current != next {
                 *current = next;
                 true
@@ -455,7 +455,7 @@ impl FailoverSender {
                                 == Some(TransactionError::AlreadyProcessed) =>
                     {
                         attempt.succeed();
-                        self.sync_active_endpoint(endpoint.index);
+                        self.sync_active_endpoint();
                         return match sent_transaction.and_then(sent_transaction_signature) {
                             Some(signature) => Ok(signature),
                             None => Err(error),
@@ -463,17 +463,17 @@ impl FailoverSender {
                     }
                     Outcome::Answered(result) => {
                         attempt.succeed();
-                        self.sync_active_endpoint(endpoint.index);
+                        self.sync_active_endpoint();
                         return result;
                     }
                     Outcome::Rejected(error) => {
                         drop(attempt);
-                        self.sync_active_endpoint(endpoint.index);
+                        self.sync_active_endpoint();
                         return Err(error);
                     }
                     Outcome::EndpointFault(error) | Outcome::RateLimited { error, .. } => {
                         attempt.fail();
-                        self.sync_active_endpoint(endpoint.index);
+                        self.sync_active_endpoint();
                         log::warn!("{}", endpoint.fault_message(&error));
                         last_fault = Some((endpoint.index, error));
                     }
@@ -1459,5 +1459,64 @@ mod tests {
         assert!(rx.changed().await.is_ok());
         assert_eq!(*rx.borrow_and_update(), 0);
         ok_primary.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_all_breakers_open_keeps_active_endpoint_stable_without_watch_churn() {
+        let mut primary = Server::new_async().await;
+        let mut backup = Server::new_async().await;
+        mock_status(&mut primary, 503, "down").await;
+        mock_status(&mut backup, 503, "down").await;
+        let sender = sender(&[&primary.url(), &backup.url()], policy(300, 5_000, 1, 60_000));
+
+        let mut rx = sender.subscribe_active_endpoint();
+        assert!(get_slot(&sender).await.is_err());
+        assert!(sender.endpoints.iter().all(|endpoint| endpoint.breaker.lock().is_open()));
+        let active = sender.active_endpoint_index();
+        assert_eq!(active, 1);
+        rx.borrow_and_update();
+
+        for _ in 0..4 {
+            assert!(get_slot(&sender).await.is_err());
+            assert_eq!(sender.active_endpoint_index(), active);
+            assert!(!rx.has_changed().unwrap());
+        }
+    }
+
+    #[test]
+    fn test_wss_url_rejects_embedded_userinfo_without_echoing_credentials() {
+        for wss_url in [
+            "wss://USERNAME:PASSWORDSECRET@primary.example/ws",
+            "wss://USERNAMESECRET@primary.example",
+            "wss://:PASSWORDSECRET@primary.example/ws",
+        ] {
+            let error = FailoverSender::new_with_wss(
+                &["https://primary.example".to_string()],
+                &[wss_url.to_string()],
+                fast_policy(),
+            )
+            .err()
+            .expect("embedded userinfo should be rejected");
+            assert!(matches!(error, KoraError::ConfigError(_)), "unexpected error: {error}");
+            let message = error.to_string();
+            assert!(
+                message.contains("must not contain embedded userinfo credentials"),
+                "{message}"
+            );
+            assert!(!message.contains("SECRET"), "echoed credentials: {message}");
+        }
+    }
+
+    #[test]
+    fn test_wss_url_aligned_with_empty_rpc_slot_is_a_config_error() {
+        let error = FailoverSender::new_with_wss(
+            &["".to_string(), "https://backup.example".to_string()],
+            &["wss://orphan.example".to_string(), "wss://backup.example".to_string()],
+            fast_policy(),
+        )
+        .err()
+        .expect("orphan WSS URL should be rejected");
+        assert!(matches!(error, KoraError::ConfigError(_)), "unexpected error: {error}");
+        assert!(error.to_string().contains("no corresponding RPC URL"), "{error}");
     }
 }

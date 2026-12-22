@@ -1,7 +1,9 @@
 use crate::{
     rpc::WsConfirmationClient,
     rpc_server::middleware_utils::default_sig_verify,
-    transaction::{RespondAfter, TransactionUtil, VersionedTransactionResolved},
+    transaction::{
+        RespondAfter, TransactionUtil, VersionedTransactionOps, VersionedTransactionResolved,
+    },
     KoraError,
 };
 use serde::{Deserialize, Serialize};
@@ -48,13 +50,6 @@ pub struct SignAndSendTransactionResponse {
 
 pub async fn sign_and_send_transaction(
     rpc_client: &Arc<RpcClient>,
-    request: SignAndSendTransactionRequest,
-) -> Result<SignAndSendTransactionResponse, KoraError> {
-    sign_and_send_transaction_with_ws(rpc_client, None, request).await
-}
-
-pub(crate) async fn sign_and_send_transaction_with_ws(
-    rpc_client: &Arc<RpcClient>,
     ws_confirm: Option<&WsConfirmationClient>,
     request: SignAndSendTransactionRequest,
 ) -> Result<SignAndSendTransactionResponse, KoraError> {
@@ -75,7 +70,7 @@ pub(crate) async fn sign_and_send_transaction_with_ws(
     .await?;
 
     let (signature, signed_transaction) = resolved_transaction
-        .sign_and_send_transaction_with_ws(
+        .sign_and_send_transaction(
             config,
             &signer,
             rpc_client,
@@ -119,7 +114,7 @@ mod tests {
             respond_after: RespondAfter::Confirmed,
         };
 
-        let result = sign_and_send_transaction(&rpc_client, request).await;
+        let result = sign_and_send_transaction(&rpc_client, None, request).await;
 
         assert!(result.is_err(), "Should fail with decode error");
     }
@@ -141,7 +136,7 @@ mod tests {
             respond_after: RespondAfter::Confirmed,
         };
 
-        let result = sign_and_send_transaction(&rpc_client, request).await;
+        let result = sign_and_send_transaction(&rpc_client, None, request).await;
 
         assert!(result.is_err(), "Should fail with invalid signer key");
         let error = result.unwrap_err();
@@ -165,7 +160,7 @@ mod tests {
             respond_after: RespondAfter::Signed,
         };
 
-        let result = sign_and_send_transaction(&rpc_client, request).await;
+        let result = sign_and_send_transaction(&rpc_client, None, request).await;
 
         assert!(result.is_err(), "Should fail with decode error");
     }
@@ -187,7 +182,7 @@ mod tests {
             respond_after: RespondAfter::Signed,
         };
 
-        let result = sign_and_send_transaction(&rpc_client, request).await;
+        let result = sign_and_send_transaction(&rpc_client, None, request).await;
 
         assert!(result.is_err(), "Should fail with invalid signer key");
         let error = result.unwrap_err();
@@ -232,7 +227,7 @@ mod tests {
             respond_after: RespondAfter::default(),
         };
 
-        let result = sign_and_send_transaction(&rpc_client, request).await;
+        let result = sign_and_send_transaction(&rpc_client, None, request).await;
 
         assert_eq!(
             result.unwrap_err(),

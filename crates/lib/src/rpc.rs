@@ -21,16 +21,6 @@ pub fn get_rpc_client(rpc_url: &str) -> Arc<RpcClient> {
 
 pub fn get_failover_rpc_client(
     rpc_urls: &[String],
-    config: &RpcFailoverConfig,
-) -> Result<Arc<RpcClient>, KoraError> {
-    Ok(Arc::new(RpcClient::new_sender(
-        FailoverSender::new(rpc_urls, config.into())?,
-        RpcClientConfig::with_commitment(CommitmentConfig::confirmed()),
-    )))
-}
-
-pub fn get_failover_rpc_client_with_wss(
-    rpc_urls: &[String],
     wss_urls: &[String],
     config: &RpcFailoverConfig,
 ) -> Result<(Arc<RpcClient>, Option<Arc<WsConfirmationClient>>), KoraError> {

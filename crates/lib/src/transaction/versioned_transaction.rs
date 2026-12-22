@@ -181,6 +181,7 @@ pub trait VersionedTransactionOps {
         rpc_client: &std::sync::Arc<RpcClient>,
         respond_after: RespondAfter,
         user_id: Option<&str>,
+        ws_confirm: Option<&WsConfirmationClient>,
     ) -> Result<(String, String), KoraError>;
 }
 
@@ -599,27 +600,6 @@ impl VersionedTransactionOps for VersionedTransactionResolved {
     }
 
     async fn sign_and_send_transaction(
-        &mut self,
-        config: &Config,
-        signer: &std::sync::Arc<Signer>,
-        rpc_client: &std::sync::Arc<RpcClient>,
-        respond_after: RespondAfter,
-        user_id: Option<&str>,
-    ) -> Result<(String, String), KoraError> {
-        self.sign_and_send_transaction_with_ws(
-            config,
-            signer,
-            rpc_client,
-            respond_after,
-            user_id,
-            None,
-        )
-        .await
-    }
-}
-
-impl VersionedTransactionResolved {
-    pub(crate) async fn sign_and_send_transaction_with_ws(
         &mut self,
         config: &Config,
         signer: &std::sync::Arc<Signer>,

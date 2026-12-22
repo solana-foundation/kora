@@ -7,3 +7,4 @@ pub mod rpc_mock;
 pub mod toml_mock;
 pub mod transaction_mock;
 pub mod usage_mock;
+pub mod ws_mock;

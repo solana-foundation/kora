@@ -7,7 +7,7 @@ use kora_lib::{
     admin::token_util::initialize_atas,
     error::KoraError,
     log::LoggingFormat,
-    rpc::{get_failover_rpc_client_with_wss, get_rpc_client},
+    rpc::{get_failover_rpc_client, get_rpc_client},
     rpc_server::{run_rpc_server, KoraRpc, RpcArgs},
     signer::init::init_signers,
     state::init_config,
@@ -112,7 +112,7 @@ async fn main() -> Result<(), KoraError> {
     let rpc_urls = &cli.global_args.rpc_url;
     let wss_urls = &cli.global_args.wss_url;
     let (rpc_client, ws_confirm) =
-        match get_failover_rpc_client_with_wss(rpc_urls, wss_urls, &rpc_failover_config) {
+        match get_failover_rpc_client(rpc_urls, wss_urls, &rpc_failover_config) {
             Ok(clients) => clients,
             Err(e) if !needs_rpc(&cli.command) => {
                 println!("Warning: {e}");

@@ -20,8 +20,7 @@ use crate::rpc_server::method::{
         sign_and_send_bundle, SignAndSendBundleRequest, SignAndSendBundleResponse,
     },
     sign_and_send_transaction::{
-        sign_and_send_transaction_with_ws, SignAndSendTransactionRequest,
-        SignAndSendTransactionResponse,
+        sign_and_send_transaction, SignAndSendTransactionRequest, SignAndSendTransactionResponse,
     },
     sign_bundle::{sign_bundle, SignBundleRequest, SignBundleResponse},
     sign_transaction::{sign_transaction, SignTransactionRequest, SignTransactionResponse},
@@ -108,12 +107,7 @@ impl KoraRpc {
         info!("Sign and send transaction request: {request:?}");
         log_response(
             "Sign and send transaction",
-            sign_and_send_transaction_with_ws(
-                &self.rpc_client,
-                self.ws_confirm.as_deref(),
-                request,
-            )
-            .await,
+            sign_and_send_transaction(&self.rpc_client, self.ws_confirm.as_deref(), request).await,
         )
     }
 
