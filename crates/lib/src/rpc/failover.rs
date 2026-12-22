@@ -297,6 +297,7 @@ pub struct FailoverSender {
 }
 
 impl FailoverSender {
+    #[cfg(test)]
     pub fn new(urls: &[String], policy: FailoverPolicy) -> Result<Self, KoraError> {
         Self::new_with_wss(urls, &[], policy)
     }
