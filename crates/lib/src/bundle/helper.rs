@@ -488,13 +488,11 @@ mod tests {
     }
 
     fn margin_bundle_config() -> Config {
-        let mut config = crate::tests::config_mock::ConfigMockBuilder::new()
+        crate::tests::config_mock::ConfigMockBuilder::new()
             .with_usage_limit_enabled(false)
             .with_cache_enabled(false)
-            .build();
-        config.validation.price =
-            crate::fee::price::PriceConfig { model: PriceModel::Margin { margin: 0.1 } };
-        config
+            .with_price_model(PriceModel::Margin { margin: 0.1 })
+            .build()
     }
 
     fn encoded_system_transfer(fee_payer: &Pubkey) -> String {
@@ -506,11 +504,16 @@ mod tests {
         .unwrap()
     }
 
-    async fn price_bundle(config: &Config, rpc: &Arc<RpcClient>) -> BundleProcessor {
+    async fn price_bundle(
+        config: &Config,
+        rpc: &Arc<RpcClient>,
+        transaction_count: usize,
+    ) -> BundleProcessor {
         let fee_payer = Pubkey::new_unique();
-        let encoded = encoded_system_transfer(&fee_payer);
+        let encoded_transactions: Vec<String> =
+            (0..transaction_count).map(|_| encoded_system_transfer(&fee_payer)).collect();
         BundleProcessor::process_bundle(
-            &[encoded],
+            &encoded_transactions,
             fee_payer,
             &Pubkey::new_unique(),
             config,
@@ -523,40 +526,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_bundle_pricing_reuses_simulated_fee() {
+    async fn test_bundle_pricing_reuses_simulated_fee_for_each_member() {
         let config = margin_bundle_config();
-        // The transfer adds a second signer, so the fee must cover 2 signatures (10000).
-        let simulated_fee = 12000;
+        // Each transfer adds a second signer, so each fee must cover 2 signatures (10000).
+        let first_simulated_fee = 12000;
+        let second_simulated_fee = 13000;
         let rpc = RpcMockBuilder::new()
             .with_custom_mock(
                 RpcRequest::SimulateTransaction,
                 json!({
                     "context": {"slot": 1},
-                    "value": {"err": null, "fee": simulated_fee, "innerInstructions": []}
+                    "value": {
+                        "err": null,
+                        "fee": first_simulated_fee,
+                        "innerInstructions": []
+                    }
                 }),
             )
-            // Queued twice so a pricing regression consumes these instead of reusing.
+            .with_custom_mock(
+                RpcRequest::SimulateTransaction,
+                json!({
+                    "context": {"slot": 1},
+                    "value": {
+                        "err": null,
+                        "fee": second_simulated_fee,
+                        "innerInstructions": []
+                    }
+                }),
+            )
+            // Four fallback fees: two pricing passes per transaction on a regression.
+            .with_fee_estimate(15000)
+            .with_fee_estimate(15000)
             .with_fee_estimate(15000)
             .with_fee_estimate(15000)
             .build();
 
-        let processor = price_bundle(&config, &rpc).await;
+        let processor = price_bundle(&config, &rpc, 2).await;
 
-        assert_eq!(processor.cumulative_solana_fees, vec![simulated_fee]);
+        let total_fees = first_simulated_fee + second_simulated_fee;
+        assert_eq!(processor.cumulative_solana_fees, vec![first_simulated_fee, total_fees]);
         assert_eq!(
             processor.total_cost_lamports,
-            simulated_fee + ESTIMATED_LAMPORTS_FOR_PAYMENT_INSTRUCTION
+            total_fees + ESTIMATED_LAMPORTS_FOR_PAYMENT_INSTRUCTION
         );
+        let first_required = config
+            .validation
+            .price
+            .get_required_lamports_with_margin(
+                first_simulated_fee + ESTIMATED_LAMPORTS_FOR_PAYMENT_INSTRUCTION,
+            )
+            .await
+            .unwrap();
+        let second_required = config
+            .validation
+            .price
+            .get_required_lamports_with_margin(
+                second_simulated_fee + ESTIMATED_LAMPORTS_FOR_PAYMENT_INSTRUCTION,
+            )
+            .await
+            .unwrap();
         assert_eq!(
             processor.total_required_lamports,
-            config
-                .validation
-                .price
-                .get_required_lamports_with_margin(
-                    simulated_fee + ESTIMATED_LAMPORTS_FOR_PAYMENT_INSTRUCTION
-                )
-                .await
-                .unwrap()
+            first_required + second_required - ESTIMATED_LAMPORTS_FOR_PAYMENT_INSTRUCTION
         );
     }
 
@@ -571,7 +602,7 @@ mod tests {
             .with_fee_estimate(rpc_fee)
             .build();
 
-        let processor = price_bundle(&config, &rpc).await;
+        let processor = price_bundle(&config, &rpc, 1).await;
 
         assert_eq!(processor.cumulative_solana_fees, vec![rpc_fee]);
         assert_eq!(
