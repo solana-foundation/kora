@@ -1,4 +1,5 @@
 use crate::{
+    cache::RequestAccounts,
     config::{Config, TransferHookPolicy},
     error::KoraError,
     token::{
@@ -11,7 +12,6 @@ use crate::{
         VersionedTransactionResolved,
     },
     validator::parse_pubkey_set,
-    CacheUtil,
 };
 use solana_client::nonblocking::rpc_client::RpcClient;
 use solana_sdk::pubkey::Pubkey;
@@ -50,19 +50,45 @@ impl TokenUtil {
         Ok(())
     }
 
-    async fn resolve_token2022_transfer_mint(
+    /// Unchecked movements need a source lookup first. Only fetch mints
+    /// subject to this check, including when pricing is disabled.
+    async fn validate_token2022_mints(
         config: &Config,
         rpc_client: &RpcClient,
-        source_address: &Pubkey,
-        mint: Option<Pubkey>,
-    ) -> Result<Pubkey, KoraError> {
-        if let Some(mint) = mint {
-            return Ok(mint);
+        request: &RequestAccounts,
+        movements: Vec<TokenMovement<'_>>,
+        exempt: &HashSet<Pubkey>,
+        validate: impl Fn(&Token2022Mint, &Pubkey) -> Result<(), KoraError>,
+    ) -> Result<(), KoraError> {
+        let sources: Vec<_> =
+            movements.iter().filter(|m| m.mint.is_none()).map(|m| m.source_address).collect();
+        let accounts = request.fetch(config, rpc_client, &sources).await?;
+        let token_program = Token2022Program::new();
+        let mut seen = HashSet::new();
+        let mut mints = Vec::new();
+        for movement in movements {
+            let mint = match movement.mint {
+                Some(mint) => mint,
+                None => {
+                    let source = accounts.require(&movement.source_address)?;
+                    token_program.unpack_token_account(&source.data)?.mint()
+                }
+            };
+            if !exempt.contains(&mint) && seen.insert(mint) {
+                mints.push(mint);
+            }
         }
-        let source_account =
-            CacheUtil::get_account(config, rpc_client, source_address, true).await?;
-        let source_state = Token2022Program::new().unpack_token_account(&source_account.data)?;
-        Ok(source_state.mint())
+
+        let accounts = request.fetch(config, rpc_client, &mints).await?;
+        for mint in mints {
+            let mint_state = token_program.unpack_mint(&mint, &accounts.require(&mint)?.data)?;
+            let mint_with_extensions =
+                mint_state.as_any().downcast_ref::<Token2022Mint>().ok_or_else(|| {
+                    KoraError::SerializationError("Failed to downcast mint state.".to_string())
+                })?;
+            validate(mint_with_extensions, &mint)?;
+        }
+        Ok(())
     }
 
     /// Reject Token2022 transfers, burns and approvals authorized by the fee payer whose mint
@@ -78,50 +104,32 @@ impl TokenUtil {
             return Ok(());
         }
 
-        let token_program = Token2022Program::new();
-        let mut validated_mints = HashSet::new();
-
-        let spl_instructions = transaction_resolved.get_or_parse_spl_instructions()?;
-
-        for movement in ParsedSPLInstructionData::token_movement_instructions(spl_instructions) {
-            let Some(TokenMovement {
-                owner, multisig_signers, source_address, mint, is_2022, ..
-            }) = movement.token_movement()
-            else {
-                continue;
-            };
-
-            if !is_2022 || !IxUtils::fee_payer_signs(fee_payer, &owner, multisig_signers) {
-                continue;
-            }
-
-            let transfer_mint =
-                Self::resolve_token2022_transfer_mint(config, rpc_client, &source_address, mint)
-                    .await?;
-            if !validated_mints.insert(transfer_mint) {
-                continue;
-            }
-
-            let mint_account =
-                CacheUtil::get_account(config, rpc_client, &transfer_mint, true).await?;
-            let mint_state = token_program.unpack_mint(&transfer_mint, &mint_account.data)?;
-            let mint_with_extensions =
-                mint_state.as_any().downcast_ref::<Token2022Mint>().ok_or_else(|| {
-                    KoraError::SerializationError("Failed to downcast mint state.".to_string())
-                })?;
-
-            if mint_with_extensions
-                .get_extension_types()
-                .iter()
-                .any(|extension_type| token2022_config.is_mint_extension_blocked(*extension_type))
-            {
-                return Err(KoraError::ValidationError(format!(
-                    "Blocked mint extension found on mint account {transfer_mint}",
-                )));
-            }
-        }
-
-        Ok(())
+        let movements = ParsedSPLInstructionData::token_movement_instructions(
+            transaction_resolved.get_or_parse_spl_instructions()?,
+        )
+        .filter_map(ParsedSPLInstructionData::token_movement)
+        .filter(|m| m.is_2022 && IxUtils::fee_payer_signs(fee_payer, &m.owner, m.multisig_signers))
+        .collect();
+        Self::validate_token2022_mints(
+            config,
+            rpc_client,
+            &transaction_resolved.request_accounts,
+            movements,
+            &HashSet::new(),
+            |mint, address| {
+                if mint
+                    .get_extension_types()
+                    .iter()
+                    .any(|ext| token2022_config.is_mint_extension_blocked(*ext))
+                {
+                    return Err(KoraError::ValidationError(format!(
+                        "Blocked mint extension found on mint account {address}",
+                    )));
+                }
+                Ok(())
+            },
+        )
+        .await
     }
 
     /// Validate that every Token2022 transfer in the transaction uses a mint with immutable
@@ -140,46 +148,22 @@ impl TokenUtil {
             parse_pubkey_set(&config.validation.allowed_tokens)?
         };
 
-        let token_program = Token2022Program::new();
-        let mut validated_mints = HashSet::new();
-
-        let token_transfers = transaction_resolved
+        let movements = transaction_resolved
             .get_or_parse_spl_instructions()?
             .get(&ParsedSPLInstructionType::SplTokenTransfer)
-            .cloned()
-            .unwrap_or_default();
-
-        for transfer in token_transfers {
-            let ParsedSPLInstructionData::SplTokenTransfer {
-                source_address, mint, is_2022, ..
-            } = transfer
-            else {
-                continue;
-            };
-
-            if !is_2022 {
-                continue;
-            }
-
-            let transfer_mint =
-                Self::resolve_token2022_transfer_mint(config, rpc_client, &source_address, mint)
-                    .await?;
-
-            if exempt_mints.contains(&transfer_mint) || !validated_mints.insert(transfer_mint) {
-                continue;
-            }
-
-            let mint_account =
-                CacheUtil::get_account(config, rpc_client, &transfer_mint, true).await?;
-            let mint_state = token_program.unpack_mint(&transfer_mint, &mint_account.data)?;
-            let mint_with_extensions =
-                mint_state.as_any().downcast_ref::<Token2022Mint>().ok_or_else(|| {
-                    KoraError::SerializationError("Failed to downcast mint state.".to_string())
-                })?;
-
-            Self::validate_immutable_transfer_hook_for_mint(mint_with_extensions, &transfer_mint)?;
-        }
-
-        Ok(())
+            .into_iter()
+            .flatten()
+            .filter_map(ParsedSPLInstructionData::token_movement)
+            .filter(|m| m.is_2022)
+            .collect();
+        Self::validate_token2022_mints(
+            config,
+            rpc_client,
+            &transaction_resolved.request_accounts,
+            movements,
+            &exempt_mints,
+            Self::validate_immutable_transfer_hook_for_mint,
+        )
+        .await
     }
 }

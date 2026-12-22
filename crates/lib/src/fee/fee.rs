@@ -1,6 +1,7 @@
-use std::str::FromStr;
+use std::{collections::HashMap, str::FromStr};
 
 use crate::{
+    cache::RequestAccounts,
     config::Config,
     constant::{ESTIMATED_LAMPORTS_FOR_PAYMENT_INSTRUCTION, LAMPORTS_PER_SIGNATURE},
     error::KoraError,
@@ -15,11 +16,6 @@ use crate::{
 };
 use solana_sdk::instruction::Instruction;
 
-#[cfg(not(test))]
-use crate::cache::CacheUtil;
-
-#[cfg(test)]
-use crate::tests::cache_mock::MockCacheUtil as CacheUtil;
 use borsh::BorshDeserialize;
 use solana_client::{nonblocking::rpc_client::RpcClient, rpc_client::SerializableMessage};
 use solana_compute_budget::compute_budget_limits::{
@@ -123,36 +119,40 @@ impl FeeConfigUtil {
         )
         .await?;
 
-        for transfer in transfers.iter().filter(|transfer| transfer.is_inflow) {
+        let mut amounts_by_mint: HashMap<Pubkey, Vec<u64>> = HashMap::new();
+        let mut mints = Vec::new();
+        for transfer in transfers.into_iter().filter(|t| t.is_inflow) {
             has_payment = true;
-
-            if !transfer.is_2022 {
-                continue;
+            if transfer.is_2022 {
+                amounts_by_mint
+                    .entry(transfer.mint)
+                    .or_insert_with(|| {
+                        mints.push(transfer.mint);
+                        Vec::new()
+                    })
+                    .push(transfer.amount);
             }
+        }
 
-            let mint_account =
-                CacheUtil::get_account(config, rpc_client, &transfer.mint, true).await?;
+        let request = &resolved_transaction.request_accounts;
+        let accounts = request.fetch(config, rpc_client, &mints).await?;
+        for mint in mints {
+            let mint_account = accounts.require(&mint)?;
             let token_program = TokenType::get_token_program_from_owner(&mint_account.owner)?;
-            let mint_state = token_program.unpack_mint(&transfer.mint, &mint_account.data)?;
+            let mint_state = token_program.unpack_mint(&mint, &mint_account.data)?;
+            let Some(token2022_mint) = mint_state.as_any().downcast_ref::<Token2022Mint>() else {
+                continue;
+            };
 
-            if let Some(token2022_mint) = mint_state.as_any().downcast_ref::<Token2022Mint>() {
-                let current_epoch = rpc_client.get_epoch_info().await?.epoch;
-
-                if let Some(fee_amount) =
-                    token2022_mint.calculate_transfer_fee(transfer.amount, current_epoch)?
-                {
-                    total_transfer_fees =
-                        total_transfer_fees.checked_add(fee_amount).ok_or_else(|| {
-                            log::error!(
-                                "Transfer fee accumulation overflow: total={}, new_fee={}",
-                                total_transfer_fees,
-                                fee_amount
-                            );
-                            KoraError::ValidationError(
-                                "Transfer fee accumulation overflow".to_string(),
-                            )
-                        })?;
-                }
+            // Fees round and cap per transfer, even for the same mint.
+            for &amount in &amounts_by_mint[&mint] {
+                let fee =
+                    TokenUtil::payment_transfer_fee(token2022_mint, amount, request, rpc_client)
+                        .await?;
+                total_transfer_fees = total_transfer_fees.checked_add(fee).ok_or_else(|| {
+                    log::error!("Transfer fee accumulation overflow: total={total_transfer_fees}, new_fee={fee}");
+                    KoraError::ValidationError("Transfer fee accumulation overflow".to_string())
+                })?;
             }
         }
 
@@ -252,7 +252,7 @@ impl FeeConfigUtil {
                 let fixed_fee_lamports = config
                     .validation
                     .price
-                    .get_required_lamports_with_fixed(rpc_client, config)
+                    .fixed_lamports_with_accounts(rpc_client, config, &transaction.request_accounts)
                     .await?;
 
                 if *strict {
@@ -305,6 +305,23 @@ impl FeeConfigUtil {
         rpc_client: &RpcClient,
         config: &Config,
     ) -> Result<Option<u64>, KoraError> {
+        Self::calculate_fee_in_token_with_accounts(
+            fee_in_lamports,
+            fee_token,
+            rpc_client,
+            config,
+            &RequestAccounts::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn calculate_fee_in_token_with_accounts(
+        fee_in_lamports: u64,
+        fee_token: Option<&str>,
+        rpc_client: &RpcClient,
+        config: &Config,
+        accounts: &RequestAccounts,
+    ) -> Result<Option<u64>, KoraError> {
         if let Some(fee_token) = fee_token {
             let token_mint = Pubkey::from_str(fee_token).map_err(|_| {
                 KoraError::InvalidTransaction("Invalid fee token mint address".to_string())
@@ -318,11 +335,12 @@ impl FeeConfigUtil {
                 )));
             }
 
-            let fee_value_in_token = TokenUtil::calculate_lamports_value_in_token(
+            let fee_value_in_token = TokenUtil::lamports_to_token_with_accounts(
                 fee_in_lamports,
                 &token_mint,
                 rpc_client,
                 config,
+                accounts,
             )
             .await?;
 
@@ -1345,13 +1363,13 @@ mod tests {
     async fn test_calculate_fee_payer_outflow_nonce_authorize_hands_off_balance() {
         let nonce_balance = 5_000_000;
         let mocked_rpc_client = RpcMockBuilder::new()
-            .with_account_info(&Account {
+            .with_multiple_accounts_info(vec![Some(Account {
                 lamports: nonce_balance,
                 data: vec![0; 80],
                 owner: SYSTEM_PROGRAM_ID,
                 executable: false,
                 rent_epoch: 0,
-            })
+            })])
             .build();
         let fee_payer = Pubkey::new_unique();
         let nonce_account = Pubkey::new_unique();
@@ -1802,7 +1820,8 @@ mod tests {
         let fee_payer = Pubkey::new_unique();
         let account = Pubkey::new_unique();
         let recipient = Pubkey::new_unique();
-        let not_found = RpcMockBuilder::new().with_account_not_found().build();
+        let not_found =
+            RpcMockBuilder::new().build_with_sequential_account_responses(vec![None; 3]);
 
         let nonce_handoff = authorize_nonce_account(&account, &fee_payer, &recipient);
         let full_unwrap = spl_token_interface::instruction::unwrap_lamports(
@@ -1830,6 +1849,72 @@ mod tests {
                 "an account that does not exist yet holds nothing before the transaction"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn outflow_batches_unique_keys_and_reuses_them_for_payment() {
+        let fee_payer = Pubkey::new_unique();
+        let user = Pubkey::new_unique();
+        let source = Pubkey::new_unique();
+        let destination = Pubkey::new_unique();
+        let mint = Pubkey::new_unique();
+        let nonce = Pubkey::new_unique();
+        let config = ConfigMockBuilder::new()
+            .with_cache_enabled(false)
+            .with_allowed_spl_paid_tokens(SplTokenConfig::Allowlist(vec![mint.to_string()]))
+            .build();
+        let payment = spl_token_interface::instruction::transfer_checked(
+            &spl_token_interface::id(),
+            &source,
+            &mint,
+            &destination,
+            &user,
+            &[],
+            100,
+            6,
+        )
+        .unwrap();
+        let unwrap = spl_token_interface::instruction::unwrap_lamports(
+            &spl_token_interface::id(),
+            &destination,
+            &user,
+            &fee_payer,
+            &[],
+            None,
+        )
+        .unwrap();
+        let handoff = authorize_nonce_account(&nonce, &fee_payer, &user);
+        let message = VersionedMessage::Legacy(Message::new(
+            &[handoff, payment, unwrap.clone(), unwrap],
+            Some(&fee_payer),
+        ));
+        let mut tx = TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+        let (rpc, calls) = RpcMockBuilder::new()
+            .with_multiple_accounts_info(vec![
+                Some(AccountMockBuilder::new().with_lamports(20).build()),
+                Some(
+                    TokenAccountMockBuilder::new()
+                        .with_owner(&fee_payer)
+                        .with_mint(&mint)
+                        .with_lamports(10)
+                        .build(),
+                ),
+            ])
+            .with_multiple_accounts_info(vec![Some(create_mock_token_account(&user, &mint))])
+            .build_recording();
+
+        let outflow =
+            FeeConfigUtil::calculate_fee_payer_outflow(&fee_payer, &mut tx, &rpc, &config)
+                .await
+                .unwrap();
+        assert_eq!(outflow, 20 + 2 * (10 + 100));
+        assert_eq!(
+            FeeConfigUtil::analyze_payment_instructions(&config, &mut tx, &rpc, &fee_payer, None)
+                .await
+                .unwrap(),
+            (true, 0)
+        );
+        assert_eq!(calls.account_batches(), [vec![nonce, destination], vec![source]]);
     }
 
     #[tokio::test]
@@ -2091,8 +2176,10 @@ mod tests {
             .with_owner(ADDRESS_LOOKUP_TABLE_PROGRAM_ID)
             .with_lamports(2_000_000)
             .build();
-        let mocked_rpc_client =
-            RpcMockBuilder::new().with_account_info(&alt_account).with_fee_estimate(10_000).build();
+        let mocked_rpc_client = RpcMockBuilder::new()
+            .with_multiple_accounts_info(vec![Some(alt_account)])
+            .with_fee_estimate(10_000)
+            .build();
 
         let mut resolved_transaction = create_alt_close_resolved_transaction(
             &fee_payer,
@@ -2377,8 +2464,6 @@ mod tests {
         let _m = ConfigMockBuilder::new()
             .with_allowed_spl_paid_tokens(SplTokenConfig::Allowlist(vec![mint.to_string()]))
             .build_and_setup();
-        let cache_ctx = CacheUtil::get_account_context();
-        cache_ctx.checkpoint();
         let signer = setup_or_get_test_signer();
 
         let sender = Keypair::new();
@@ -2427,8 +2512,6 @@ mod tests {
                 Pubkey::new_unique().to_string()
             ]))
             .build_and_setup();
-        let cache_ctx = CacheUtil::get_account_context();
-        cache_ctx.checkpoint();
         let signer = setup_or_get_test_signer();
         let junk_mint = Pubkey::new_unique();
         let sender = Keypair::new();
@@ -2473,8 +2556,6 @@ mod tests {
         let _m = ConfigMockBuilder::new()
             .with_allowed_spl_paid_tokens(SplTokenConfig::Allowlist(vec![mint.to_string()]))
             .build_and_setup();
-        let cache_ctx = CacheUtil::get_account_context();
-        cache_ctx.checkpoint();
         let signer = setup_or_get_test_signer();
         let sender = Keypair::new();
         let token2022_id = spl_token_2022_interface::id();
@@ -2499,18 +2580,9 @@ mod tests {
 
         // The payment ATA does not yet exist on-chain (created in this same transaction); the mint
         // exists. The estimator must still recognize the payment.
-        cache_ctx.expect().returning(move |_, _, addr: &Pubkey, _| {
-            if *addr == payment_ata {
-                Err(KoraError::AccountNotFound(payment_ata.to_string()))
-            } else if *addr == mint {
-                Ok(mint_account.clone())
-            } else {
-                Err(KoraError::AccountNotFound(addr.to_string()))
-            }
-        });
-
         let rpc_client = RpcMockBuilder::new()
             .with_multiple_accounts_info(vec![None, None])
+            .with_multiple_accounts_info(vec![Some(mint_account)])
             .with_epoch_info_mock()
             .build();
 
@@ -2586,8 +2658,6 @@ mod tests {
     #[tokio::test]
     async fn test_analyze_payment_instructions_with_wrong_destination() {
         let _m = ConfigMockBuilder::new().build_and_setup();
-        let cache_ctx = CacheUtil::get_account_context();
-        cache_ctx.checkpoint();
         let signer = setup_or_get_test_signer();
         let sender = Keypair::new();
         let mint = Pubkey::new_unique();
@@ -2736,8 +2806,6 @@ mod tests {
     #[tokio::test]
     async fn test_estimate_transaction_fee_with_payment_required() {
         let _m = ConfigMockBuilder::new().build_and_setup();
-        let cache_ctx = CacheUtil::get_account_context();
-        cache_ctx.checkpoint();
 
         let fee_payer = Keypair::new();
         let recipient = Pubkey::new_unique();
@@ -2778,8 +2846,6 @@ mod tests {
         let _m = ConfigMockBuilder::new()
             .with_allowed_spl_paid_tokens(SplTokenConfig::Allowlist(vec![mint.to_string()]))
             .build_and_setup();
-        let cache_ctx = CacheUtil::get_account_context();
-        cache_ctx.checkpoint();
         let signer = setup_or_get_test_signer();
 
         let sender = Keypair::new();

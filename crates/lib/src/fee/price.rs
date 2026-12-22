@@ -1,4 +1,4 @@
-use crate::{config::Config, error::KoraError, token::token::TokenUtil};
+use crate::{cache::RequestAccounts, config::Config, error::KoraError, token::token::TokenUtil};
 use rust_decimal::{
     prelude::{FromPrimitive, ToPrimitive},
     Decimal,
@@ -34,8 +34,17 @@ impl PriceConfig {
         rpc_client: &RpcClient,
         config: &Config,
     ) -> Result<u64, KoraError> {
+        self.fixed_lamports_with_accounts(rpc_client, config, &RequestAccounts::default()).await
+    }
+
+    pub(crate) async fn fixed_lamports_with_accounts(
+        &self,
+        rpc_client: &RpcClient,
+        config: &Config,
+        accounts: &RequestAccounts,
+    ) -> Result<u64, KoraError> {
         if let PriceModel::Fixed { amount, token, .. } = &self.model {
-            return TokenUtil::calculate_token_value_in_lamports(
+            return TokenUtil::token_to_lamports_with_accounts(
                 *amount,
                 &Pubkey::from_str(token).map_err(|e| {
                     log::error!("Invalid Pubkey for price {e}");
@@ -47,6 +56,7 @@ impl PriceConfig {
                 })?,
                 rpc_client,
                 config,
+                accounts,
             )
             .await;
         }

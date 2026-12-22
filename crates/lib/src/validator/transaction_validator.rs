@@ -1,5 +1,4 @@
 use crate::{
-    cache::CacheUtil,
     config::{Config, FeePayerPolicy, ProgramsConfig},
     constant::{STAKE_PROGRAM_ID, VOTE_PROGRAM_ID},
     error::KoraError,
@@ -370,18 +369,14 @@ impl TransactionValidator {
             })
             .collect();
 
+        let accounts =
+            transaction_resolved.request_accounts.fetch(config, rpc_client, &closes).await?;
         for account in closes {
-            let account_data =
-                match CacheUtil::get_account(config, rpc_client, &account, true).await {
-                    Ok(account_data) => account_data,
-                    Err(KoraError::AccountNotFound(_)) => {
-                        return Err(KoraError::InvalidTransaction(format!(
-                            "Fee payer cannot close token account {account} missing before the \
-                             transaction"
-                        )))
-                    }
-                    Err(e) => return Err(e),
-                };
+            let Some(account_data) = accounts.get(&account)? else {
+                return Err(KoraError::InvalidTransaction(format!(
+                    "Fee payer cannot close token account {account} missing before the transaction"
+                )));
+            };
             let token_program = TokenType::get_token_program_from_owner(&account_data.owner)?;
             let token_account = match token_program.unpack_token_account(&account_data.data) {
                 Ok(token_account) => token_account,
@@ -2545,7 +2540,9 @@ mod tests {
             .with_lamports(500_000)
             .build();
 
-        let rpc_client = RpcMockBuilder::new().with_account_info(&alt_account).build();
+        let rpc_client = RpcMockBuilder::new()
+            .with_multiple_accounts_info(vec![Some(alt_account.clone())])
+            .build();
         let mut policy = FeePayerPolicy::default();
         policy.alt.allow_close = true;
         setup_alt_config_with_policy(policy);
@@ -2564,7 +2561,8 @@ mod tests {
                 if message.contains("recipient must also be the fee payer")
         ));
 
-        let rpc_client = RpcMockBuilder::new().with_account_info(&alt_account).build();
+        let rpc_client =
+            RpcMockBuilder::new().with_multiple_accounts_info(vec![Some(alt_account)]).build();
         let mut policy = FeePayerPolicy::default();
         policy.alt.allow_close = false;
         setup_alt_config_with_policy(policy);
@@ -2614,7 +2612,8 @@ mod tests {
             .build();
         setup_both_configs(config);
 
-        let rpc_client = RpcMockBuilder::new().with_account_info(&alt_account).build();
+        let rpc_client =
+            RpcMockBuilder::new().with_multiple_accounts_info(vec![Some(alt_account)]).build();
         let config = get_config().unwrap();
         let validator = TransactionValidator::new(config, fee_payer).unwrap();
 
@@ -2650,8 +2649,8 @@ mod tests {
             .build();
         setup_both_configs(config);
 
-        let rpc_client = RpcMockBuilder::new()
-            .build_with_sequential_accounts(vec![&rent_account, &rent_account]);
+        let rpc_client =
+            RpcMockBuilder::new().with_multiple_accounts_info(vec![Some(rent_account)]).build();
         let config = get_config().unwrap();
         let validator = TransactionValidator::new(config, fee_payer).unwrap();
 
@@ -2956,8 +2955,8 @@ mod tests {
             .with_close_authority(Some(fee_payer))
             .with_lamports(5_000)
             .build();
-        let rpc_client = RpcMockBuilder::new()
-            .build_with_sequential_accounts(vec![&closed_account, &closed_account]);
+        let rpc_client =
+            RpcMockBuilder::new().with_multiple_accounts_info(vec![Some(closed_account)]).build();
         let mut policy = FeePayerPolicy::default();
         policy.spl_token.allow_close_account = true;
         setup_spl_config_with_policy(policy);
@@ -3019,19 +3018,15 @@ mod tests {
         let config = get_config().unwrap();
         let validator = TransactionValidator::new(config, fee_payer).unwrap();
 
-        let rpc_client = match token_account_owner {
-            Some(owner) => RpcMockBuilder::new()
-                .with_account_info(
-                    &TokenAccountMockBuilder::new()
-                        .with_owner(&owner)
-                        .with_close_authority(Some(fee_payer))
-                        .with_amount(0)
-                        .with_lamports(5_000)
-                        .build(),
-                )
-                .build(),
-            None => RpcMockBuilder::new().with_account_not_found().build(),
-        };
+        let account = token_account_owner.map(|owner| {
+            TokenAccountMockBuilder::new()
+                .with_owner(&owner)
+                .with_close_authority(Some(fee_payer))
+                .with_amount(0)
+                .with_lamports(5_000)
+                .build()
+        });
+        let rpc_client = RpcMockBuilder::new().with_multiple_accounts_info(vec![account]).build();
 
         let close_ix = spl_token_interface::instruction::close_account(
             &spl_token_interface::id(),
@@ -3079,7 +3074,9 @@ mod tests {
         let config = get_config().unwrap();
         let validator = TransactionValidator::new(config, fee_payer).unwrap();
         let rpc_client = RpcMockBuilder::new()
-            .with_account_info(&MintAccountMockBuilder::new().with_supply(0).build_token2022())
+            .with_multiple_accounts_info(vec![Some(
+                MintAccountMockBuilder::new().with_supply(0).build_token2022(),
+            )])
             .build();
 
         let close_ix = spl_token_2022_interface::instruction::close_account(
@@ -3202,7 +3199,7 @@ mod tests {
             .await
             .is_ok());
 
-        let rpc_client = RpcMockBuilder::new().with_account_not_found().build();
+        let rpc_client = RpcMockBuilder::new().with_multiple_accounts_info(vec![None]).build();
         let mut transaction = handoff(&Pubkey::new_unique());
         let result = validator.validate_transaction(config, &mut transaction, &rpc_client).await;
         assert!(
@@ -4915,8 +4912,9 @@ mod tests {
         let message = VersionedMessage::Legacy(Message::new(&[instruction], Some(&fee_payer)));
         let mut transaction =
             TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
-        let rpc_client =
-            RpcMockBuilder::new().with_account_info(&nonce_with_balance(1_000)).build();
+        let rpc_client = RpcMockBuilder::new()
+            .with_multiple_accounts_info(vec![Some(nonce_with_balance(1_000))])
+            .build();
         assert!(validator
             .validate_transaction(config, &mut transaction, &rpc_client)
             .await
@@ -4926,8 +4924,9 @@ mod tests {
         let message = VersionedMessage::Legacy(Message::new(&[instruction], Some(&fee_payer)));
         let mut transaction =
             TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
-        let rpc_client =
-            RpcMockBuilder::new().with_account_info(&nonce_with_balance(2_000_000)).build();
+        let rpc_client = RpcMockBuilder::new()
+            .with_multiple_accounts_info(vec![Some(nonce_with_balance(2_000_000))])
+            .build();
         let err = validator
             .validate_transaction(config, &mut transaction, &rpc_client)
             .await
@@ -6247,7 +6246,9 @@ mod tests {
         let other = Pubkey::new_unique();
         let withdraw_source_rpc = || {
             RpcMockBuilder::new()
-                .with_account_info(&AccountMockBuilder::new().with_lamports(2_100_000).build())
+                .with_multiple_accounts_info(vec![Some(
+                    AccountMockBuilder::new().with_lamports(2_100_000).build(),
+                )])
                 .with_custom_mock(
                     solana_client::rpc_request::RpcRequest::GetMinimumBalanceForRentExemption,
                     serde_json::json!(2_039_280),

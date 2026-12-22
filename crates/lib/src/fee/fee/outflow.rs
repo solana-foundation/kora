@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
+    cache::AccountBatch,
     config::Config,
     error::KoraError,
     sanitize_error,
@@ -18,16 +19,24 @@ use crate::{
 
 use solana_client::nonblocking::rpc_client::RpcClient;
 use solana_program_pack::Pack;
-use solana_sdk::{account::Account, pubkey::Pubkey};
+use solana_sdk::pubkey::Pubkey;
 use spl_token_2022_interface::{extension::ExtensionType, state::Account as Token2022Account};
 
 use super::FeeConfigUtil;
 
+/// Keep each operation even when several read the same pre-transaction balance.
+enum AccountFlow {
+    NonceHandoff,
+    Close { inflow: bool, label: &'static str },
+    SetAuthority { clearing: bool, is_2022: bool },
+    FullUnwrap { deposits: u64 },
+    WithdrawExcess,
+}
+
 impl FeeConfigUtil {
-    async fn estimate_ata_account_len(
+    fn estimate_ata_account_len(
         ata_creation: &AtaCreationInstructionInfo,
-        rpc_client: &RpcClient,
-        config: &Config,
+        mints: &AccountBatch,
         token2022_account_len_cache: &mut HashMap<Pubkey, usize>,
     ) -> Result<usize, KoraError> {
         if ata_creation.token_program == spl_token_interface::id() {
@@ -39,7 +48,10 @@ impl FeeConfigUtil {
                 return Ok(*account_len);
             }
 
-            let mint_state = TokenUtil::get_mint(config, rpc_client, &ata_creation.mint).await?;
+            let mint_state = TokenUtil::unpack_mint_account(
+                &ata_creation.mint,
+                mints.require(&ata_creation.mint)?,
+            )?;
             let account_len =
                 if let Some(token2022_mint) = mint_state.as_any().downcast_ref::<Token2022Mint>() {
                     #[allow(deprecated)]
@@ -106,22 +118,27 @@ impl FeeConfigUtil {
         let mut seen_ata_addresses = HashSet::new();
         let mut total = 0u64;
 
-        for ata_creation in ata_creations {
-            // Simulation may surface inner SystemCreateAccount CPI; skip to avoid double-counting
-            if system_created_accounts.contains(&ata_creation.ata_address) {
-                continue;
-            }
-            if !seen_ata_addresses.insert(ata_creation.ata_address) {
-                continue;
-            }
-
+        // A simulated SystemCreateAccount CPI already accounts for this rent.
+        let creations: Vec<_> = ata_creations
+            .into_iter()
+            .filter(|ata| {
+                !system_created_accounts.contains(&ata.ata_address)
+                    && seen_ata_addresses.insert(ata.ata_address)
+            })
+            .collect();
+        let mint_keys: Vec<_> = creations
+            .iter()
+            .filter(|ata| ata.token_program == spl_token_2022_interface::id())
+            .map(|ata| ata.mint)
+            .collect();
+        let mints =
+            transaction.request_accounts.fetch_allow_cached(config, rpc_client, &mint_keys).await?;
+        for ata_creation in creations {
             let account_len = Self::estimate_ata_account_len(
                 &ata_creation,
-                rpc_client,
-                config,
+                &mints,
                 &mut token2022_account_len_cache,
-            )
-            .await?;
+            )?;
 
             let rent_lamports = if let Some(rent) = rent_cache_by_account_len.get(&account_len) {
                 *rent
@@ -169,39 +186,54 @@ impl FeeConfigUtil {
         Ok(())
     }
 
-    async fn add_closed_account_flow(
-        total: &mut i128,
-        rpc_client: &RpcClient,
+    fn record_close(
+        flows: &mut Vec<(Pubkey, AccountFlow)>,
         fee_payer: &Pubkey,
         closed_account: &Pubkey,
         fee_payer_is_authority: bool,
         recipient: &Pubkey,
-        source: &str,
-    ) -> Result<(), KoraError> {
+        label: &'static str,
+    ) {
         let is_fee_payer_source = fee_payer_is_authority || closed_account == fee_payer;
-        let is_fee_payer_recipient = recipient == fee_payer;
-        if is_fee_payer_source == is_fee_payer_recipient {
-            return Ok(());
-        }
-
-        let lamports = rpc_client.get_account(closed_account).await?.lamports;
-        if is_fee_payer_recipient {
-            Self::add_inflow(total, lamports, source)
-        } else {
-            Self::add_outflow(total, lamports, source)
+        let inflow = recipient == fee_payer;
+        if is_fee_payer_source != inflow {
+            flows.push((*closed_account, AccountFlow::Close { inflow, label }));
         }
     }
 
-    async fn existing_account(
-        rpc_client: &RpcClient,
-        pubkey: &Pubkey,
-    ) -> Result<Option<Account>, KoraError> {
-        match rpc_client.get_account(pubkey).await {
-            Ok(account) => Ok(Some(account)),
-            Err(e) => match KoraError::from(e) {
-                KoraError::AccountNotFound(_) => Ok(None),
-                e => Err(e),
-            },
+    // A transfer into an account handed to another authority also leaves
+    // Kora. Include it even when the account is created in this transaction.
+    fn charge_handoff_deposits(
+        account: &Pubkey,
+        fee_payer: &Pubkey,
+        transfers: &[ParsedSPLInstructionData],
+        outflows: &mut Vec<ParsedSPLInstructionData>,
+    ) {
+        for transfer in transfers {
+            let ParsedSPLInstructionData::SplTokenTransfer {
+                amount,
+                owner,
+                multisig_signers,
+                mint,
+                source_address,
+                destination_address,
+                is_2022,
+            } = transfer
+            else {
+                continue;
+            };
+            if destination_address == account
+                && !IxUtils::fee_payer_signs(fee_payer, owner, multisig_signers)
+            {
+                outflows.push(ParsedSPLInstructionData::SplTokenApprove {
+                    amount: *amount,
+                    owner: *fee_payer,
+                    multisig_signers: vec![],
+                    mint: *mint,
+                    source_address: *source_address,
+                    is_2022: *is_2022,
+                });
+            }
         }
     }
 
@@ -280,6 +312,7 @@ impl FeeConfigUtil {
         // Use i128 to correctly handle net outflow when inflows are processed
         // before outflows. With u64, saturating_sub on 0 would silently discard inflows.
         let mut total: i128 = 0;
+        let mut flows = Vec::new();
 
         let parsed_system_instructions = transaction.get_or_parse_system_instructions()?;
 
@@ -358,10 +391,7 @@ impl FeeConfigUtil {
                 if IxUtils::fee_payer_signs(fee_payer_pubkey, nonce_authority, extra_signers)
                     && *new_authority != *fee_payer_pubkey
                 {
-                    let lamports = Self::existing_account(rpc_client, nonce_account)
-                        .await?
-                        .map_or(0, |account| account.lamports);
-                    Self::add_outflow(&mut total, lamports, "SystemAuthorizeNonceAccount")?;
+                    flows.push((*nonce_account, AccountFlow::NonceHandoff));
                 }
             }
         }
@@ -377,16 +407,14 @@ impl FeeConfigUtil {
                 recipient,
             } = instruction
             {
-                Self::add_closed_account_flow(
-                    &mut total,
-                    rpc_client,
+                Self::record_close(
+                    &mut flows,
                     fee_payer_pubkey,
                     lookup_table_account,
                     lookup_table_authority == fee_payer_pubkey,
                     recipient,
                     "AltCloseLookupTable",
-                )
-                .await?;
+                );
             }
         }
 
@@ -466,85 +494,15 @@ impl FeeConfigUtil {
                 {
                     continue;
                 }
-                if new_authority.is_some() {
-                    spl_token_outflows.extend(
-                        spl_instructions
-                            .get(&ParsedSPLInstructionType::SplTokenTransfer)
-                            .unwrap_or(&empty_vec)
-                            .iter()
-                            .filter_map(|transfer| match transfer {
-                                ParsedSPLInstructionData::SplTokenTransfer {
-                                    amount,
-                                    owner,
-                                    multisig_signers,
-                                    mint,
-                                    source_address,
-                                    destination_address,
-                                    is_2022,
-                                    ..
-                                } if destination_address == account
-                                    && !IxUtils::fee_payer_signs(
-                                        fee_payer_pubkey,
-                                        owner,
-                                        multisig_signers,
-                                    ) =>
-                                {
-                                    Some(ParsedSPLInstructionData::SplTokenApprove {
-                                        amount: *amount,
-                                        owner: *fee_payer_pubkey,
-                                        multisig_signers: vec![],
-                                        mint: *mint,
-                                        source_address: *source_address,
-                                        is_2022: *is_2022,
-                                    })
-                                }
-                                _ => None,
-                            }),
-                    );
-                }
-                let Some(token_account) = Self::existing_account(rpc_client, account).await? else {
-                    continue;
-                };
-                let state = TokenType::get_token_program_from_owner(&token_account.owner)?
-                    .unpack_token_account(&token_account.data)
-                    .map_err(|e| {
-                        KoraError::TokenOperationError(format!(
-                            "Failed to unpack token account {account}: {e}"
-                        ))
-                    })?;
-                if new_authority.is_none() && state.owner() == *fee_payer_pubkey {
-                    continue;
-                }
-                Self::add_outflow(&mut total, token_account.lamports, "SplTokenSetAuthority")?;
-                let uncharged_amount = state.amount().saturating_sub(Self::charged_amount_from(
-                    &spl_token_outflows,
-                    fee_payer_pubkey,
-                    account,
-                ));
-                if uncharged_amount > 0 {
-                    spl_token_outflows.push(ParsedSPLInstructionData::SplTokenApprove {
-                        amount: uncharged_amount,
-                        owner: *fee_payer_pubkey,
-                        multisig_signers: vec![],
-                        mint: Some(state.mint()),
-                        source_address: *account,
+                flows.push((
+                    *account,
+                    AccountFlow::SetAuthority {
+                        clearing: new_authority.is_none(),
                         is_2022: *is_2022,
-                    });
-                }
+                    },
+                ));
             }
         }
-
-        let spl_value = if !spl_token_outflows.is_empty() {
-            TokenUtil::calculate_spl_transfers_value_in_lamports(
-                &spl_token_outflows,
-                fee_payer_pubkey,
-                rpc_client,
-                config,
-            )
-            .await?
-        } else {
-            0
-        };
 
         // A fee-payer-authorized close to a third party moves the closed account's rent out.
         let close_accounts = spl_instructions
@@ -562,16 +520,14 @@ impl FeeConfigUtil {
                 if destination == fee_payer_pubkey {
                     continue;
                 }
-                Self::add_closed_account_flow(
-                    &mut total,
-                    rpc_client,
+                Self::record_close(
+                    &mut flows,
                     fee_payer_pubkey,
                     account,
                     IxUtils::fee_payer_signs(fee_payer_pubkey, owner, multisig_signers),
                     destination,
                     "SplTokenCloseAccount",
-                )
-                .await?;
+                );
             }
         }
 
@@ -617,10 +573,8 @@ impl FeeConfigUtil {
                                     "Token deposits into unwrapped account overflow".to_string(),
                                 )
                             })?;
-                        Self::existing_account(rpc_client, source)
-                            .await?
-                            .map_or(0, |account| account.lamports)
-                            .saturating_add(deposits)
+                        flows.push((*source, AccountFlow::FullUnwrap { deposits }));
+                        continue;
                     }
                 };
                 Self::add_outflow(&mut total, lamports, "SplTokenUnwrapLamports")?;
@@ -647,18 +601,98 @@ impl FeeConfigUtil {
                 ) {
                     continue;
                 }
-                let Some(account) = Self::existing_account(rpc_client, source).await? else {
-                    continue;
-                };
-                let rent_exempt_minimum =
-                    rpc_client.get_minimum_balance_for_rent_exemption(account.data.len()).await?;
-                Self::add_outflow(
-                    &mut total,
-                    account.lamports.saturating_sub(rent_exempt_minimum),
-                    "SplTokenWithdrawExcessLamports",
-                )?;
+                flows.push((*source, AccountFlow::WithdrawExcess));
             }
         }
+
+        let keys: Vec<_> = flows.iter().map(|(key, _)| *key).collect();
+        let accounts = transaction.request_accounts.fetch(config, rpc_client, &keys).await?;
+        for (account, flow) in flows {
+            match flow {
+                AccountFlow::NonceHandoff => {
+                    let lamports = accounts.get(&account)?.map_or(0, |a| a.lamports);
+                    Self::add_outflow(&mut total, lamports, "SystemAuthorizeNonceAccount")?;
+                }
+                AccountFlow::Close { inflow, label } => {
+                    let lamports = accounts.require(&account)?.lamports;
+                    if inflow {
+                        Self::add_inflow(&mut total, lamports, label)?;
+                    } else {
+                        Self::add_outflow(&mut total, lamports, label)?;
+                    }
+                }
+                AccountFlow::SetAuthority { clearing, is_2022 } => {
+                    if !clearing {
+                        Self::charge_handoff_deposits(
+                            &account,
+                            fee_payer_pubkey,
+                            spl_instructions
+                                .get(&ParsedSPLInstructionType::SplTokenTransfer)
+                                .unwrap_or(&empty_vec),
+                            &mut spl_token_outflows,
+                        );
+                    }
+                    let Some(token_account) = accounts.get(&account)? else {
+                        continue;
+                    };
+                    let state = TokenType::get_token_program_from_owner(&token_account.owner)?
+                        .unpack_token_account(&token_account.data)
+                        .map_err(|e| {
+                            KoraError::TokenOperationError(format!(
+                                "Failed to unpack token account {account}: {e}"
+                            ))
+                        })?;
+                    if clearing && state.owner() == *fee_payer_pubkey {
+                        continue;
+                    }
+                    Self::add_outflow(&mut total, token_account.lamports, "SplTokenSetAuthority")?;
+                    let uncharged_amount = state.amount().saturating_sub(
+                        Self::charged_amount_from(&spl_token_outflows, fee_payer_pubkey, &account),
+                    );
+                    if uncharged_amount > 0 {
+                        spl_token_outflows.push(ParsedSPLInstructionData::SplTokenApprove {
+                            amount: uncharged_amount,
+                            owner: *fee_payer_pubkey,
+                            multisig_signers: vec![],
+                            mint: Some(state.mint()),
+                            source_address: account,
+                            is_2022,
+                        });
+                    }
+                }
+                AccountFlow::FullUnwrap { deposits } => {
+                    let lamports =
+                        accounts.get(&account)?.map_or(0, |a| a.lamports).saturating_add(deposits);
+                    Self::add_outflow(&mut total, lamports, "SplTokenUnwrapLamports")?;
+                }
+                AccountFlow::WithdrawExcess => {
+                    let Some(account) = accounts.get(&account)? else {
+                        continue;
+                    };
+                    let rent_exempt_minimum = rpc_client
+                        .get_minimum_balance_for_rent_exemption(account.data.len())
+                        .await?;
+                    Self::add_outflow(
+                        &mut total,
+                        account.lamports.saturating_sub(rent_exempt_minimum),
+                        "SplTokenWithdrawExcessLamports",
+                    )?;
+                }
+            }
+        }
+
+        let spl_value = if !spl_token_outflows.is_empty() {
+            TokenUtil::spl_outflow_with_accounts(
+                &spl_token_outflows,
+                fee_payer_pubkey,
+                rpc_client,
+                config,
+                &transaction.request_accounts,
+            )
+            .await?
+        } else {
+            0
+        };
 
         Ok((total, spl_value))
     }

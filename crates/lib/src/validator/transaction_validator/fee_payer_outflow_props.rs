@@ -248,12 +248,18 @@ fn harness(scenario: &Scenario) -> Harness {
         .with_decimals(scenario.mint_decimals)
         .with_lamports(scenario.closed_account_lamports)
         .build();
-    let rpc_client = RpcMockBuilder::new()
-        .with_custom_mock(
-            RpcRequest::GetMinimumBalanceForRentExemption,
-            serde_json::json!(scenario.ata_rent),
-        )
-        .build_with_sequential_accounts(vec![&mint_and_closed_account; scenario.ops.len() + 1]);
+    let close_count = scenario.ops.iter().filter(|op| matches!(op,
+        Op::AltClose { fee_payer_authority, fee_payer_recipient } if fee_payer_authority != fee_payer_recipient
+    )).count();
+    let mut rpc = RpcMockBuilder::new().with_custom_mock(
+        RpcRequest::GetMinimumBalanceForRentExemption,
+        serde_json::json!(scenario.ata_rent),
+    );
+    if close_count > 0 {
+        rpc = rpc
+            .with_multiple_accounts_info(vec![Some(mint_and_closed_account.clone()); close_count]);
+    }
+    let rpc_client = rpc.with_multiple_accounts_info(vec![Some(mint_and_closed_account)]).build();
 
     Harness { config, fee_payer, resolved, rpc_client }
 }

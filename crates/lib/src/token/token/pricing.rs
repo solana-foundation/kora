@@ -1,4 +1,5 @@
 use crate::{
+    cache::{AccountBatch, RequestAccounts},
     config::Config,
     error::KoraError,
     oracle::TokenPrice,
@@ -112,8 +113,10 @@ impl TokenUtil {
         config: &Config,
         rpc_client: &RpcClient,
         mint_pubkey: &Pubkey,
+        mints: &AccountBatch,
+        request: &RequestAccounts,
     ) -> Result<(u8, UiAmountScale), KoraError> {
-        let mint = Self::get_mint(config, rpc_client, mint_pubkey).await?;
+        let mint = Self::unpack_mint_account(mint_pubkey, mints.require(mint_pubkey)?)?;
         let decimals = mint.decimals();
         let Some(mint_2022) = mint.as_any().downcast_ref::<Token2022Mint>() else {
             return Ok((decimals, UiAmountScale::UNIT));
@@ -125,7 +128,9 @@ impl TokenUtil {
             return Ok((decimals, UiAmountScale::UNIT));
         }
 
-        let clock_account = rpc_client.get_account(&sysvar::clock::id()).await?;
+        let clock_key = sysvar::clock::id();
+        let clock_accounts = request.fetch(config, rpc_client, &[clock_key]).await?;
+        let clock_account = clock_accounts.require(&clock_key)?;
         let clock: Clock = bincode::deserialize(&clock_account.data)?;
         Ok((decimals, UiAmountScale::for_mint(mint_2022, clock.unix_timestamp)?))
     }
@@ -173,6 +178,7 @@ impl TokenUtil {
         config: &Config,
         rpc_client: &RpcClient,
         mints: &[Pubkey],
+        request: &RequestAccounts,
     ) -> Result<(HashMap<String, TokenPrice>, HashMap<Pubkey, (u8, UiAmountScale)>), KoraError>
     {
         let mint_addresses: Vec<String> = mints.iter().map(|mint| mint.to_string()).collect();
@@ -199,10 +205,20 @@ impl TokenUtil {
             .await?;
         }
 
+        let mint_accounts = request.fetch_allow_cached(config, rpc_client, mints).await?;
         let mut mint_decimals = HashMap::new();
         for mint in mints {
-            mint_decimals
-                .insert(*mint, Self::get_mint_decimals_and_scale(config, rpc_client, mint).await?);
+            mint_decimals.insert(
+                *mint,
+                Self::get_mint_decimals_and_scale(
+                    config,
+                    rpc_client,
+                    mint,
+                    &mint_accounts,
+                    request,
+                )
+                .await?,
+            );
         }
 
         Ok((prices, mint_decimals))
@@ -213,8 +229,13 @@ impl TokenUtil {
         rpc_client: &RpcClient,
         config: &Config,
     ) -> Result<(TokenPrice, u8), KoraError> {
-        let (token_price, decimals, _) =
-            Self::get_token_price_decimals_and_scale(mint, rpc_client, config).await?;
+        let (token_price, decimals, _) = Self::get_token_price_decimals_and_scale(
+            mint,
+            rpc_client,
+            config,
+            &RequestAccounts::default(),
+        )
+        .await?;
         Ok((token_price, decimals))
     }
 
@@ -222,8 +243,12 @@ impl TokenUtil {
         mint: &Pubkey,
         rpc_client: &RpcClient,
         config: &Config,
+        request: &RequestAccounts,
     ) -> Result<(TokenPrice, u8, UiAmountScale), KoraError> {
-        let (decimals, scale) = Self::get_mint_decimals_and_scale(config, rpc_client, mint).await?;
+        let mint_accounts = request.fetch_allow_cached(config, rpc_client, &[*mint]).await?;
+        let (decimals, scale) =
+            Self::get_mint_decimals_and_scale(config, rpc_client, mint, &mint_accounts, request)
+                .await?;
 
         // Get token price in SOL directly (cached when Redis is enabled).
         let token_price =
@@ -283,8 +308,25 @@ impl TokenUtil {
         rpc_client: &RpcClient,
         config: &Config,
     ) -> Result<u64, KoraError> {
+        Self::token_to_lamports_with_accounts(
+            amount,
+            mint,
+            rpc_client,
+            config,
+            &RequestAccounts::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn token_to_lamports_with_accounts(
+        amount: u64,
+        mint: &Pubkey,
+        rpc_client: &RpcClient,
+        config: &Config,
+        request: &RequestAccounts,
+    ) -> Result<u64, KoraError> {
         let (token_price, decimals, ui_scale) =
-            Self::get_token_price_decimals_and_scale(mint, rpc_client, config).await?;
+            Self::get_token_price_decimals_and_scale(mint, rpc_client, config, request).await?;
         Self::calculate_token_value_in_lamports_from_price(
             amount,
             Self::scaled_price(token_price.price, ui_scale.lower)?,
@@ -298,8 +340,25 @@ impl TokenUtil {
         rpc_client: &RpcClient,
         config: &Config,
     ) -> Result<u64, KoraError> {
+        Self::lamports_to_token_with_accounts(
+            lamports,
+            mint,
+            rpc_client,
+            config,
+            &RequestAccounts::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn lamports_to_token_with_accounts(
+        lamports: u64,
+        mint: &Pubkey,
+        rpc_client: &RpcClient,
+        config: &Config,
+        request: &RequestAccounts,
+    ) -> Result<u64, KoraError> {
         let (token_price, decimals, ui_scale) =
-            Self::get_token_price_decimals_and_scale(mint, rpc_client, config).await?;
+            Self::get_token_price_decimals_and_scale(mint, rpc_client, config, request).await?;
         let price = Self::scaled_price(token_price.price, ui_scale.lower)?;
 
         // Convert lamports to token base units
@@ -341,46 +400,55 @@ impl TokenUtil {
         rpc_client: &RpcClient,
         config: &Config,
     ) -> Result<u64, KoraError> {
+        Self::spl_outflow_with_accounts(
+            spl_transfers,
+            fee_payer,
+            rpc_client,
+            config,
+            &RequestAccounts::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn spl_outflow_with_accounts(
+        spl_transfers: &[ParsedSPLInstructionData],
+        fee_payer: &Pubkey,
+        rpc_client: &RpcClient,
+        config: &Config,
+        request: &RequestAccounts,
+    ) -> Result<u64, KoraError> {
         // Collect all outflow transfers (fee payer as source) grouped by mint
         let mut mint_to_transfers: HashMap<Pubkey, Vec<u64>> = HashMap::new();
 
-        for transfer in spl_transfers {
-            if let Some(TokenMovement {
-                amount,
-                owner,
-                multisig_signers,
-                mint,
-                source_address,
-                ..
-            }) = transfer.token_movement()
-            {
-                if IxUtils::fee_payer_signs(fee_payer, &owner, multisig_signers) {
-                    let mint_pubkey = if let Some(m) = mint {
-                        m
-                    } else {
-                        let source_account =
-                            CacheUtil::get_account(config, rpc_client, &source_address, false)
-                                .await?;
-                        let token_program =
-                            TokenType::get_token_program_from_owner(&source_account.owner)?;
-                        let token_account = token_program
-                            .unpack_token_account(&source_account.data)
-                            .map_err(|e| {
-                                KoraError::TokenOperationError(format!(
-                                    "Failed to unpack source token account {}: {}",
-                                    source_address, e
-                                ))
-                            })?;
-                        token_account.mint()
-                    };
-                    if !config.validation.allowed_tokens.contains(&mint_pubkey.to_string()) {
-                        return Err(KoraError::InvalidTransaction(format!(
+        let movements: Vec<_> = spl_transfers
+            .iter()
+            .filter_map(ParsedSPLInstructionData::token_movement)
+            .filter(|m| IxUtils::fee_payer_signs(fee_payer, &m.owner, m.multisig_signers))
+            .collect();
+        let sources: Vec<_> =
+            movements.iter().filter(|m| m.mint.is_none()).map(|m| m.source_address).collect();
+        let accounts = request.fetch_allow_cached(config, rpc_client, &sources).await?;
+        for TokenMovement { amount, mint, source_address, .. } in movements {
+            let mint_pubkey = if let Some(m) = mint {
+                m
+            } else {
+                let source_account = accounts.require(&source_address)?;
+                let token_program = TokenType::get_token_program_from_owner(&source_account.owner)?;
+                let token_account =
+                    token_program.unpack_token_account(&source_account.data).map_err(|e| {
+                        KoraError::TokenOperationError(format!(
+                            "Failed to unpack source token account {}: {}",
+                            source_address, e
+                        ))
+                    })?;
+                token_account.mint()
+            };
+            if !config.validation.allowed_tokens.contains(&mint_pubkey.to_string()) {
+                return Err(KoraError::InvalidTransaction(format!(
                             "Fee payer cannot move tokens of mint {mint_pubkey}: it is not in allowed_tokens"
                         )));
-                    }
-                    mint_to_transfers.entry(mint_pubkey).or_default().push(amount);
-                }
             }
+            mint_to_transfers.entry(mint_pubkey).or_default().push(amount);
         }
 
         if mint_to_transfers.is_empty() {
@@ -389,7 +457,7 @@ impl TokenUtil {
 
         let mints: Vec<Pubkey> = mint_to_transfers.keys().copied().collect();
         let (prices, mint_decimals) =
-            Self::fetch_prices_and_decimals(config, rpc_client, &mints).await?;
+            Self::fetch_prices_and_decimals(config, rpc_client, &mints, request).await?;
 
         let mut total_lamports: u64 = 0;
 
