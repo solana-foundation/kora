@@ -1,8 +1,7 @@
 use crate::{
+    rpc::WsConfirmationClient,
     rpc_server::middleware_utils::default_sig_verify,
-    transaction::{
-        RespondAfter, TransactionUtil, VersionedTransactionOps, VersionedTransactionResolved,
-    },
+    transaction::{RespondAfter, TransactionUtil, VersionedTransactionResolved},
     KoraError,
 };
 use serde::{Deserialize, Serialize};
@@ -51,6 +50,14 @@ pub async fn sign_and_send_transaction(
     rpc_client: &Arc<RpcClient>,
     request: SignAndSendTransactionRequest,
 ) -> Result<SignAndSendTransactionResponse, KoraError> {
+    sign_and_send_transaction_with_ws(rpc_client, None, request).await
+}
+
+pub(crate) async fn sign_and_send_transaction_with_ws(
+    rpc_client: &Arc<RpcClient>,
+    ws_confirm: Option<&WsConfirmationClient>,
+    request: SignAndSendTransactionRequest,
+) -> Result<SignAndSendTransactionResponse, KoraError> {
     let transaction = TransactionUtil::decode_b64_transaction(&request.transaction)?;
 
     let config = &get_config()?;
@@ -68,12 +75,13 @@ pub async fn sign_and_send_transaction(
     .await?;
 
     let (signature, signed_transaction) = resolved_transaction
-        .sign_and_send_transaction(
+        .sign_and_send_transaction_with_ws(
             config,
             &signer,
             rpc_client,
             request.respond_after,
             request.user_id.as_deref(),
+            ws_confirm,
         )
         .await?;
 

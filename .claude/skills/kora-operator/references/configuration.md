@@ -86,7 +86,17 @@ carry API keys.
 
 ```bash
 RPC_URL="https://primary.example.com/?api-key=...,https://backup.example.com/<token>"
+WSS_URL="wss://primary.example.com/?api-key=...,wss://backup.example.com/<token>"
 ```
+
+`--wss-url` (env `WSS_URL`) is optional and accepts a comma-separated list of `ws://` or `wss://`
+endpoints aligned by position with `RPC_URL` (no embedded `user:pass@` userinfo). When set, Kora
+uses `signatureSubscribe` on whichever endpoint `FailoverSender` considers active to confirm
+`signAndSendTransaction` (`respond_after = "confirmed"`) directly from WebSocket notifications,
+avoiding 500ms HTTPS polling while subscribed (a 2s HTTPS safety-net check still runs for expired
+blockhashes or silently dropped notifications). Empty slots (e.g. `wss://primary,,wss://backup2`),
+omitted trailing entries, or WSS outages fall back to 500ms HTTPS polling without tripping HTTP
+failover breakers.
 
 ```toml
 [kora.rpc_failover]

@@ -163,6 +163,9 @@ pub async fn run_rpc_server(rpc: KoraRpc, port: u16) -> Result<ServerHandles, an
         .max_age(Duration::from_secs(3600));
 
     let rpc_client = rpc.get_rpc_client().clone();
+    if let Some(ws) = rpc.get_ws_confirm() {
+        ws.start();
+    }
 
     let allowed_methods: Arc<HashSet<String>> =
         Arc::new(config.kora.enabled_methods.get_enabled_method_names().into_iter().collect());

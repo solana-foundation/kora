@@ -27,10 +27,13 @@ use solana_client::{
 use solana_rpc_client::{api::error_object::RpcErrorObject, http_sender::HttpSender};
 use solana_sdk::transaction::TransactionError;
 use std::{
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::Duration,
 };
-use tokio::time::Instant;
+use tokio::{sync::watch, time::Instant};
 
 const JSON_RPC_INTERNAL_ERROR: i64 = -32603;
 
@@ -168,14 +171,36 @@ impl Breaker {
 struct Endpoint {
     index: usize,
     url: Url,
+    wss_url: Option<Url>,
+    redacted_wss_url: Option<String>,
     label: String,
     redacted_url: String,
     failovers: Counter,
     breaker: Mutex<Breaker>,
 }
 
+fn parse_wss_url(index: usize, raw: &str) -> Result<(Url, String), KoraError> {
+    let invalid =
+        || KoraError::ConfigError(format!("Solana WSS URL #{index} is not a valid ws or wss URL"));
+    let url = Url::parse(raw).map_err(|_| invalid())?;
+    let host = url.host_str().ok_or_else(invalid)?;
+    if !matches!(url.scheme(), "ws" | "wss") {
+        return Err(invalid());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(KoraError::ConfigError(format!(
+            "Solana WSS URL #{index} must not contain embedded userinfo credentials"
+        )));
+    }
+    let redacted = match url.port() {
+        Some(port) => format!("{}://{host}:{port}", url.scheme()),
+        None => format!("{}://{host}", url.scheme()),
+    };
+    Ok((url, redacted))
+}
+
 impl Endpoint {
-    fn parse(index: usize, raw: &str) -> Result<Self, KoraError> {
+    fn parse(index: usize, raw: &str, raw_wss: Option<&str>) -> Result<Self, KoraError> {
         let invalid = || {
             KoraError::ConfigError(format!(
                 "Solana RPC URL #{index} is not a valid http or https URL"
@@ -190,12 +215,21 @@ impl Endpoint {
             Some(port) => format!("{}://{host}:{port}", url.scheme()),
             None => format!("{}://{host}", url.scheme()),
         };
+        let (wss_url, redacted_wss_url) = match raw_wss {
+            Some(raw_wss) => {
+                let (wss, redacted) = parse_wss_url(index, raw_wss)?;
+                (Some(wss), Some(redacted))
+            }
+            None => (None, None),
+        };
         let (failovers, circuit_open) = RpcFailoverMetrics::endpoint(index);
         Ok(Self {
             index,
             label: format!("Solana RPC endpoint #{index} ({redacted_url})"),
             redacted_url,
             url,
+            wss_url,
+            redacted_wss_url,
             failovers,
             breaker: Mutex::new(Breaker::new(circuit_open)),
         })
@@ -261,14 +295,56 @@ pub struct FailoverSender {
     policy: FailoverPolicy,
     request_id: AtomicU64,
     stats: Mutex<RpcTransportStats>,
+    active_endpoint: watch::Sender<usize>,
 }
 
 impl FailoverSender {
     pub fn new(urls: &[String], policy: FailoverPolicy) -> Result<Self, KoraError> {
-        let mut unique: Vec<&str> = Vec::new();
-        for url in urls.iter().map(|url| url.trim()).filter(|url| !url.is_empty()) {
-            if !unique.contains(&url) {
-                unique.push(url);
+        Self::new_with_wss(urls, &[], policy)
+    }
+
+    pub fn new_with_wss(
+        urls: &[String],
+        wss_urls: &[String],
+        policy: FailoverPolicy,
+    ) -> Result<Self, KoraError> {
+        let has_wss = wss_urls.iter().any(|url| !url.trim().is_empty());
+        if has_wss && wss_urls.len() > urls.len() {
+            return Err(KoraError::ConfigError(format!(
+                "More Solana WSS URLs ({}) than RPC URLs ({}) were provided",
+                wss_urls.len(),
+                urls.len()
+            )));
+        }
+
+        let mut unique: Vec<(&str, Option<&str>)> = Vec::new();
+        for (raw_idx, raw_rpc) in urls.iter().enumerate() {
+            let rpc = raw_rpc.trim();
+            let wss = if has_wss {
+                wss_urls.get(raw_idx).map(|u| u.trim()).filter(|u| !u.is_empty())
+            } else {
+                None
+            };
+            if rpc.is_empty() {
+                if wss.is_some() {
+                    return Err(KoraError::ConfigError(format!(
+                        "Solana WSS URL #{raw_idx} has no corresponding RPC URL"
+                    )));
+                }
+                continue;
+            }
+            if let Some(raw_wss) = wss {
+                // Validate every configured WSS URL even if the RPC entry is a duplicate.
+                parse_wss_url(raw_idx, raw_wss)?;
+            }
+            if let Some((_, existing_wss)) =
+                unique.iter_mut().find(|(existing_rpc, _)| *existing_rpc == rpc)
+            {
+                if existing_wss.is_none() && wss.is_some() {
+                    *existing_wss = wss;
+                }
+            } else {
+                unique.push((rpc, wss));
             }
         }
         if unique.is_empty() {
@@ -277,7 +353,7 @@ impl FailoverSender {
         let endpoints = unique
             .into_iter()
             .enumerate()
-            .map(|(index, url)| Endpoint::parse(index, url))
+            .map(|(index, (url, wss))| Endpoint::parse(index, url, wss))
             .collect::<Result<Vec<_>, _>>()?;
         let client = reqwest::Client::builder()
             .default_headers(HttpSender::default_headers())
@@ -289,13 +365,62 @@ impl FailoverSender {
                     sanitize_error!(e)
                 ))
             })?;
+        let (active_endpoint, _) = watch::channel(0);
         Ok(Self {
             client,
             endpoints,
             policy,
             request_id: AtomicU64::new(0),
             stats: Mutex::new(RpcTransportStats::default()),
+            active_endpoint,
         })
+    }
+
+    pub fn active_endpoint_index(&self) -> usize {
+        *self.active_endpoint.borrow()
+    }
+
+    pub fn subscribe_active_endpoint(&self) -> watch::Receiver<usize> {
+        self.active_endpoint.subscribe()
+    }
+
+    pub fn wss_url_for(&self, index: usize) -> Option<&Url> {
+        self.endpoints.get(index).and_then(|endpoint| endpoint.wss_url.as_ref())
+    }
+
+    pub fn redacted_wss_url_for(&self, index: usize) -> Option<&str> {
+        self.endpoints.get(index).and_then(|endpoint| endpoint.redacted_wss_url.as_deref())
+    }
+
+    pub fn has_any_wss(&self) -> bool {
+        self.endpoints.iter().any(|endpoint| endpoint.wss_url.is_some())
+    }
+
+    pub fn endpoints_missing_wss(&self) -> Vec<&str> {
+        self.endpoints
+            .iter()
+            .filter(|endpoint| endpoint.wss_url.is_none())
+            .map(|endpoint| endpoint.label.as_str())
+            .collect()
+    }
+
+    fn sync_active_endpoint(&self, fallback_index: usize) {
+        // Compute active endpoint inside `send_if_modified` so breaker reads and watch
+        // publication are serialized and concurrent calls cannot overwrite with stale indices.
+        self.active_endpoint.send_if_modified(|current| {
+            let next = self
+                .endpoints
+                .iter()
+                .find(|endpoint| !endpoint.breaker.lock().is_open())
+                .map(|endpoint| endpoint.index)
+                .unwrap_or(fallback_index);
+            if *current != next {
+                *current = next;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     async fn dispatch(
@@ -330,6 +455,7 @@ impl FailoverSender {
                                 == Some(TransactionError::AlreadyProcessed) =>
                     {
                         attempt.succeed();
+                        self.sync_active_endpoint(endpoint.index);
                         return match sent_transaction.and_then(sent_transaction_signature) {
                             Some(signature) => Ok(signature),
                             None => Err(error),
@@ -337,11 +463,17 @@ impl FailoverSender {
                     }
                     Outcome::Answered(result) => {
                         attempt.succeed();
+                        self.sync_active_endpoint(endpoint.index);
                         return result;
                     }
-                    Outcome::Rejected(error) => return Err(error),
+                    Outcome::Rejected(error) => {
+                        drop(attempt);
+                        self.sync_active_endpoint(endpoint.index);
+                        return Err(error);
+                    }
                     Outcome::EndpointFault(error) | Outcome::RateLimited { error, .. } => {
                         attempt.fail();
+                        self.sync_active_endpoint(endpoint.index);
                         log::warn!("{}", endpoint.fault_message(&error));
                         last_fault = Some((endpoint.index, error));
                     }
@@ -526,6 +658,25 @@ impl RpcSender for FailoverSender {
             .map(|endpoint| endpoint.redacted_url.as_str())
             .collect::<Vec<_>>()
             .join(",")
+    }
+}
+
+/// Thin `RpcSender` wrapper so `RpcClient` and `WsConfirmationClient` share the same
+/// `Arc<FailoverSender>` without duplicating endpoint lists or failover state.
+pub struct SharedFailoverSender(pub Arc<FailoverSender>);
+
+#[async_trait]
+impl RpcSender for SharedFailoverSender {
+    async fn send(&self, request: RpcRequest, params: Value) -> ClientResult<Value> {
+        self.0.send(request, params).await
+    }
+
+    fn get_transport_stats(&self) -> RpcTransportStats {
+        self.0.get_transport_stats()
+    }
+
+    fn url(&self) -> String {
+        self.0.url()
     }
 }
 
@@ -1203,5 +1354,110 @@ mod tests {
         assert!(breaker.admit(Instant::now()).is_none());
         let after_cooldown = Instant::now() + Duration::from_secs(60);
         assert!(breaker.admit(after_cooldown).is_some_and(|admission| admission.probe));
+    }
+
+    #[test]
+    fn test_wss_url_pairing_redaction_and_validation() {
+        let rpc = vec![
+            "https://primary.example/v1?api-key=secret1".to_string(),
+            "https://backup1.example".to_string(),
+            "https://backup2.example:8899".to_string(),
+        ];
+        let wss = vec![
+            "wss://primary.example/ws?api-key=secret1".to_string(),
+            "".to_string(),
+            "ws://backup2.example:8900/stream".to_string(),
+        ];
+        let sender = FailoverSender::new_with_wss(&rpc, &wss, policy(5_000, 10_000, 2, 30_000))
+            .expect("valid sparse WSS list should parse");
+
+        assert!(sender.has_any_wss());
+        assert_eq!(sender.redacted_wss_url_for(0), Some("wss://primary.example"));
+        assert_eq!(sender.wss_url_for(1), None);
+        assert_eq!(sender.redacted_wss_url_for(2), Some("ws://backup2.example:8900"));
+
+        // Invalid scheme rejected
+        let bad_scheme = FailoverSender::new_with_wss(
+            &["https://primary.example".to_string()],
+            &["https://primary.example".to_string()],
+            policy(5_000, 10_000, 2, 30_000),
+        );
+        assert!(bad_scheme.is_err());
+
+        // Extra WSS URLs rejected
+        let too_many = FailoverSender::new_with_wss(
+            &["https://primary.example".to_string()],
+            &["wss://a.example".to_string(), "wss://b.example".to_string()],
+            policy(5_000, 10_000, 2, 30_000),
+        );
+        assert!(too_many.is_err());
+
+        // Duplicate RPC preserves WSS from later slot and still validates malformed duplicates
+        let dedup_fill = FailoverSender::new_with_wss(
+            &["https://primary.example".to_string(), "https://primary.example".to_string()],
+            &["".to_string(), "wss://primary.example/ws".to_string()],
+            policy(5_000, 10_000, 2, 30_000),
+        )
+        .unwrap();
+        assert_eq!(dedup_fill.redacted_wss_url_for(0), Some("wss://primary.example"));
+
+        let dedup_bad = FailoverSender::new_with_wss(
+            &["https://primary.example".to_string(), "https://primary.example".to_string()],
+            &["wss://primary.example/ws".to_string(), "http://not-ws.example".to_string()],
+            policy(5_000, 10_000, 2, 30_000),
+        );
+        assert!(dedup_bad.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_active_endpoint_tracks_failover_and_recovery() {
+        let mut primary = Server::new_async().await;
+        let mut backup = Server::new_async().await;
+
+        let fail_primary =
+            primary.mock("POST", "/").with_status(503).expect(1).create_async().await;
+        let ok_backup = backup
+            .mock("POST", "/")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"jsonrpc":"2.0","result":42,"id":1}"#)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let sender = FailoverSender::new_with_wss(
+            &[primary.url(), backup.url()],
+            &["ws://127.0.0.1:8900".to_string(), "ws://127.0.0.1:8901".to_string()],
+            policy(5_000, 10_000, 1, 60_000),
+        )
+        .unwrap();
+        let mut rx = sender.subscribe_active_endpoint();
+        assert_eq!(*rx.borrow_and_update(), 0);
+
+        // Failover to backup #1 opens primary #0 breaker and updates active endpoint.
+        let slot = get_slot(&sender).await.unwrap();
+        assert_eq!(slot, json!(42));
+        assert_eq!(sender.active_endpoint_index(), 1);
+        assert!(rx.changed().await.is_ok());
+        assert_eq!(*rx.borrow_and_update(), 1);
+        fail_primary.assert_async().await;
+        ok_backup.assert_async().await;
+
+        // Primary recovers after cooldown -> active endpoint rotates back to #0.
+        expire_cooldown(&sender, 0);
+        let ok_primary = primary
+            .mock("POST", "/")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"jsonrpc":"2.0","result":43,"id":2}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let slot = get_slot(&sender).await.unwrap();
+        assert_eq!(slot, json!(43));
+        assert_eq!(sender.active_endpoint_index(), 0);
+        assert!(rx.changed().await.is_ok());
+        assert_eq!(*rx.borrow_and_update(), 0);
+        ok_primary.assert_async().await;
     }
 }
