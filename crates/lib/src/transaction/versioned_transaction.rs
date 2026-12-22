@@ -1294,9 +1294,9 @@ mod tests {
             std::sync::Arc::clone(&signer),
             1,
         )]);
+        let _mock_config = setup_config_mock(config.clone());
         update_config(config.clone()).unwrap();
         update_signer_pool(pool).unwrap();
-        let _mock_config = setup_config_mock(config.clone());
         crate::tests::common::setup_or_get_test_usage_limiter().await.unwrap();
 
         let rpc = RpcMockBuilder::new()
