@@ -123,7 +123,6 @@ mod tests {
         oracle::PriceSource,
         tests::{
             account_mock::{create_mock_token2022_mint_with_extensions, create_mock_token_account},
-            cache_mock::MockCacheUtil,
             common::{setup_or_get_test_signer, setup_or_get_test_usage_limiter, RpcMockBuilder},
             config_mock::{mock_state::setup_config_mock, ConfigMockBuilder},
             transaction_mock::create_mock_encoded_transaction,
@@ -133,7 +132,7 @@ mod tests {
     use mockito::{Matcher, Server};
     use serde_json::json;
     use solana_message::{Message, VersionedMessage};
-    use solana_sdk::{account::Account, pubkey::Pubkey, signature::Signer};
+    use solana_sdk::{pubkey::Pubkey, signature::Signer};
     use solana_system_interface::instruction::transfer;
     use solana_transaction::versioned::TransactionVersion;
     use spl_associated_token_account_interface::{
@@ -438,36 +437,15 @@ mod tests {
         let mint_account =
             create_mock_token2022_mint_with_extensions(6, vec![ExtensionType::TransferFeeConfig]);
         let sender_ata_account = create_mock_token_account(&sender.pubkey(), &mint);
-        let sender_ata_account_clone = sender_ata_account.clone();
-
-        let mint_account_clone = mint_account.clone();
-        let cache_ctx = MockCacheUtil::get_account_context();
-        cache_ctx.expect().returning(move |_, _, addr: &Pubkey, _| {
-            if *addr == payment_ata {
-                Err(KoraError::AccountNotFound(payment_ata.to_string()))
-            } else if *addr == mint {
-                Ok(mint_account_clone.clone())
-            } else if *addr == sender_ata {
-                Ok(sender_ata_account_clone.clone())
-            } else {
-                Ok(Account::default())
-            }
-        });
 
         let rpc_client = RpcMockBuilder::new()
             .with_fee_estimate(5000)
             .with_blockhash()
             .with_simulation()
             .with_epoch_info_mock()
-            .with_multiple_accounts_info(vec![Some(sender_ata_account.clone()), None])
-            .with_multiple_accounts_info(vec![Some(sender_ata_account.clone()), None])
-            .build_with_sequential_accounts(vec![
-                &mint_account,
-                &mint_account,
-                &sender_ata_account,
-                &mint_account,
-                &mint_account,
-            ]);
+            .with_multiple_accounts_info(vec![Some(mint_account)])
+            .with_multiple_accounts_info(vec![Some(sender_ata_account), None])
+            .build();
 
         let ata_create_ix = create_associated_token_account_idempotent(
             &sender.pubkey(),

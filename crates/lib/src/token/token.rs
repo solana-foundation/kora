@@ -8,7 +8,7 @@ use crate::{
     CacheUtil,
 };
 use solana_client::nonblocking::rpc_client::RpcClient;
-use solana_sdk::pubkey::Pubkey;
+use solana_sdk::{account::Account, pubkey::Pubkey};
 use std::str::FromStr;
 
 mod ata;
@@ -113,6 +113,13 @@ impl TokenUtil {
     ) -> Result<Box<dyn TokenMint + Send + Sync>, KoraError> {
         let mint_account = CacheUtil::get_account(config, rpc_client, mint_pubkey, false).await?;
 
+        Self::unpack_mint_account(mint_pubkey, &mint_account)
+    }
+
+    pub(crate) fn unpack_mint_account(
+        mint_pubkey: &Pubkey,
+        mint_account: &Account,
+    ) -> Result<Box<dyn TokenMint + Send + Sync>, KoraError> {
         let token_program = TokenType::get_token_program_from_owner(&mint_account.owner)?;
 
         token_program
@@ -326,7 +333,7 @@ mod tests_token {
         let _lock = ConfigMockBuilder::new().with_cache_enabled(false).build_and_setup();
         let config = get_config().unwrap();
         let mint = Pubkey::from_str(WSOL_DEVNET_MINT).unwrap();
-        let rpc_client = RpcMockBuilder::new().with_account_not_found().build();
+        let rpc_client = RpcMockBuilder::new().with_multiple_accounts_info(vec![None]).build();
 
         let result = TokenUtil::get_token_price_and_decimals(&mint, &rpc_client, &config).await;
         assert!(result.is_err());
@@ -629,7 +636,7 @@ mod tests_token {
         let _lock = ConfigMockBuilder::new().build_and_setup();
         let config = get_config().unwrap();
         let mint = Pubkey::new_unique();
-        let rpc_client = RpcMockBuilder::new().with_account_not_found().build();
+        let rpc_client = RpcMockBuilder::new().with_multiple_accounts_info(vec![None]).build();
 
         let result =
             TokenUtil::calculate_token_value_in_lamports(1_000_000, &mint, &rpc_client, &config)
@@ -643,7 +650,7 @@ mod tests_token {
         let _lock = ConfigMockBuilder::new().build_and_setup();
         let config = get_config().unwrap();
         let mint = Pubkey::new_unique();
-        let rpc_client = RpcMockBuilder::new().with_account_not_found().build();
+        let rpc_client = RpcMockBuilder::new().with_multiple_accounts_info(vec![None]).build();
 
         let result =
             TokenUtil::calculate_lamports_value_in_token(1_000_000, &mint, &rpc_client, &config)
@@ -699,7 +706,7 @@ mod tests_token {
         let destination_address = Pubkey::new_unique();
         let mint_address = Pubkey::new_unique();
 
-        let rpc_client = RpcMockBuilder::new().with_account_not_found().build();
+        let rpc_client = RpcMockBuilder::new().with_multiple_accounts_info(vec![None]).build();
 
         let config = get_config().unwrap();
         let result = TokenUtil::validate_token2022_extensions_for_payment(
@@ -711,7 +718,7 @@ mod tests_token {
         )
         .await;
 
-        assert!(result.is_err());
+        assert!(matches!(result, Err(KoraError::RpcError(_))));
     }
 
     #[tokio::test]
@@ -734,11 +741,13 @@ mod tests_token {
         let destination_account =
             TokenAccountMockBuilder::new().with_mint(&mint_address).build_token2022();
 
-        let rpc_client = RpcMockBuilder::new().build_with_sequential_accounts(vec![
-            &mint_account,
-            &source_account,
-            &destination_account,
-        ]);
+        let rpc_client = RpcMockBuilder::new()
+            .with_multiple_accounts_info(vec![
+                Some(mint_account),
+                Some(source_account),
+                Some(destination_account),
+            ])
+            .build();
 
         let config = get_config().unwrap();
         let result = TokenUtil::validate_token2022_extensions_for_payment(
@@ -773,11 +782,13 @@ mod tests_token {
         let destination_account =
             TokenAccountMockBuilder::new().with_mint(&mint_address).build_token2022();
 
-        let rpc_client = RpcMockBuilder::new().build_with_sequential_accounts(vec![
-            &mint_account,
-            &source_account,
-            &destination_account,
-        ]);
+        let rpc_client = RpcMockBuilder::new()
+            .with_multiple_accounts_info(vec![
+                Some(mint_account),
+                Some(source_account),
+                Some(destination_account),
+            ])
+            .build();
 
         let config = get_config().unwrap();
         let result = TokenUtil::validate_token2022_extensions_for_payment(
@@ -975,7 +986,8 @@ mod tests_token {
             TokenAccountMockBuilder::new().with_mint(&mint_address).build_token2022();
 
         let rpc_client = RpcMockBuilder::new()
-            .build_with_sequential_accounts(vec![&mint_account, &source_account]);
+            .with_multiple_accounts_info(vec![Some(mint_account), Some(source_account)])
+            .build();
 
         let config = get_config().unwrap();
         let result = TokenUtil::validate_token2022_partial_for_ata_creation(
@@ -1008,7 +1020,8 @@ mod tests_token {
             TokenAccountMockBuilder::new().with_mint(&mint_address).build_token2022();
 
         let rpc_client = RpcMockBuilder::new()
-            .build_with_sequential_accounts(vec![&mint_account, &source_account]);
+            .with_multiple_accounts_info(vec![Some(mint_account), Some(source_account)])
+            .build();
 
         let config = get_config().unwrap();
         let result = TokenUtil::validate_token2022_partial_for_ata_creation(
@@ -1033,9 +1046,10 @@ mod tests_token {
 
         let source_account = TokenAccountMockBuilder::new().build_token2022();
 
-        let rpc_client = RpcMockBuilder::new().with_account_info(&source_account).build();
+        let rpc_client = RpcMockBuilder::new()
+            .with_multiple_accounts_info(vec![None, Some(source_account), None])
+            .build();
 
-        // Test with None mint (should only check account extensions but will fail on dest account lookup)
         let config = get_config().unwrap();
         let result = TokenUtil::validate_token2022_extensions_for_payment(
             &config,
@@ -1046,10 +1060,7 @@ mod tests_token {
         )
         .await;
 
-        // This will fail on destination lookup, but validates source account extension logic
-        assert!(result.is_err());
-        let error_msg = result.unwrap_err().to_string();
-        assert!(!error_msg.contains("Blocked account extension found on source account"));
+        assert_eq!(result, Err(KoraError::AccountNotFound(mint_address.to_string())));
     }
 
     #[tokio::test]
@@ -1099,11 +1110,9 @@ mod tests_token {
             TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
 
         let rpc_client = RpcMockBuilder::new()
-            .with_multiple_accounts_info(vec![
-                Some(source_account.clone()),
-                Some(destination_account),
-            ])
-            .build_with_sequential_accounts(vec![&mint_account, &source_account]);
+            .with_multiple_accounts_info(vec![Some(source_account), Some(destination_account)])
+            .with_multiple_accounts_info(vec![Some(mint_account)])
+            .build();
 
         let result = TokenUtil::calculate_payment_lamport_totals(
             &config,
@@ -1516,6 +1525,124 @@ mod tests_token {
     }
 
     #[tokio::test]
+    async fn token2022_payment_batches_mints_and_shares_epoch_with_validation() {
+        use crate::{
+            config::{SplTokenConfig, TransferHookPolicy},
+            fee::fee::FeeConfigUtil,
+            validator::transaction_validator::TransactionValidator,
+        };
+        use solana_client::rpc_request::RpcRequest;
+
+        // Cover both an earlier transfer-hook read and the estimator itself
+        // being the first caller to need the mints.
+        for (check_hooks, with_fees) in [(true, true), (false, true), (true, false)] {
+            let payer = Pubkey::new_unique();
+            let sender = Pubkey::new_unique();
+            let mints = [Pubkey::new_unique(), Pubkey::new_unique()];
+            let allowed = mints.map(|mint| mint.to_string()).to_vec();
+            let mut config = ConfigMockBuilder::new()
+                .with_cache_enabled(false)
+                .with_allowed_tokens(allowed.clone())
+                .with_allowed_spl_paid_tokens(SplTokenConfig::Allowlist(allowed))
+                .build();
+            if !check_hooks {
+                config.validation.token_2022.transfer_hook_policy = TransferHookPolicy::AllowAll;
+            }
+            let mut keys = Vec::new();
+            let mut accounts = Vec::new();
+            let mut instructions = Vec::new();
+            for mint in mints {
+                let source = Pubkey::new_unique();
+                let destination = Pubkey::new_unique();
+                keys.extend([source, destination]);
+                for owner in [sender, payer] {
+                    accounts.push(Some(
+                        TokenAccountMockBuilder::new()
+                            .with_mint(&mint)
+                            .with_owner(&owner)
+                            .build_token2022(),
+                    ));
+                }
+                for amount in [101, 1000] {
+                    instructions.push(
+                        spl_token_2022_interface::instruction::transfer_checked(
+                            &spl_token_2022_interface::id(),
+                            &source,
+                            &mint,
+                            &destination,
+                            &sender,
+                            &[],
+                            amount,
+                            6,
+                        )
+                        .unwrap(),
+                    );
+                }
+            }
+            let message = VersionedMessage::Legacy(Message::new(&instructions, Some(&payer)));
+            let mut tx =
+                TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
+            let mint_accounts = if with_fees {
+                vec![
+                    Some(create_token2022_mint_account_with_transfer_fee(6, 100, 5)),
+                    Some(create_token2022_mint_account_with_transfer_fee(6, 200, 8)),
+                ]
+            } else {
+                vec![Some(MintAccountMockBuilder::new().with_decimals(6).build_token2022()); 2]
+            };
+            let mut batches = [mints.to_vec(), keys];
+            let mut responses = [mint_accounts, accounts];
+            if !check_hooks {
+                batches.reverse();
+                responses.reverse();
+            }
+            let [first, second] = responses;
+            let (rpc, calls) = RpcMockBuilder::new()
+                .with_fee_estimate(5000)
+                .with_epoch_info_mock()
+                .with_multiple_accounts_info(first)
+                .with_multiple_accounts_info(second)
+                .build_recording();
+            let fees = FeeConfigUtil::estimate_kora_fee(
+                &mut tx,
+                &payer,
+                true,
+                &rpc,
+                &config,
+                TransferHookValidationFlow::DelayedSigning,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+            // The two fees round up independently and each large transfer hits its cap.
+            assert_eq!(fees.transfer_fee_amount, if with_fees { 2 + 5 + 3 + 8 } else { 0 });
+            let net = 2 * (101 + 1000) - fees.transfer_fee_amount;
+            // Each base unit of these mock mints is worth one lamport.
+            TransactionValidator::validate_token_payment(
+                &config, &mut tx, net, &rpc, &payer, &payer,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                TransactionValidator::validate_token_payment(
+                    &config,
+                    &mut tx,
+                    net + 1,
+                    &rpc,
+                    &payer,
+                    &payer
+                )
+                .await,
+                Err(KoraError::InvalidTransaction(_))
+            ));
+            assert_eq!(calls.account_batches(), batches);
+            assert_eq!(calls.count(RpcRequest::GetAccountInfo), 0);
+            assert_eq!(calls.count(RpcRequest::GetEpochInfo), usize::from(with_fees));
+        }
+    }
+
+    #[tokio::test]
     async fn test_calculate_payment_lamport_totals_batches_duplicate_mints() {
         let _lock = ConfigMockBuilder::new().with_cache_enabled(false).build_and_setup();
 
@@ -1567,7 +1694,7 @@ mod tests_token {
 
         let rpc_client = RpcMockBuilder::new()
             .with_multiple_accounts_info(vec![Some(source_account), Some(destination_account)])
-            .with_account_info(&mint_account)
+            .with_multiple_accounts_info(vec![Some(mint_account)])
             .build();
 
         let mut mock_oracle = crate::oracle::MockPriceOracle::new();
@@ -1728,11 +1855,9 @@ mod tests_token {
             TransactionUtil::new_unsigned_versioned_transaction_resolved(message).unwrap();
 
         let rpc_client = RpcMockBuilder::new()
-            .with_multiple_accounts_info(vec![
-                Some(source_account),
-                Some(destination_account.clone()),
-            ])
-            .build_with_sequential_accounts(vec![&destination_account, &mint_account]);
+            .with_multiple_accounts_info(vec![Some(source_account), Some(destination_account)])
+            .with_multiple_accounts_info(vec![Some(mint_account)])
+            .build();
 
         let mut mock_oracle = crate::oracle::MockPriceOracle::new();
         mock_oracle.expect_get_prices().times(1).returning(|_, mint_addresses| {

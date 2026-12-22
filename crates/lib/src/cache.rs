@@ -24,6 +24,9 @@ use crate::tests::config_mock::mock_state::get_config;
 #[cfg(test)]
 use crate::tests::oracle_mock::get_price_oracle;
 
+mod request_accounts;
+pub(crate) use request_accounts::{AccountBatch, RequestAccounts};
+
 const ACCOUNT_CACHE_KEY: &str = "account";
 const BLOCKHASH_CACHE_KEY: &str = "kora:blockhash";
 const PRICE_CACHE_KEY_PREFIX: &str = "kora:price";
@@ -1129,7 +1132,7 @@ mod tests {
         let pubkey1 = Pubkey::new_unique();
         let pubkey2 = Pubkey::new_unique();
 
-        let acc1 = create_mock_token_account(&pubkey1, &Pubkey::new_unique());
+        let acc1 = crate::tests::account_mock::create_mock_token2022_mint_account(6);
         let acc2 = create_mock_token_account(&pubkey2, &Pubkey::new_unique());
 
         let cached1 = CachedAccount { account: acc1.clone(), cached_at: Utc::now().timestamp() };
@@ -1153,15 +1156,21 @@ mod tests {
         assert_eq!(result[0].lamports, acc1.lamports);
         assert_eq!(result[1].lamports, acc2.lamports);
 
-        let mut changed = acc1.clone();
-        changed.lamports += 1;
+        // Both standalone get_mint (force_refresh = false) and request
+        // pricing can use Redis. Neither can satisfy a later fresh check.
+        let mint =
+            crate::token::token::TokenUtil::get_mint(&config, &rpc_client, &pubkey1).await.unwrap();
+        assert_eq!(mint.decimals(), 6);
+        let request = RequestAccounts::default();
+        let priced = request.fetch_allow_cached(&config, &rpc_client, &[pubkey1]).await.unwrap();
+        assert_eq!(priced.require(&pubkey1).unwrap(), &acc1);
+        let changed = crate::tests::account_mock::create_mock_token2022_mint_account(9);
         let rpc_client = RpcMockBuilder::new()
             .with_multiple_accounts_info(vec![Some(changed.clone()), None])
             .build();
-        let fresh = CacheUtil::refresh_multiple_accounts(&config, &rpc_client, &[pubkey1, pubkey2])
-            .await
-            .unwrap();
-        assert_eq!(fresh, vec![Some(changed.clone()), None]);
+        let fresh = request.fetch(&config, &rpc_client, &[pubkey1, pubkey2]).await.unwrap();
+        assert_eq!(fresh.require(&pubkey1).unwrap(), &changed);
+        assert_eq!(fresh.get(&pubkey2).unwrap(), None);
         let cached =
             CacheUtil::get_multiple_accounts(&config, &rpc_client, &[pubkey1]).await.unwrap();
         assert_eq!(cached, vec![changed]);

@@ -7,7 +7,7 @@ use super::{
     UsageStore,
 };
 use crate::{
-    cache::CacheUtil,
+    cache::RequestAccounts,
     config::Config,
     error::KoraError,
     sanitize_error,
@@ -68,6 +68,7 @@ impl UsageTracker {
         multisig_signers: &[Pubkey],
         is_2022: bool,
         verified_signers: &HashSet<Pubkey>,
+        request: &RequestAccounts,
         config: &Config,
         rpc_client: &RpcClient,
     ) -> Result<bool, KoraError> {
@@ -79,10 +80,9 @@ impl UsageTracker {
             return Ok(false);
         }
 
-        let owner_account = match CacheUtil::get_account(config, rpc_client, owner, true).await {
-            Ok(account) => account,
-            Err(KoraError::AccountNotFound(_)) => return Ok(false),
-            Err(err) => return Err(err),
+        let accounts = request.fetch(config, rpc_client, &[*owner]).await?;
+        let Some(owner_account) = accounts.get(owner)? else {
+            return Ok(false);
         };
 
         let verified_instruction_signers: HashSet<_> = multisig_signers
@@ -156,6 +156,7 @@ impl UsageTracker {
                 &transfer.multisig_signers,
                 transfer.is_2022,
                 &verified_signers,
+                &transaction.request_accounts,
                 config,
                 rpc_client,
             )
@@ -980,6 +981,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn payment_analysis_validation_and_usage_share_one_fresh_account_batch() {
+        use crate::{
+            fee::fee::FeeConfigUtil, tests::account_mock::MintAccountMockBuilder,
+            token::token::TransferHookValidationFlow,
+            validator::transaction_validator::TransactionValidator,
+        };
+        use solana_client::rpc_request::RpcRequest;
+
+        let payer = Keypair::new();
+        let user = Keypair::new();
+        let fee_payer = payer.pubkey();
+        let mint = Pubkey::new_unique();
+        let source = Pubkey::new_unique();
+        let destination = Pubkey::new_unique();
+        let config = ConfigMockBuilder::new()
+            .with_cache_enabled(false)
+            .with_usage_limit_enabled(true)
+            .with_allowed_spl_paid_tokens(SplTokenConfig::Allowlist(vec![mint.to_string()]))
+            .build();
+        let transfer = spl_token_interface::instruction::transfer_checked(
+            &spl_token_interface::id(),
+            &source,
+            &mint,
+            &destination,
+            &user.pubkey(),
+            &[],
+            1_000_000,
+            6,
+        )
+        .unwrap();
+        let mut tx = make_signed_transaction(&[transfer.clone(), transfer], &[&user], &payer);
+        let (rpc, calls) = RpcMockBuilder::new()
+            .with_fee_estimate(5000)
+            .with_multiple_accounts_info(vec![
+                Some(create_mock_token_account(&user.pubkey(), &mint)),
+                Some(create_mock_token_account(&fee_payer, &mint)),
+            ])
+            .with_multiple_accounts_info(vec![Some(
+                MintAccountMockBuilder::new().with_decimals(6).build(),
+            )])
+            .build_recording();
+
+        let fees = FeeConfigUtil::estimate_kora_fee(
+            &mut tx,
+            &fee_payer,
+            true,
+            &rpc,
+            &config,
+            TransferHookValidationFlow::DelayedSigning,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fees.payment_instruction_fee, 0);
+        assert_eq!(calls.account_batches(), [vec![source, destination]]);
+        TransactionValidator::validate_token_payment(
+            &config,
+            &mut tx,
+            fees.total_fee_lamports,
+            &rpc,
+            &fee_payer,
+            &fee_payer,
+        )
+        .await
+        .unwrap();
+
+        let tracker = create_test_tracker(1);
+        tracker.check_transaction(&config, &mut tx, None, &fee_payer, &rpc).await.unwrap();
+        // An explicit ID for the same wallet must reach the bucket just charged.
+        assert!(matches!(
+            tracker
+                .check_transaction(
+                    &config,
+                    &mut tx,
+                    Some(&user.pubkey().to_string()),
+                    &fee_payer,
+                    &rpc
+                )
+                .await,
+            Err(KoraError::UsageLimitExceeded(_))
+        ));
+        assert_eq!(calls.account_batches(), [vec![source, destination], vec![mint]]);
+        assert_eq!(calls.count(RpcRequest::GetAccountInfo), 0);
+        assert_eq!(calls.count(RpcRequest::GetEpochInfo), 0);
+    }
+
+    #[tokio::test]
     async fn test_extract_user_unsigned_owner_returns_none() {
         let store = Arc::new(InMemoryUsageStore::new());
         let tracker = UsageTracker::new(true, store, vec![], false);
@@ -1290,7 +1379,7 @@ mod tests {
         let source_account = create_mock_token_account(&multisig_owner, &mint);
         let rpc_client = RpcMockBuilder::new()
             .with_multiple_accounts_info(vec![Some(source_account), Some(destination_account)])
-            .with_account_info(&multisig_account)
+            .with_multiple_accounts_info(vec![Some(multisig_account)])
             .build();
         let config = ConfigMockBuilder::new()
             .with_allowed_spl_paid_tokens(SplTokenConfig::Allowlist(vec![mint.to_string()]))
@@ -1337,7 +1426,7 @@ mod tests {
         let source_account = create_mock_token_account(&multisig_owner, &mint);
         let rpc_client = RpcMockBuilder::new()
             .with_multiple_accounts_info(vec![Some(source_account), Some(destination_account)])
-            .with_account_info(&multisig_account)
+            .with_multiple_accounts_info(vec![Some(multisig_account)])
             .build();
         let config = ConfigMockBuilder::new()
             .with_allowed_spl_paid_tokens(SplTokenConfig::Allowlist(vec![mint.to_string()]))
