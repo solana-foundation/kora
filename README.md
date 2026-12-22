@@ -65,7 +65,7 @@ kora rpc start [OPTIONS] # --help for full list of options
 
 **[→ Full Documentation](https://launch.solana.com/docs/kora/getting-started)** - Learn how Kora works
 
-**[→ Quick Start Guide](https://launch.solana.com/docs/kora/getting-started/quick-start)** - Get Kora running locally minutes
+**[→ Quick Start Guide](https://launch.solana.com/docs/kora/getting-started/quick-start)** - Get Kora running locally in minutes
 
 **[→ Node Operator Guide](https://launch.solana.com/docs/kora/operators)** - Run a paymaster
 
