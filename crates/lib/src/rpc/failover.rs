@@ -339,7 +339,12 @@ impl FailoverSender {
                         attempt.succeed();
                         return result;
                     }
-                    Outcome::Rejected(error) => return Err(error),
+                    Outcome::Rejected(error) => {
+                        if attempt.admission.probe {
+                            attempt.succeed();
+                        }
+                        return Err(error);
+                    }
                     Outcome::EndpointFault(error) | Outcome::RateLimited { error, .. } => {
                         attempt.fail();
                         log::warn!("{}", endpoint.fault_message(&error));
@@ -1033,6 +1038,47 @@ mod tests {
         assert!(!sender.endpoints[0].breaker.lock().is_open());
         rejected.assert_async().await;
         unused.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_bad_request_on_half_open_probe_closes_breaker() {
+        let mut primary = Server::new_async().await;
+        let mut secondary = Server::new_async().await;
+        let failing = mock_status(&mut primary, 500, "down").await.expect(1);
+        mock_result(&mut secondary, json!(9)).await;
+        let sender = sender(&[&primary.url(), &secondary.url()], policy(300, 5_000, 1, 60_000));
+
+        get_slot(&sender).await.unwrap();
+        failing.assert_async().await;
+        failing.remove_async().await;
+        let rejected = mock_status(&mut primary, 400, "bad request").await.expect(1);
+        expire_cooldown(&sender, 0);
+
+        get_slot(&sender).await.unwrap_err();
+
+        rejected.assert_async().await;
+        assert_eq!(sender.endpoints[0].breaker.lock().state, BreakerState::Closed);
+    }
+
+    #[tokio::test]
+    async fn test_bad_request_keeps_failure_count_of_closed_breaker() {
+        let mut primary = Server::new_async().await;
+        let mut secondary = Server::new_async().await;
+        let failing = mock_status(&mut primary, 500, "down").await.expect(1);
+        mock_result(&mut secondary, json!(9)).await;
+        let sender = sender(&[&primary.url(), &secondary.url()], policy(300, 5_000, 2, 60_000));
+
+        get_slot(&sender).await.unwrap();
+        failing.assert_async().await;
+        failing.remove_async().await;
+        let rejected = mock_status(&mut primary, 400, "bad request").await.expect(1);
+
+        get_slot(&sender).await.unwrap_err();
+
+        rejected.assert_async().await;
+        let breaker = sender.endpoints[0].breaker.lock();
+        assert_eq!(breaker.state, BreakerState::Closed);
+        assert_eq!(breaker.consecutive_failures, 1);
     }
 
     #[tokio::test]
