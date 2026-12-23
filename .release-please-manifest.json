@@ -1,5 +1,5 @@
 {
   ".": "3.1.0",
-  "crates/kora-deploy": "0.2.0",
+  "crates/kora-deploy": "0.3.0",
   "sdks/ts": "0.3.1"
 }
