@@ -42,12 +42,15 @@ jobs:
   typescript-unit:
     needs: guard-main
     uses: ./.github/workflows/typescript-unit.yml
+    with:
+      ref: ${{ inputs.tag }}
     secrets: inherit
 
   build:
     needs: guard-main
     uses: ./.github/workflows/build-rust.yml
     with:
+      ref: ${{ inputs.tag }}
       cache-key: "rust-dev"
       artifact-name: "rust-binaries-ts"
 
@@ -55,6 +58,7 @@ jobs:
     needs: [guard-main, build]
     uses: ./.github/workflows/typescript-integration.yml
     with:
+      ref: ${{ inputs.tag }}
       artifact-name: ${{ needs.build.outputs.artifact-name }}
     secrets: inherit
 

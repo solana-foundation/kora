@@ -3,18 +3,15 @@ name: Publish Docker Image
 on:
   workflow_dispatch:
     inputs:
+      tag:
+        description: 'Release tag to build (empty builds the head of the selected branch)'
+        required: false
+        type: string
       update-github-release:
         description: 'Update GitHub release with Docker image info'
         required: true
         default: false
         type: boolean
-  workflow_run:
-    workflows: ["Publish Rust Crates"]
-    types:
-      - completed
-    branches:
-      - main
-      - hotfix/*
 
 permissions:
   contents: write
@@ -32,36 +29,22 @@ jobs:
   publish:
     name: Build and publish Docker image
     runs-on: ubuntu-latest
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     steps:
       - name: Guard allowed source branch
         env:
-          EVENT_NAME: ${{ github.event_name }}
           CURRENT_REF: ${{ github.ref }}
-          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            case "$CURRENT_REF" in
-              refs/heads/main|refs/heads/hotfix/*) ;;
-              *)
-                echo "::error::Publish Docker Image must be dispatched from main or hotfix/*. Current ref: $CURRENT_REF"
-                exit 1
-                ;;
-            esac
-          fi
-          if [ "$EVENT_NAME" = "workflow_run" ]; then
-            case "$HEAD_BRANCH" in
-              main|hotfix/*) ;;
-              *)
-                echo "::error::Publish Docker Image via workflow_run is only allowed from main or hotfix/*. Source branch: $HEAD_BRANCH"
-                exit 1
-                ;;
-            esac
-          fi
+          case "$CURRENT_REF" in
+            refs/heads/main|refs/heads/hotfix/*) ;;
+            *)
+              echo "::error::Publish Docker Image must be dispatched from main or hotfix/*. Current ref: $CURRENT_REF"
+              exit 1
+              ;;
+          esac
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ inputs.tag || github.sha }}
           token: ${{ secrets.GITHUB_TOKEN }}
           fetch-depth: 0
 
@@ -71,9 +54,6 @@ jobs:
           VERSION=$(grep "^version" Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/')
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "📦 Kora v$VERSION"
-
-      - name: Check out the release tag
-        run: git checkout --detach "v${{ steps.version.outputs.version }}"
 
       - name: Check if prerelease
         id: prerelease
@@ -121,7 +101,7 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Update GitHub Release with Docker info
-        if: ${{ github.event.inputs.update-github-release == 'true' || github.event_name == 'workflow_run' }}
+        if: ${{ inputs.update-github-release }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}

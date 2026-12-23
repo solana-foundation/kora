@@ -41,6 +41,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: release
     permissions:
+      actions: write
       contents: write
       id-token: write
     steps:
@@ -197,6 +198,15 @@ jobs:
             });
 
             console.log(`✅ Created release: ${releaseName}`);
+
+      - name: Dispatch Docker publish
+        if: ${{ inputs.publish-kora-cli }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ steps.version.outputs.version }}
+        run: |
+          gh workflow run docker-publish.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
+            -f tag="$TAG" -f update-github-release=true
 
       - name: Publish summary
         run: |
