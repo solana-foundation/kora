@@ -1,0 +1,40 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "separate-pull-requests": true,
+  "bump-minor-pre-major": true,
+  "pull-request-title-pattern": "chore: release${component} v${version}",
+  "packages": {
+    ".": {
+      "release-type": "simple",
+      "component": "kora",
+      "include-component-in-tag": false,
+      "prerelease": true,
+      "exclude-paths": [".claude", ".github", "audits", "crates/kora-deploy", "examples", "fuzz", "sdks", "tests"],
+      "extra-files": [
+        { "type": "toml", "path": "Cargo.toml", "jsonpath": "$.workspace.package.version" },
+        { "type": "toml", "path": "Cargo.toml", "jsonpath": "$.workspace.dependencies['kora-lib'].version" },
+        { "type": "toml", "path": "crates/lib/Cargo.toml", "jsonpath": "$.package.version" },
+        { "type": "toml", "path": "crates/cli/Cargo.toml", "jsonpath": "$.package.version" },
+        {
+          "type": "toml",
+          "path": "Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value == 'kora-lib' || @.name.value == 'kora-cli' || @.name.value == 'tests')].version"
+        },
+        { "type": "toml", "path": "fuzz/Cargo.lock", "jsonpath": "$.package[?(@.name.value == 'kora-lib')].version" }
+      ]
+    },
+    "crates/kora-deploy": {
+      "release-type": "simple",
+      "component": "kora-deploy",
+      "extra-files": [
+        { "type": "toml", "path": "Cargo.toml", "jsonpath": "$.package.version" },
+        { "type": "toml", "path": "/Cargo.toml", "jsonpath": "$.workspace.dependencies['kora-deploy'].version" },
+        { "type": "toml", "path": "/Cargo.lock", "jsonpath": "$.package[?(@.name.value == 'kora-deploy')].version" }
+      ]
+    },
+    "sdks/ts": {
+      "release-type": "node",
+      "component": "ts-sdk"
+    }
+  }
+}

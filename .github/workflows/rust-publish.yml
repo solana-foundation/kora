@@ -37,15 +37,16 @@ jobs:
     runs-on: ubuntu-latest
     environment: release
     permissions:
+      actions: write
       contents: write
       id-token: write
     steps:
       - name: Guard allowed source branch for release publish
         run: |
           case "${{ github.ref }}" in
-            refs/heads/main|refs/heads/hotfix/*) ;;
+            refs/heads/main|refs/heads/hotfix/*|refs/tags/v*|refs/tags/kora-deploy-v*) ;;
             *)
-              echo "::error::Publish Rust Crates must be run from main or hotfix/*. Current ref: ${{ github.ref }}"
+              echo "::error::Publish Rust Crates must be run from main, hotfix/* or a release tag. Current ref: ${{ github.ref }}"
               exit 1
               ;;
           esac
@@ -113,8 +114,27 @@ jobs:
         id: crates_io_auth
         uses: rust-lang/crates-io-auth-action@bbd81622f20ce9e2dd9622e3218b975523e45bbe # v1.0.4
 
+      - name: Check which crates are already on crates.io
+        id: published
+        run: |
+          for crate in kora-lib kora-cli kora-deploy; do
+            VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r --arg name "$crate" '.packages[] | select(.name == $name) | .version')
+            STATUS=$(curl -sS --retry 3 -A kora-publish-workflow -o /dev/null -w '%{http_code}' "https://crates.io/api/v1/crates/$crate/$VERSION")
+            case "$STATUS" in
+              200)
+                echo "$crate=true" >> $GITHUB_OUTPUT
+                echo "::warning::$crate $VERSION is already on crates.io and will not be published again"
+                ;;
+              404) echo "$crate=false" >> $GITHUB_OUTPUT ;;
+              *)
+                echo "::error::crates.io returned HTTP $STATUS for $crate $VERSION"
+                exit 1
+                ;;
+            esac
+          done
+
       - name: Publish kora-lib to crates.io
-        if: ${{ github.event.inputs.publish-kora-lib == 'true' }}
+        if: ${{ github.event.inputs.publish-kora-lib == 'true' && steps.published.outputs.kora-lib != 'true' }}
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates_io_auth.outputs.token }}
         run: |
@@ -122,13 +142,13 @@ jobs:
           cargo publish -p kora-lib --locked
 
       - name: Wait for kora-lib to be available on crates.io
-        if: ${{ github.event.inputs.publish-kora-lib == 'true' }}
+        if: ${{ github.event.inputs.publish-kora-lib == 'true' && steps.published.outputs.kora-lib != 'true' }}
         run: |
           echo "Waiting 30 seconds for crates.io to index kora-lib..."
           sleep 30
 
       - name: Publish kora-cli to crates.io
-        if: ${{ github.event.inputs.publish-kora-cli == 'true' }}
+        if: ${{ github.event.inputs.publish-kora-cli == 'true' && steps.published.outputs.kora-cli != 'true' }}
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates_io_auth.outputs.token }}
         run: |
@@ -136,7 +156,7 @@ jobs:
           cargo publish -p kora-cli --locked
 
       - name: Publish kora-deploy to crates.io
-        if: ${{ github.event.inputs.publish-kora-deploy == 'true' }}
+        if: ${{ github.event.inputs.publish-kora-deploy == 'true' && steps.published.outputs.kora-deploy != 'true' }}
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates_io_auth.outputs.token }}
         run: |
@@ -192,6 +212,15 @@ jobs:
             });
 
             console.log(`✅ Created release: ${releaseName}`);
+
+      - name: Dispatch Docker publish
+        if: ${{ inputs.publish-kora-cli }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ steps.version.outputs.version }}
+        run: |
+          gh workflow run docker-publish.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" \
+            -f update-github-release=true
 
       - name: Publish summary
         run: |

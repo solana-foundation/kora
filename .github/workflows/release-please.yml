@@ -1,0 +1,61 @@
+name: Release Please
+
+on:
+  push:
+    branches:
+      - main
+      - hotfix/**
+
+permissions: {}
+
+concurrency:
+  group: release-please-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    name: Release Please
+    if: github.event.repository.fork == false
+    runs-on: ubuntu-latest
+    environment: release-please
+    permissions:
+      actions: write
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        id: release
+        with:
+          # A release PR opened with GITHUB_TOKEN does not trigger the required checks.
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
+          target-branch: ${{ github.ref_name }}
+
+      - name: Dispatch Rust publish
+        if: ${{ !cancelled() && steps.release.outputs.release_created == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag_name }}
+        run: |
+          gh workflow run rust-publish.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" \
+            -f publish-kora-lib=true -f publish-kora-cli=true \
+            -f publish-kora-deploy=false -f create-github-release=false
+
+      - name: Dispatch kora-deploy publish
+        if: ${{ !cancelled() && steps.release.outputs['crates/kora-deploy--release_created'] == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs['crates/kora-deploy--tag_name'] }}
+        run: |
+          gh workflow run rust-publish.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" \
+            -f publish-kora-lib=false -f publish-kora-cli=false \
+            -f publish-kora-deploy=true -f create-github-release=false
+
+      - name: Dispatch TypeScript SDK publish
+        if: ${{ !cancelled() && steps.release.outputs['sdks/ts--release_created'] == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs['sdks/ts--tag_name'] }}
+        run: |
+          gh workflow run typescript-publish.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" \
+            -f dry-run=false
