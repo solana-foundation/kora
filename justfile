@@ -220,73 +220,9 @@ branch-info:
     @echo "  hotfix/*            → Urgent fixes from deployed stable tag"
     @echo ""
     @echo "Releasing:"
-    @echo "  Stable/Beta/RC: checkout main, run 'just release'"
-    @echo "  Hotfix patch: run 'just release' from hotfix/*"
-    @echo "  Pre-release versions use semver suffixes (e.g. 2.3.0-beta.1)"
+    @echo "  Merge the release PR that Release Please keeps open, then approve the publish run"
+    @echo "  Force a version (e.g. 3.2.0-beta.1): add a 'Release-As: <version>' footer to a commit"
     @echo "  Hotfix: run 'just hotfix' from deployed stable tag"
-
-# Prepare a new release (run from main or hotfix/*; use semver pre-release suffixes for beta/rc)
-[group('release')]
-[confirm('Start release process?')]
-release:
-    #!/usr/bin/env bash
-    set -euo pipefail
-
-    if [ -n "$(git status --porcelain)" ]; then
-        echo "Error: Working directory not clean"
-        exit 1
-    fi
-
-    current_branch=$(git rev-parse --abbrev-ref HEAD)
-    case "$current_branch" in
-        main|hotfix/*) ;;
-        *)
-            echo "Error: Releases must be prepared from main or hotfix/* (current branch: $current_branch)"
-            exit 1
-            ;;
-    esac
-
-    command -v cargo-set-version &>/dev/null || { echo "Install cargo-edit: cargo install cargo-edit"; exit 1; }
-    command -v git-cliff &>/dev/null || { echo "Install git-cliff: cargo install git-cliff"; exit 1; }
-
-    current=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "kora-lib") | .version')
-    echo "Current version: $current"
-
-    read -p "New version: " version
-    [ -z "$version" ] && { echo "Version required"; exit 1; }
-
-    echo "Updating to $version..."
-    cargo set-version --workspace "$version"
-
-    # Update kora-lib version in workspace.dependencies
-    sed -i.bak "s/kora-lib = { path = \"crates\/lib\", version = \"[^\"]*\" }/kora-lib = { path = \"crates\/lib\", version = \"$version\" }/" Cargo.toml
-    rm -f Cargo.toml.bak
-
-    echo "Generating CHANGELOG..."
-    last_tag=$(git tag -l "v*" --sort=-version:refname | head -1)
-    if [ -z "$last_tag" ]; then
-        git-cliff $(git rev-list --max-parents=0 HEAD)..HEAD --tag "v$version" --config .github/cliff.toml --output CHANGELOG.md --strip all
-    elif [ -f CHANGELOG.md ]; then
-        git-cliff "$last_tag"..HEAD --tag "v$version" --config .github/cliff.toml --strip all > CHANGELOG.new.md
-        cat CHANGELOG.md >> CHANGELOG.new.md
-        mv CHANGELOG.new.md CHANGELOG.md
-    else
-        git-cliff "$last_tag"..HEAD --tag "v$version" --config .github/cliff.toml --output CHANGELOG.md --strip all
-    fi
-
-    git add Cargo.toml Cargo.lock CHANGELOG.md crates/*/Cargo.toml
-
-    echo ""
-    echo "Ready! Next steps:"
-    echo "  git commit -m 'chore: release v$version'"
-    echo "  git push origin HEAD"
-    if [[ "$current_branch" == hotfix/* ]]; then
-        echo "  Trigger 'Publish Rust Crates' workflow from this hotfix branch"
-        echo "  Trigger 'Publish TypeScript SDK' workflow from this hotfix branch (if needed)"
-        echo "  Then merge hotfix back to main"
-    else
-        echo "  Create PR → merge → trigger 'Publish Rust Crates' workflow"
-    fi
 
 # Start a hotfix branch from a deployed stable tag
 [group('release')]
@@ -356,36 +292,6 @@ hotfix name='' base_tag='':
     echo ""
     echo "Next steps:"
     echo "  1. Apply your hotfix commits"
-    echo "  2. Run 'just release' on this hotfix branch"
-    echo "  3. Trigger publish workflows from this hotfix branch"
-    echo "  4. Push and merge hotfix back to main"
-
-# Prepare a new TypeScript SDK release
-[group('release')]
-[confirm('Start TS SDK release process?')]
-release-ts-sdk:
-    #!/usr/bin/env bash
-    set -euo pipefail
-
-    if [ -n "$(git status --porcelain)" ]; then
-        echo "Error: Working directory not clean"
-        exit 1
-    fi
-
-    current=$(node -p "require('./sdks/ts/package.json').version")
-    echo "Current version: $current"
-
-    read -p "New version: " version
-    [ -z "$version" ] && { echo "Version required"; exit 1; }
-
-    echo "Updating to $version..."
-    npm version "$version" --no-git-tag-version --prefix sdks/ts
-
-    git add sdks/ts/package.json
-
-    echo ""
-    echo "Ready! Next steps:"
-    echo "  git commit -m 'chore: release ts-sdk v$version'"
-    echo "  git push origin HEAD"
-    echo "  Trigger 'Publish TypeScript SDK (Manual)' workflow"
-
+    echo "  2. Push; Release Please opens a release PR against this hotfix branch"
+    echo "  3. Merge the release PR, then approve the publish run"
+    echo "  4. Cherry-pick only the fix to main, not the release commit"

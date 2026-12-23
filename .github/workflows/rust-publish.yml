@@ -3,6 +3,10 @@ name: Publish Rust Crates
 on:
   workflow_dispatch:
     inputs:
+      tag:
+        description: 'Release tag to publish (empty publishes the head of the selected branch)'
+        required: false
+        type: string
       publish-kora-lib:
         description: 'Publish kora-lib to crates.io'
         required: true
@@ -52,6 +56,7 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.tag || github.sha }}
           token: ${{ secrets.GITHUB_TOKEN }}
           fetch-depth: 0
 

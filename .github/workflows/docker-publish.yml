@@ -72,6 +72,9 @@ jobs:
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "📦 Kora v$VERSION"
 
+      - name: Check out the release tag
+        run: git checkout --detach "v${{ steps.version.outputs.version }}"
+
       - name: Check if prerelease
         id: prerelease
         run: |
