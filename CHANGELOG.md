@@ -1,5 +1,27 @@
 # Changelog
 
+## [3.2.0](https://github.com/solana-foundation/kora/compare/v3.1.0...v3.2.0) (2026-12-23)
+
+
+### Features
+
+* **lib:** add pq_key_registry plugin for sponsored PQ key registration ([#832](https://github.com/solana-foundation/kora/issues/832)) ([a15cbd1](https://github.com/solana-foundation/kora/commit/a15cbd1d167922d0bc10c8bf558f92f8f099ffb0))
+* **lib:** add starkraft plugin for sponsored PQ key registration ([#829](https://github.com/solana-foundation/kora/issues/829)) ([838eb46](https://github.com/solana-foundation/kora/commit/838eb460b642f34670b60bcb568d3d031ac4e022))
+* **oracle:** add CoinGecko and Custom price sources ([#841](https://github.com/solana-foundation/kora/issues/841)) ([388a0cb](https://github.com/solana-foundation/kora/commit/388a0cb5e0563089a9763cc34727a8a2b42aa77c))
+
+
+### Bug Fixes
+
+* **deps:** resolve dependency audit advisories ([#828](https://github.com/solana-foundation/kora/issues/828)) ([c2bb526](https://github.com/solana-foundation/kora/commit/c2bb526cdc85d7860a0030ca02810a5346964ca4))
+* **lib:** reconstruct createAccountAllowPrefund CPIs ([#831](https://github.com/solana-foundation/kora/issues/831)) ([90ddca6](https://github.com/solana-foundation/kora/commit/90ddca67b5f5da00b7eb80ef27a405126f81e21d))
+* **rpc:** close the breaker when a 4xx answers the half-open probe ([#856](https://github.com/solana-foundation/kora/issues/856)) ([b6d9d28](https://github.com/solana-foundation/kora/commit/b6d9d28eb465dfc290e08145741ad0097b5081e9))
+
+
+### Performance Improvements
+
+* **lib:** reuse simulated fee when message is unchanged ([#855](https://github.com/solana-foundation/kora/issues/855)) ([0d75b32](https://github.com/solana-foundation/kora/commit/0d75b32ecb711e51b4420d471e40b94437e03b2c))
+* **token:** batch SPL payment account reads ([#840](https://github.com/solana-foundation/kora/issues/840)) ([c798de9](https://github.com/solana-foundation/kora/commit/c798de9872544a1e8ff15d434a80869f0b89ae9a))
+
 ## 3.1.0 - 2026-12-09
 
 Includes commits after the audited-through commit; see `audits/AUDIT_STATUS.md`.
@@ -821,4 +843,3 @@ First stable release since 2.0.5. It includes every 2.1 and 2.2 beta. Audit stat
 - remove net-ts SDK and related scripts (#145)
 
 - CI workflows and add reusable GitHub Actions
-
