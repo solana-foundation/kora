@@ -1,12 +1,23 @@
 import {
     address,
+    type Address,
+    type ClientWithGetMinimumBalance,
     type ClientWithIdentity,
+    type ClientWithRpc,
+    type ClientWithRpcSubscriptions,
+    type ClientWithTransactionPlanning,
+    type ClientWithTransactionSending,
     createClient,
     createNoopSigner,
     createSolanaRpc,
     estimateAndSetResourceLimitsFactory,
     estimateResourceLimitsFactory,
+    type NoopSigner,
     pipe,
+    type SolanaRpcApi,
+    type SolanaRpcSubscriptionsApi,
+    type TransactionPlanExecutor,
+    type TransactionPlanner,
 } from '@solana/kit';
 import {
     planAndSendTransactions,
@@ -17,11 +28,31 @@ import { rpcGetMinimumBalance, solanaRpcConnection } from '@solana/kit-plugin-rp
 import { identity, payer } from '@solana/kit-plugin-signer';
 
 import { KoraClient } from '../client.js';
-import { koraPlugin } from '../plugin.js';
+import { type KoraApi, koraPlugin } from '../plugin.js';
 import type { KoraBundleConfig, KoraKitClientConfig } from '../types/index.js';
 import { createKoraTransactionPlanExecutor } from './executor.js';
 import { buildPlaceholderPaymentInstruction, koraPaymentAddress } from './payment.js';
 import { createKoraTransactionPlanner } from './planner.js';
+
+/**
+ * The capabilities the {@link kora} plugin installs on a client.
+ *
+ * Declared explicitly because the type inferred from the plugin composition is too large for
+ * TypeScript to serialize into declaration files.
+ */
+type KoraClientCapabilities = ClientWithGetMinimumBalance &
+    ClientWithRpc<SolanaRpcApi> &
+    ClientWithRpcSubscriptions<SolanaRpcSubscriptionsApi> &
+    ClientWithTransactionPlanning &
+    ClientWithTransactionSending & {
+        kora: KoraApi;
+        payer: NoopSigner;
+        paymentAddress: Address | undefined;
+        transactionPlanExecutor: TransactionPlanExecutor;
+        transactionPlanner: TransactionPlanner;
+    };
+
+type KoraPluginClient<T> = Omit<T, keyof KoraClientCapabilities> & KoraClientCapabilities;
 
 /**
  * Kora bundle plugin.
@@ -54,7 +85,7 @@ import { createKoraTransactionPlanner } from './planner.js';
  * ```
  */
 export function kora(config: KoraBundleConfig) {
-    return async <T extends ClientWithIdentity>(client: T) => {
+    return async <T extends ClientWithIdentity>(client: T): Promise<KoraPluginClient<T>> => {
         const koraClient = new KoraClient({
             apiKey: config.apiKey,
             getRecaptchaToken: config.getRecaptchaToken,
@@ -105,7 +136,7 @@ export function kora(config: KoraBundleConfig) {
             transactionPlannerPlugin(koraTransactionPlanner),
             transactionPlanExecutorPlugin(koraTransactionPlanExecutor),
             planAndSendTransactions(),
-        );
+        ) as KoraPluginClient<T>;
     };
 }
 
