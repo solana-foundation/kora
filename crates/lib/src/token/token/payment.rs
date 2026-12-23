@@ -1,7 +1,7 @@
 use crate::{
+    cache::{AccountBatch, RequestAccounts},
     config::Config,
     error::KoraError,
-    sanitize_error,
     token::{
         interface::TokenMint,
         spl_token::TokenProgram,
@@ -12,12 +12,12 @@ use crate::{
         InstructionOrigin, IxUtils, ParsedSPLInstructionData, ParsedSPLInstructionType,
         Token2022SecurityParser, VersionedTransactionResolved,
     },
-    CacheUtil,
 };
 use solana_client::nonblocking::rpc_client::RpcClient;
 use solana_sdk::{account::Account, instruction::Instruction, pubkey::Pubkey};
 use spl_associated_token_account_interface::address::get_associated_token_address_with_program_id;
-use std::collections::{HashMap, HashSet};
+use spl_token_2022_interface::extension::ExtensionType;
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 
 use super::{PaymentLamportTotals, TokenUtil};
 
@@ -43,54 +43,17 @@ pub(crate) struct KoraTokenTransfer {
 }
 
 impl TokenUtil {
-    async fn calculate_token2022_net_amount(
+    pub(crate) async fn payment_transfer_fee(
+        mint: &Token2022Mint,
         amount: u64,
-        mint: &Pubkey,
+        accounts: &RequestAccounts,
         rpc_client: &RpcClient,
-        config: &Config,
-        cached_epoch: &mut Option<u64>,
-        token2022_mints: &mut HashMap<Pubkey, Box<dyn TokenMint>>,
     ) -> Result<u64, KoraError> {
-        let current_epoch = match *cached_epoch {
-            Some(epoch) => epoch,
-            None => {
-                let epoch = rpc_client
-                    .get_epoch_info()
-                    .await
-                    .map_err(|e| KoraError::RpcError(sanitize_error!(e)))?
-                    .epoch;
-                *cached_epoch = Some(epoch);
-                epoch
-            }
-        };
-
-        if !token2022_mints.contains_key(mint) {
-            let mint_account = CacheUtil::get_account(config, rpc_client, mint, true).await?;
-            let token_program = Token2022Program::new();
-            let mint_state = token_program.unpack_mint(mint, &mint_account.data)?;
-            token2022_mints.insert(*mint, mint_state);
+        if mint.get_extension(ExtensionType::TransferFeeConfig).is_none() {
+            return Ok(0);
         }
-
-        let mint_2022 = token2022_mints
-            .get(mint)
-            .ok_or_else(|| {
-                KoraError::InternalServerError(format!(
-                    "Missing cached Token2022 mint state for mint {mint}",
-                ))
-            })?
-            .as_any()
-            .downcast_ref::<Token2022Mint>()
-            .ok_or_else(|| {
-                KoraError::SerializationError(
-                    "Failed to downcast mint state for transfer fee check".to_string(),
-                )
-            })?;
-
-        if let Some(fee) = mint_2022.calculate_transfer_fee(amount, current_epoch)? {
-            Ok(amount.saturating_sub(fee))
-        } else {
-            Ok(amount)
-        }
+        let epoch = accounts.epoch(rpc_client).await?;
+        Ok(mint.calculate_transfer_fee(amount, epoch)?.unwrap_or(0))
     }
 
     /// Validate Token2022 extensions for payment instructions
@@ -102,15 +65,18 @@ impl TokenUtil {
         destination_address: &Pubkey,
         mint: &Pubkey,
     ) -> Result<(), KoraError> {
-        Self::validate_token2022_partial_for_ata_creation(config, rpc_client, source_address, mint)
+        let accounts = RequestAccounts::default()
+            .fetch(config, rpc_client, &[*mint, *source_address, *destination_address])
             .await?;
-        Self::validate_token2022_account_extensions(
+        Self::validate_token2022_payment_accounts(
             config,
-            rpc_client,
-            destination_address,
-            "destination",
-        )
-        .await
+            &accounts,
+            source_address,
+            Some(destination_address),
+            mint,
+            &mut HashMap::new(),
+        )?;
+        Ok(())
     }
 
     /// Validate Token2022 extensions for payment when destination ATA is being created.
@@ -121,37 +87,66 @@ impl TokenUtil {
         source_address: &Pubkey,
         mint: &Pubkey,
     ) -> Result<(), KoraError> {
-        let token2022_config = &config.validation.token_2022;
-        let token_program = Token2022Program::new();
+        let accounts =
+            RequestAccounts::default().fetch(config, rpc_client, &[*mint, *source_address]).await?;
+        Self::validate_token2022_payment_accounts(
+            config,
+            &accounts,
+            source_address,
+            None,
+            mint,
+            &mut HashMap::new(),
+        )?;
+        Ok(())
+    }
 
-        // Get mint account data and validate mint extensions
-        let mint_account = CacheUtil::get_account(config, rpc_client, mint, true).await?;
-        let mint_state = token_program.unpack_mint(mint, &mint_account.data)?;
-
+    fn validate_token2022_payment_accounts<'a>(
+        config: &Config,
+        accounts: &AccountBatch,
+        source_address: &Pubkey,
+        destination_address: Option<&Pubkey>,
+        mint: &Pubkey,
+        mints: &'a mut HashMap<Pubkey, Box<dyn TokenMint>>,
+    ) -> Result<&'a Token2022Mint, KoraError> {
+        let mint_state = match mints.entry(*mint) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let account = accounts.require(mint)?;
+                entry.insert(Token2022Program::new().unpack_mint(mint, &account.data)?)
+            }
+        };
         let mint_with_extensions =
             mint_state.as_any().downcast_ref::<Token2022Mint>().ok_or_else(|| {
                 KoraError::SerializationError("Failed to downcast mint state.".to_string())
             })?;
 
         for extension_type in mint_with_extensions.get_extension_types() {
-            if token2022_config.is_mint_extension_blocked(*extension_type) {
+            if config.validation.token_2022.is_mint_extension_blocked(*extension_type) {
                 return Err(KoraError::ValidationError(format!(
                     "Blocked mint extension found on mint account {mint}",
                 )));
             }
         }
 
-        Self::validate_token2022_account_extensions(config, rpc_client, source_address, "source")
-            .await
+        Self::validate_token2022_account_extensions(config, accounts, source_address, "source")?;
+        if let Some(destination) = destination_address {
+            Self::validate_token2022_account_extensions(
+                config,
+                accounts,
+                destination,
+                "destination",
+            )?;
+        }
+        Ok(mint_with_extensions)
     }
 
-    async fn validate_token2022_account_extensions(
+    fn validate_token2022_account_extensions(
         config: &Config,
-        rpc_client: &RpcClient,
+        accounts: &AccountBatch,
         address: &Pubkey,
         label: &str,
     ) -> Result<(), KoraError> {
-        let account = CacheUtil::get_account(config, rpc_client, address, true).await?;
+        let account = accounts.require(address)?;
         let state = Token2022Program::new().unpack_token_account(&account.data)?;
 
         let with_extensions =
@@ -194,22 +189,6 @@ impl TokenUtil {
             exists: true,
             close_authority: token_state.close_authority(),
         }))
-    }
-
-    async fn resolve_token_account_owner_and_mint(
-        config: &Config,
-        rpc_client: &RpcClient,
-        token_program: &dyn TokenInterface,
-        account_address: &Pubkey,
-        all_instructions: &[Instruction],
-    ) -> Result<Option<TokenAccountInfo>, KoraError> {
-        let account = match CacheUtil::get_account(config, rpc_client, account_address, true).await
-        {
-            Ok(account) => Some(account),
-            Err(KoraError::AccountNotFound(_)) => None,
-            Err(e) => return Err(KoraError::RpcError(e.to_string())),
-        };
-        Self::token_account_info(token_program, account_address, account.as_ref(), all_instructions)
     }
 
     /// Whether a payment into `destination` counts: nobody but a separate payment address may be
@@ -328,7 +307,6 @@ impl TokenUtil {
         let mut transfers = Vec::new();
 
         let mut keys = Vec::new();
-        let mut indices = HashMap::new();
         for instruction in instructions {
             if let ParsedSPLInstructionData::SplTokenTransfer {
                 source_address,
@@ -336,15 +314,11 @@ impl TokenUtil {
                 ..
             } = instruction
             {
-                for key in [source_address, destination_address] {
-                    indices.entry(*key).or_insert_with(|| {
-                        keys.push(*key);
-                        keys.len() - 1
-                    });
-                }
+                keys.extend([*source_address, *destination_address]);
             }
         }
-        let accounts = CacheUtil::refresh_multiple_accounts(config, rpc_client, &keys).await?;
+        let accounts =
+            transaction_resolved.request_accounts.fetch(config, rpc_client, &keys).await?;
 
         for instruction in instructions {
             if let ParsedSPLInstructionData::SplTokenTransfer {
@@ -367,7 +341,7 @@ impl TokenUtil {
                     Self::token_account_info(
                         token_program.as_ref(),
                         address,
-                        accounts[indices[address]].as_ref(),
+                        accounts.get(address)?,
                         all_instructions,
                     )
                 };
@@ -486,8 +460,6 @@ impl TokenUtil {
         bundle_instructions: Option<&[Instruction]>,
     ) -> Result<PaymentLamportTotals, KoraError> {
         let mut totals = PaymentLamportTotals::default();
-        let mut cached_epoch: Option<u64> = None;
-        let mut token2022_mints: HashMap<Pubkey, Box<dyn TokenMint>> = HashMap::new();
         let mut payment_mints: HashSet<Pubkey> = HashSet::new();
         struct ValidTransfer {
             is_inflow: bool,
@@ -498,7 +470,7 @@ impl TokenUtil {
         }
         let mut valid_transfers = Vec::new();
 
-        for transfer in Self::find_kora_token_transfers(
+        let transfers = Self::find_kora_token_transfers(
             config,
             transaction_resolved,
             rpc_client,
@@ -506,8 +478,38 @@ impl TokenUtil {
             fee_payer,
             bundle_instructions,
         )
-        .await?
-        {
+        .await?;
+
+        let all_instructions =
+            bundle_instructions.unwrap_or_else(|| transaction_resolved.all_instructions());
+        let burns = transaction_resolved
+            .get_or_parse_spl_instructions()?
+            .get(&ParsedSPLInstructionType::SplTokenBurn)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let permissioned_burns: Vec<_> = all_instructions
+            .iter()
+            .filter(|instruction| instruction.program_id == spl_token_2022_interface::id())
+            .filter_map(Token2022SecurityParser::permissioned_burn_source)
+            .collect();
+
+        // Transfer accounts were already loaded during discovery. Batch the
+        // remaining fresh reads (inflow mints and burn sources) together.
+        let mut keys = Vec::new();
+        for transfer in transfers.iter().filter(|t| t.is_2022 && t.is_inflow) {
+            keys.extend([transfer.mint, transfer.source_address, transfer.destination_address]);
+        }
+        for burn in burns {
+            if let ParsedSPLInstructionData::SplTokenBurn { source_address, .. } = burn {
+                keys.push(*source_address);
+            }
+        }
+        keys.extend(&permissioned_burns);
+        let request = &transaction_resolved.request_accounts;
+        let accounts = request.fetch(config, rpc_client, &keys).await?;
+
+        let mut token2022_mints = HashMap::new();
+        for transfer in transfers {
             let KoraTokenTransfer {
                 source_address,
                 destination_address,
@@ -519,39 +521,18 @@ impl TokenUtil {
                 is_outflow,
                 ..
             } = transfer;
-            if is_2022 && is_inflow {
-                if destination_exists {
-                    TokenUtil::validate_token2022_extensions_for_payment(
-                        config,
-                        rpc_client,
-                        &source_address,
-                        &destination_address,
-                        &token_mint,
-                    )
-                    .await?;
-                } else {
-                    TokenUtil::validate_token2022_partial_for_ata_creation(
-                        config,
-                        rpc_client,
-                        &source_address,
-                        &token_mint,
-                    )
-                    .await?;
-                }
-            }
-
             payment_mints.insert(token_mint);
-
             let inflow_amount = if is_2022 && is_inflow {
-                Self::calculate_token2022_net_amount(
-                    amount,
-                    &token_mint,
-                    rpc_client,
+                let mint = Self::validate_token2022_payment_accounts(
                     config,
-                    &mut cached_epoch,
+                    &accounts,
+                    &source_address,
+                    destination_exists.then_some(&destination_address),
+                    &token_mint,
                     &mut token2022_mints,
-                )
-                .await?
+                )?;
+                let fee = Self::payment_transfer_fee(mint, amount, request, rpc_client).await?;
+                amount.saturating_sub(fee)
             } else {
                 amount
             };
@@ -565,13 +546,7 @@ impl TokenUtil {
             });
         }
 
-        let all_instructions =
-            bundle_instructions.unwrap_or_else(|| transaction_resolved.all_instructions());
-        for instruction in transaction_resolved
-            .get_or_parse_spl_instructions()?
-            .get(&ParsedSPLInstructionType::SplTokenBurn)
-            .unwrap_or(&vec![])
-        {
+        for instruction in burns {
             if let ParsedSPLInstructionData::SplTokenBurn {
                 amount,
                 mint,
@@ -586,14 +561,12 @@ impl TokenUtil {
                     Box::new(TokenProgram::new())
                 };
                 let Some(TokenAccountInfo { owner, mint: source_mint, .. }) =
-                    Self::resolve_token_account_owner_and_mint(
-                        config,
-                        rpc_client,
+                    Self::token_account_info(
                         token_program.as_ref(),
                         source_address,
+                        accounts.get(source_address)?,
                         all_instructions,
-                    )
-                    .await?
+                    )?
                 else {
                     continue;
                 };
@@ -616,19 +589,13 @@ impl TokenUtil {
             }
         }
 
-        for source in all_instructions
-            .iter()
-            .filter(|instruction| instruction.program_id == spl_token_2022_interface::id())
-            .filter_map(Token2022SecurityParser::permissioned_burn_source)
-        {
-            let source_owner = Self::resolve_token_account_owner_and_mint(
-                config,
-                rpc_client,
+        for source in permissioned_burns {
+            let source_owner = Self::token_account_info(
                 &Token2022Program::new(),
                 &source,
+                accounts.get(&source)?,
                 all_instructions,
-            )
-            .await?
+            )?
             .map(|info| info.owner);
             if source_owner == Some(*expected_destination_owner) {
                 return Err(KoraError::InvalidTransaction(format!(
@@ -643,7 +610,7 @@ impl TokenUtil {
 
         let mints: Vec<Pubkey> = payment_mints.into_iter().collect();
         let (prices, mint_decimals) =
-            Self::fetch_prices_and_decimals(config, rpc_client, &mints).await?;
+            Self::fetch_prices_and_decimals(config, rpc_client, &mints, request).await?;
 
         for transfer in valid_transfers {
             let ValidTransfer { is_inflow, is_outflow, token_mint, inflow_amount, amount } =

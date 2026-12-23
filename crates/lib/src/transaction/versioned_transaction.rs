@@ -13,12 +13,13 @@ use solana_sdk::{instruction::Instruction, pubkey::Pubkey, transaction::Versione
 use std::{
     collections::{HashMap, HashSet},
     ops::Deref,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 use solana_transaction_status_client_types::UiTransactionEncoding;
 
 use crate::{
+    cache::RequestAccounts,
     config::Config,
     error::KoraError,
     fee::fee::{FeeConfigUtil, TransactionFeeUtil},
@@ -128,6 +129,8 @@ pub struct VersionedTransactionResolved {
 
     parsed_token2022_security_instructions: OnceLock<Vec<Token2022SecurityInstruction>>,
 
+    // Each resolved transaction starts with its own request scope.
+    pub(crate) request_accounts: Arc<RequestAccounts>,
     fee_payer_outflow: Option<(Pubkey, (i128, u64))>,
 }
 
@@ -266,6 +269,7 @@ impl VersionedTransactionResolved {
             parsed_loader_v4_instructions: OnceLock::new(),
             parsed_bpf_loader_upgradeable_instructions: OnceLock::new(),
             parsed_token2022_security_instructions: OnceLock::new(),
+            request_accounts: Arc::default(),
             fee_payer_outflow: None,
         }
     }
