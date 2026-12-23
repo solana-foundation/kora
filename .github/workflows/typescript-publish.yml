@@ -3,10 +3,6 @@ name: Publish TypeScript SDK
 on:
   workflow_dispatch:
     inputs:
-      tag:
-        description: 'Release tag to publish (empty publishes the head of the selected branch)'
-        required: false
-        type: string
       dry-run:
         description: 'Dry run (unchecked will publish to npm, push git tag, and create GitHub release)'
         required: true
@@ -31,9 +27,9 @@ jobs:
       - name: Fail if workflow_dispatch is not on an allowed branch
         run: |
           case "${{ github.ref }}" in
-            refs/heads/main|refs/heads/hotfix/*) ;;
+            refs/heads/main|refs/heads/hotfix/*|refs/tags/ts-sdk-v*) ;;
             *)
-              echo "::error::Publish TypeScript SDK must be run from main or hotfix/*. Current ref: ${{ github.ref }}"
+              echo "::error::Publish TypeScript SDK must be run from main, hotfix/* or a release tag. Current ref: ${{ github.ref }}"
               exit 1
               ;;
           esac
@@ -42,15 +38,12 @@ jobs:
   typescript-unit:
     needs: guard-main
     uses: ./.github/workflows/typescript-unit.yml
-    with:
-      ref: ${{ inputs.tag }}
     secrets: inherit
 
   build:
     needs: guard-main
     uses: ./.github/workflows/build-rust.yml
     with:
-      ref: ${{ inputs.tag }}
       cache-key: "rust-dev"
       artifact-name: "rust-binaries-ts"
 
@@ -58,7 +51,6 @@ jobs:
     needs: [guard-main, build]
     uses: ./.github/workflows/typescript-integration.yml
     with:
-      ref: ${{ inputs.tag }}
       artifact-name: ${{ needs.build.outputs.artifact-name }}
     secrets: inherit
 
@@ -74,7 +66,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.sha }}
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 

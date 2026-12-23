@@ -37,8 +37,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.release.outputs.tag_name }}
         run: |
-          gh workflow run rust-publish.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
-            -f tag="$TAG" -f publish-kora-lib=true -f publish-kora-cli=true \
+          gh workflow run rust-publish.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" \
+            -f publish-kora-lib=true -f publish-kora-cli=true \
             -f publish-kora-deploy=false -f create-github-release=false
 
       - name: Dispatch kora-deploy publish
@@ -47,8 +47,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.release.outputs['crates/kora-deploy--tag_name'] }}
         run: |
-          gh workflow run rust-publish.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
-            -f tag="$TAG" -f publish-kora-lib=false -f publish-kora-cli=false \
+          gh workflow run rust-publish.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" \
+            -f publish-kora-lib=false -f publish-kora-cli=false \
             -f publish-kora-deploy=true -f create-github-release=false
 
       - name: Dispatch TypeScript SDK publish
@@ -57,5 +57,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.release.outputs['sdks/ts--tag_name'] }}
         run: |
-          gh workflow run typescript-publish.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
-            -f tag="$TAG" -f dry-run=false
+          gh workflow run typescript-publish.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" \
+            -f dry-run=false

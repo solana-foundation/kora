@@ -6,10 +6,6 @@ name: TypeScript Integration Tests
 on:
   workflow_call:
     inputs:
-      ref:
-        description: "Git ref to check out (empty uses the triggering ref)"
-        required: false
-        type: string
       artifact-name:
         description: "Artifact holding the prebuilt Kora binary"
         required: true
@@ -34,8 +30,6 @@ jobs:
         test-target: [typescript_basic, typescript_auth, typescript_free]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.ref }}
 
       - uses: ./.github/actions/integration-phase
         with:

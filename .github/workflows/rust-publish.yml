@@ -3,10 +3,6 @@ name: Publish Rust Crates
 on:
   workflow_dispatch:
     inputs:
-      tag:
-        description: 'Release tag to publish (empty publishes the head of the selected branch)'
-        required: false
-        type: string
       publish-kora-lib:
         description: 'Publish kora-lib to crates.io'
         required: true
@@ -48,16 +44,15 @@ jobs:
       - name: Guard allowed source branch for release publish
         run: |
           case "${{ github.ref }}" in
-            refs/heads/main|refs/heads/hotfix/*) ;;
+            refs/heads/main|refs/heads/hotfix/*|refs/tags/v*|refs/tags/kora-deploy-v*) ;;
             *)
-              echo "::error::Publish Rust Crates must be run from main or hotfix/*. Current ref: ${{ github.ref }}"
+              echo "::error::Publish Rust Crates must be run from main, hotfix/* or a release tag. Current ref: ${{ github.ref }}"
               exit 1
               ;;
           esac
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.sha }}
           token: ${{ secrets.GITHUB_TOKEN }}
           fetch-depth: 0
 
@@ -205,8 +200,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: v${{ steps.version.outputs.version }}
         run: |
-          gh workflow run docker-publish.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
-            -f tag="$TAG" -f update-github-release=true
+          gh workflow run docker-publish.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" \
+            -f update-github-release=true
 
       - name: Publish summary
         run: |

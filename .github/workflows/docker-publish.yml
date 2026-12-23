@@ -3,10 +3,6 @@ name: Publish Docker Image
 on:
   workflow_dispatch:
     inputs:
-      tag:
-        description: 'Release tag to build (empty builds the head of the selected branch)'
-        required: false
-        type: string
       update-github-release:
         description: 'Update GitHub release with Docker image info'
         required: true
@@ -35,16 +31,15 @@ jobs:
           CURRENT_REF: ${{ github.ref }}
         run: |
           case "$CURRENT_REF" in
-            refs/heads/main|refs/heads/hotfix/*) ;;
+            refs/heads/main|refs/heads/hotfix/*|refs/tags/v*) ;;
             *)
-              echo "::error::Publish Docker Image must be dispatched from main or hotfix/*. Current ref: $CURRENT_REF"
+              echo "::error::Publish Docker Image must be dispatched from main, hotfix/* or a release tag. Current ref: $CURRENT_REF"
               exit 1
               ;;
           esac
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.sha }}
           token: ${{ secrets.GITHUB_TOKEN }}
           fetch-depth: 0
 
