@@ -371,7 +371,22 @@ impl TransactionFeeUtil {
         rpc_client: &RpcClient,
         resolved_transaction: &VersionedTransactionResolved,
     ) -> Result<u64, KoraError> {
-        Self::get_estimate_fee(rpc_client, &resolved_transaction.transaction.message).await
+        let message = &resolved_transaction.transaction.message;
+        if let Some(fee) = resolved_transaction.simulated_fee() {
+            // Fall back for implausibly low fees. The default CU limit can overestimate
+            // priority fees, in which case getFeeForMessage remains authoritative.
+            let signatures = u64::from(message.header().num_required_signatures);
+            let priority =
+                Self::get_requested_priority_fee(message, &resolved_transaction.all_account_keys);
+            if fee > 0
+                && (signatures * LAMPORTS_PER_SIGNATURE)
+                    .checked_add(priority)
+                    .is_some_and(|min| fee >= min)
+            {
+                return Ok(fee);
+            }
+        }
+        Self::get_estimate_fee(rpc_client, message).await
     }
 
     /// Priority fee in lamports the transaction requests: the config field for V1,
