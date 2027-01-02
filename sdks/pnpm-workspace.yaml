@@ -8,8 +8,10 @@ allowBuilds:
 auditConfig: { ignoreGhsas: [ 'GHSA-gcqx-w48m-w2h4' ] }
 
 overrides:
-  'glob@>=9.0.0 <14.0.6': '^14.0.6'
-  'minimatch@<11.0.8': '^11.0.8'
+  '@isaacs/nonrecursive-glob-match@>=1.0.1 <=1.1.10': ^1.1.11
+  'glob@>=9.0.0 <15.0.14': '^15.0.14'
+  js-yaml@>=3.0.0 <3.15.3: ^3.15.3
+  'minimatch@<11.0.25': '^11.0.25'
   semver@>=6.0.0 <6.3.2: ^6.3.2
   semver@>=7.0.0 <7.8.6: ^7.8.6
-  ws@>=8.0.0 <8.23.0: ^8.23.0
+  ws@>=8.0.0 <8.23.4: ^8.23.4
