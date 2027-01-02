@@ -5,7 +5,7 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
-  ws@>=8.0.0 <8.23.0: '>=8.23.0'
+  ws@>=8.0.0 <8.23.4: '>=8.23.4'
 
 importers:
 
@@ -688,8 +688,8 @@ packages:
   undici-types@8.14.1:
     resolution: {integrity: sha512-yzyRonQ9qjBl2nyeY0t5/7K6j54Liqfi7zPRCn+GH1a+sIAUG+PMatjpIeKyZKgphmKmvtl5nX7xa3J6RJMqgQ==}
 
-  ws@8.23.1:
-    resolution: {integrity: sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==}
+  ws@8.23.4:
+    resolution: {integrity: sha512-fCvBW950sCPQdxt9hnxMvBNfEuoVX+yoX47AfFV1lrNkH2UVa51ek9M44MbNYqJ8yL6akB3JNdzSYGjeDv3DMw==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -1115,7 +1115,7 @@ snapshots:
       '@solana/functional': 8.7.0(typescript@5.9.3)
       '@solana/rpc-subscriptions-spec': 8.7.0(typescript@5.9.3)
       '@solana/subscribable': 8.7.0(typescript@5.9.3)
-      ws: 8.23.1
+      ws: 8.23.4
     optionalDependencies:
       typescript: 5.9.3
     transitivePeerDependencies:
@@ -1364,4 +1364,4 @@ snapshots:
 
   undici-types@8.14.1: {}
 
-  ws@8.23.1: {}
+  ws@8.23.4: {}
